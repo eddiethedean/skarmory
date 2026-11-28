@@ -115,6 +115,31 @@ fn stdlib_clock_logging_and_mock_patch_keep_only_read_imports() {
         let report = run(&invalid, 2);
         assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
     }
+
+    let local = concat!(
+        "from unittest import mock\nimport time\nimport os\n",
+        "with mock.patch('app.os'):\n    assert time\n",
+    );
+    let root = project(&[("app.py", local)]);
+    let report = scan(root.path(), &["--confidence", "0"], 0);
+    assert!(items(&report, "unused_imports").is_empty(), "{report}");
+
+    for early in [
+        concat!(
+            "from unittest import mock\nimport time\n",
+            "with mock.patch('app.os'):\n    assert time\n",
+            "import os\n",
+        ),
+        concat!(
+            "from unittest import mock\nimport time\n",
+            "def prepare():\n    with mock.patch('app.os'):\n        assert time\n",
+            "prepare()\nimport os\n",
+        ),
+    ] {
+        let root = project(&[("app.py", early)]);
+        let report = scan(root.path(), &["--confidence", "0"], 2);
+        assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+    }
 }
 
 #[test]

@@ -36,7 +36,8 @@ impl Graph<'_> {
         let Some(&file) = self.modules.get(module) else {
             return false;
         };
-        let Some(imported) = self.local(file, member, END) else {
+        let before = if file == scope { at } else { END };
+        let Some(imported) = self.local(file, member, before) else {
             return false;
         };
         let access = (scope, at);
@@ -58,8 +59,9 @@ impl Graph<'_> {
             || !matches!(self.symbols[imported].binding,
                 Binding::Import(import) if import.level == 0 && import.member.is_none()
                     && passive_module(&import.module))
-            || self.binding_depends_on_branch(imported, END)
-            || !matches!(self.binding(imported, END, 0), Value::Provider(name) if passive_module(&name))
+            || !self.source_provider_definition_precedes(imported, access)
+            || self.binding_depends_on_branch(imported, before)
+            || !matches!(self.binding(imported, before, 0), Value::Provider(name) if passive_module(&name))
         {
             return false;
         }
@@ -75,6 +77,9 @@ impl Graph<'_> {
         }
         self.walk(scope, function, at);
         self.read.insert(imported);
+        if file != self.scopes[scope].file {
+            self.scopes[scope].imports.push(file);
+        }
         true
     }
 }
