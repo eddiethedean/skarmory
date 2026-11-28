@@ -1,4 +1,4 @@
-//! Source-owned builtin properties used immediately as method receivers.
+//! Source-owned properties and descriptors used in immediate method calls.
 
 use super::*;
 
@@ -155,6 +155,118 @@ impl<'a> Graph<'a> {
         true
     }
 
+    pub(super) fn walk_source_descriptor_call(
+        &mut self,
+        scope: ScopeId,
+        function: &Expression,
+        before: Location,
+        at: Location,
+    ) -> bool {
+        let ExpressionKind::Member(receiver, name) = &function.kind else {
+            return false;
+        };
+        if scope != self.scopes[scope].file || name.starts_with("__") {
+            return false;
+        }
+        let Some(owner) = self.plain_provider_constructor(scope, receiver, before) else {
+            return false;
+        };
+        let Binding::Definition(_, body) = self.symbols[owner].binding else {
+            return false;
+        };
+        if self.symbols[owner].scope != scope {
+            return false;
+        }
+        let Some([slot]) = self.scopes[body]
+            .names
+            .get(name.as_str())
+            .map(Vec::as_slice)
+        else {
+            return false;
+        };
+        let Binding::Variable(Some(value), initialized) = self.symbols[*slot].binding else {
+            return false;
+        };
+        if self.binding_depends_on_branch(*slot, END) {
+            return false;
+        }
+        let Some(descriptor) = self.plain_provider_constructor(body, value, initialized) else {
+            return false;
+        };
+        let access = Some((scope, before));
+        if self.symbols[descriptor].scope != scope
+            || !matches!(self.class_member_at(owner, name, 0, access),
+                Some(Value::Instance(class)) if class == descriptor)
+            || self
+                .class_member_at(descriptor, "__set_name__", 0, access)
+                .is_some()
+        {
+            return false;
+        }
+        let Some(Value::Callable(getter)) = self.class_member_at(descriptor, "__get__", 0, access)
+        else {
+            return false;
+        };
+        let Some(member) = self.source_descriptor_member(getter, descriptor) else {
+            return false;
+        };
+        let Some(Value::Callable(method)) = self.class_member_at(owner, member, 0, access) else {
+            return false;
+        };
+        let Binding::Definition(definition, _) = self.symbols[method.target].binding else {
+            return false;
+        };
+        if method.verified
+            || !field_dispatch::plain_method(definition, 1)
+            || self.scopes[self.symbols[method.target].scope].owner != Some(owner)
+        {
+            return false;
+        }
+        self.walk(scope, receiver, before);
+        self.source_property_invocations
+            .push(SourcePropertyInvocation {
+                caller: scope,
+                at,
+                getter: getter.bind_receiver(Receiver::Bound(descriptor)),
+                method: method.bind_receiver(Receiver::Bound(owner)),
+                classes: [owner, descriptor],
+            });
+        true
+    }
+
+    fn source_descriptor_member(
+        &self,
+        getter: Invocation,
+        descriptor: SymbolId,
+    ) -> Option<&'a str> {
+        let symbol = &self.symbols[getter.target];
+        let Binding::Definition(definition, _) = symbol.binding else {
+            return None;
+        };
+        if getter.verified
+            || !field_dispatch::plain_method(definition, 3)
+            || self.scopes[symbol.scope].owner != Some(descriptor)
+        {
+            return None;
+        }
+        let [
+            Statement {
+                kind:
+                    StatementKind::Return(Some(Expression {
+                        kind: ExpressionKind::Member(instance, member),
+                        ..
+                    })),
+                ..
+            },
+        ] = body_without_docstring(definition)
+        else {
+            return None;
+        };
+        (matches!(&instance.kind, ExpressionKind::Name(name) if name == &definition.parameters[1].text)
+            && !member.starts_with("__"))
+        .then_some(member)
+    }
+
     pub(super) fn resolve_source_property_invocations(&mut self) {
         if self.source_property_invocations.is_empty() {
             return;
@@ -178,7 +290,7 @@ impl<'a> Graph<'a> {
                     proof.caller,
                     proof.at,
                     "unresolved_descriptor",
-                    "property dispatch requires stable getters and plain temporary receivers",
+                    "descriptor dispatch requires stable getters and plain receivers",
                 );
                 continue;
             }
@@ -187,7 +299,7 @@ impl<'a> Graph<'a> {
                     proof.caller,
                     proof.at,
                     "unresolved_finalizer",
-                    "the property result's method may return a value with an unmodeled finalizer",
+                    "the descriptor result's method may return a value with an unmodeled finalizer",
                 );
             }
             for invocation in [proof.getter, proof.method] {

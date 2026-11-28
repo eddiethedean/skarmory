@@ -243,14 +243,19 @@ struct FactoryReturns {
 }
 
 impl FactoryReturns {
-    fn record(&mut self, value: &Value) {
+    fn record(&mut self, value: &Value, phase03: bool) {
         match value {
             Value::Instance(class) => {
                 self.classes.insert(*class);
             }
             Value::Alternatives(values) => {
                 for value in values {
-                    self.record(value);
+                    self.record(value, phase03);
+                }
+            }
+            Value::Sequence(values) if phase03 => {
+                for value in values {
+                    self.record(value, phase03);
                 }
             }
             value if value.contains_unknown() => self.unresolved_alternative = true,
@@ -300,13 +305,14 @@ enum Receiver {
     Ordinary,
     Bound(SymbolId),
     Explicit(Option<SymbolId>),
+    ExplicitFresh(SymbolId),
 }
 
 impl Receiver {
     fn supplied(self) -> Option<SymbolId> {
         match self {
             Self::Ordinary => None,
-            Self::Bound(class) => Some(class),
+            Self::Bound(class) | Self::ExplicitFresh(class) => Some(class),
             Self::Explicit(class) => class,
         }
     }
@@ -727,6 +733,7 @@ pub(super) fn analyze_with_verification(
         subclass_lookups: Vec::new(),
         caller_frame_reads: Vec::new(),
         instance_receivers: BTreeMap::new(),
+        fresh_explicit_receiver_methods: BTreeSet::new(),
         class_invocations: Vec::new(),
         atexit_receivers: BTreeMap::new(),
         method_receivers: BTreeMap::new(),
@@ -1005,6 +1012,7 @@ struct Graph<'a> {
     subclass_lookups: Vec<subclass_discovery::Lookup>,
     caller_frame_reads: Vec<frame_locals::Read>,
     instance_receivers: BTreeMap<SymbolId, SymbolId>,
+    fresh_explicit_receiver_methods: BTreeSet<SymbolId>,
     class_invocations: Vec<ClassInvocation>,
     atexit_receivers: BTreeMap<ScopeId, Vec<(Edge, SymbolId)>>,
     method_receivers: BTreeMap<SymbolId, BTreeSet<SymbolId>>,
@@ -2791,7 +2799,10 @@ impl<'a> Graph<'a> {
             Binding::Deleted => Value::DeletedModuleBinding,
             Binding::Parameter => {
                 if let Some(&class) = self.instance_receivers.get(&id) {
-                    return if self.subclassed.contains(&class) {
+                    return if self.subclassed.contains(&class)
+                        || self.scopes[scope].owner.is_some_and(|owner| {
+                            self.fresh_explicit_receiver_methods.contains(&owner)
+                        }) {
                         Value::ReceiverParameter(id)
                     } else {
                         Value::Instance(class)
@@ -4534,6 +4545,15 @@ impl<'a> Graph<'a> {
                 form: ComprehensionForm::List,
                 ..
             } if self.phase03
+                && let Some(items) =
+                    self.fresh_instance_comprehension(scope, expression, before) =>
+            {
+                Value::Sequence(items)
+            }
+            ExpressionKind::Comprehension {
+                form: ComprehensionForm::List,
+                ..
+            } if self.phase03
                 && self
                     .scalar_callback_comprehension(scope, expression, before, depth)
                     .is_some() =>
@@ -5610,6 +5630,11 @@ impl<'a> Graph<'a> {
         let mut deferred_atexit_receiver = None;
         if let Some(class) = invocation.receiver.supplied()
             && self.receiver_parameter(invocation.target).is_some()
+            && !(self
+                .fresh_explicit_receiver_methods
+                .contains(&invocation.target)
+                && matches!(invocation.receiver, Receiver::Explicit(Some(_)))
+                && owner != Some(class))
         {
             if atexit {
                 // A shutdown receiver only affects dispatch when its registration runs.
@@ -5668,7 +5693,10 @@ impl<'a> Graph<'a> {
     }
 
     fn receiver_conflicts(&self, invocation: Invocation) -> bool {
-        if matches!(invocation.receiver, Receiver::Ordinary) {
+        if matches!(
+            invocation.receiver,
+            Receiver::Ordinary | Receiver::ExplicitFresh(_)
+        ) {
             return false;
         }
         let inferred_class = self
@@ -5821,7 +5849,7 @@ impl<'a> Graph<'a> {
             // a branch whose identity is known.
             self.collect_factory_return_arms(scope, expression, before, 0, &mut returns);
         } else {
-            returns.record(result);
+            returns.record(result, self.phase03);
         }
         if !returns.classes.is_empty() {
             let recorded = self.factory_returns.entry(factory).or_default();
@@ -5848,7 +5876,10 @@ impl<'a> Graph<'a> {
             otherwise,
         } = &expression.kind
         else {
-            returns.record(&self.probe_identity(scope, expression, before));
+            returns.record(
+                &self.probe_identity(scope, expression, before),
+                self.phase03,
+            );
             return;
         };
         let condition = self.probe_identity(scope, test, before);
@@ -6513,7 +6544,8 @@ impl<'a> Graph<'a> {
                 if self.phase03
                     && arguments.is_empty()
                     && keywords.is_empty()
-                    && self.walk_source_property_call(scope, function, before, expr.at)
+                    && (self.walk_source_property_call(scope, function, before, expr.at)
+                        || self.walk_source_descriptor_call(scope, function, before, expr.at))
                 {
                     return;
                 }
@@ -8045,10 +8077,17 @@ impl<'a> Graph<'a> {
         self.record_direct_arguments(invocation, call, certainty);
         if !matches!(self.symbols[id].binding, Binding::Definition(def, _) if def.kind == DefinitionKind::Coroutine)
         {
-            let invocation =
+            let mut invocation =
                 self.with_explicit_receiver(invocation, positional, keywords, |graph, value| {
                     graph.identity(scope, value, before, 0)
                 });
+            if self.phase03
+                && let Some(class) = self.proven_fresh_explicit_receiver(invocation, call)
+            {
+                invocation.receiver = Receiver::ExplicitFresh(class);
+                self.fresh_explicit_receiver_methods
+                    .insert(invocation.target);
+            }
             self.record_django_autoreload_method_arguments(invocation, call, certainty);
             if !invocation.verified
                 && let Some(class) = invocation.receiver.supplied()
@@ -8652,6 +8691,93 @@ impl<'a> Graph<'a> {
             invocation.receiver = Receiver::Explicit(class);
         }
         invocation
+    }
+
+    fn proven_fresh_explicit_receiver(
+        &mut self,
+        invocation: Invocation,
+        call: CallArguments<'_>,
+    ) -> Option<SymbolId> {
+        // Module bodies are visited before method bodies, so a proof discovered
+        // here can defer the body lookup to the receiver set of actual calls.
+        if call.scope != self.scopes[call.scope].file
+            || !self.terminal_proofs
+            || invocation.verified
+            || !call.keywords.is_empty()
+        {
+            return None;
+        }
+        let Receiver::Explicit(Some(receiver)) = invocation.receiver else {
+            return None;
+        };
+        let [argument] = call.positional else {
+            return None;
+        };
+        let symbol = &self.symbols[invocation.target];
+        let owner = self.scopes[symbol.scope].owner?;
+        let Binding::Definition(definition, _) = symbol.binding else {
+            return None;
+        };
+        let [
+            Statement {
+                kind:
+                    StatementKind::Return(Some(Expression {
+                        kind:
+                            ExpressionKind::Call {
+                                function,
+                                arguments,
+                                keywords,
+                            },
+                        ..
+                    })),
+                ..
+            },
+        ] = body_without_docstring(definition)
+        else {
+            return None;
+        };
+        let ExpressionKind::Member(base, name) = &function.kind else {
+            return None;
+        };
+        if owner == receiver
+            || self.subclassed.contains(&owner)
+            || self.symbols[owner].scope != call.scope
+            || self.symbols[receiver].scope != call.scope
+            || !field_dispatch::plain_method(definition, 1)
+            || !arguments.is_empty()
+            || !keywords.is_empty()
+            || name.starts_with("__")
+            || !matches!(&base.kind, ExpressionKind::Name(parameter)
+                if parameter == &definition.parameters[0].text)
+            || self.plain_provider_constructor(call.scope, argument, call.before) != Some(receiver)
+            || (!self
+                .fresh_explicit_receiver_methods
+                .contains(&invocation.target)
+                && self
+                    .method_receivers
+                    .get(&invocation.target)
+                    .is_some_and(|classes| classes.iter().any(|class| *class != owner)))
+        {
+            return None;
+        }
+        let access = (call.scope, call.before);
+        if ![owner, receiver].into_iter().all(|class| {
+            self.plain_default_provider(class, access, &BTreeSet::new())
+                && self
+                    .class_member_at(class, "__del__", 0, Some(access))
+                    .is_none()
+        }) {
+            return None;
+        }
+        let Some(Value::Callable(method)) = self.class_member_at(receiver, name, 0, Some(access))
+        else {
+            return None;
+        };
+        (!method.verified
+            && self.scopes[self.symbols[method.target].scope].owner == Some(receiver)
+            && matches!(self.symbols[method.target].binding, Binding::Definition(method, _)
+                if field_dispatch::plain_method(method, 1)))
+        .then_some(receiver)
     }
 
     fn annotation(&mut self, scope: ScopeId, expr: &Expression, before: Location, evaluated: bool) {
@@ -18400,6 +18526,152 @@ def factory():
             edge.full_name == "main.factory.callback" && edge.kind == "direct_call"
         }));
         assert!(!names(&active, Category::Function).contains(&"leaf"));
+    }
+
+    #[test]
+    fn phase03_exported_comprehension_exposes_only_allocated_receivers() {
+        let source = r#"class Worker:
+    def start(self):
+        return self.finish()
+    def finish(self):
+        return 1
+class Unrelated:
+    def start(self):
+        return 0
+def factory():
+    return [Worker() for item in (1,)]
+"#;
+        let exported = format!("{source}__all__ = ['factory']\n");
+        let report = analyze_phase03(&[module("main.py", "main", &exported)], &[]);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert!(
+            report.evidence.iter().any(|edge| {
+                edge.full_name == "main.Worker.start" && edge.kind == "public_export"
+            })
+        );
+        assert!(!report.evidence.iter().any(|edge| {
+            edge.full_name == "main.Unrelated.start" && edge.kind == "public_export"
+        }));
+
+        for inactive in [
+            exported.replace("(1,)", "()"),
+            format!("{source}factory()\n"),
+        ] {
+            let report = analyze_phase03(&[module("main.py", "main", &inactive)], &[]);
+            assert!(report.issues.is_empty(), "{:?}", report.issues);
+            assert!(!report.evidence.iter().any(|edge| {
+                edge.full_name == "main.Worker.start" && edge.kind == "public_export"
+            }));
+        }
+
+        let opaque = exported.replace("(1,)", "(1,) if item");
+        let report = analyze_phase03(&[module("main.py", "main", &opaque)], &[]);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == "unsupported_construct")
+        );
+    }
+
+    #[test]
+    fn phase03_source_descriptor_binds_its_actual_instance() {
+        let source = r#"class Descriptor:
+    def __get__(self, instance, owner):
+        return instance.finish
+class Worker:
+    dispatch = Descriptor()
+    def finish(self):
+        return 1
+class Unrelated:
+    def finish(self):
+        return 2
+"#;
+        let active = format!("{source}Worker().dispatch()\n");
+        let report = analyze_phase03(&[module("main.py", "main", &active)], &[]);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        for target in ["main.Descriptor.__get__", "main.Worker.finish"] {
+            assert!(report.evidence.iter().any(|edge| {
+                edge.full_name == target
+                    && edge.kind == "direct_call"
+                    && edge.certainty == "certain"
+            }));
+        }
+        assert!(!report.evidence.iter().any(|edge| {
+            edge.full_name == "main.Unrelated.finish" && edge.kind == "direct_call"
+        }));
+
+        for call in [
+            "Worker.dispatch()",
+            "worker = Worker()\nworker.dispatch()",
+            "Descriptor.__get__ = None\nWorker().dispatch()",
+        ] {
+            let report = analyze_phase03(
+                &[module("main.py", "main", &format!("{source}{call}\n"))],
+                &[],
+            );
+            assert!(report.issues.iter().any(|issue| {
+                matches!(issue.kind, "unresolved_call" | "unresolved_descriptor")
+            }));
+            assert!(!report.evidence.iter().any(|edge| {
+                edge.full_name == "main.Worker.finish" && edge.kind == "direct_call"
+            }));
+        }
+    }
+
+    #[test]
+    fn phase03_explicit_method_dispatch_uses_the_supplied_fresh_receiver() {
+        let source = r#"class First:
+    def run(instance):
+        return instance.finish()
+    def finish(instance):
+        return 1
+class Second:
+    def finish(instance):
+        return 2
+"#;
+        let report = analyze_phase03(
+            &[module(
+                "main.py",
+                "main",
+                &format!("{source}First.run(Second())\n"),
+            )],
+            &[],
+        );
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        for target in ["main.First.run", "main.Second.finish"] {
+            assert!(report.evidence.iter().any(|edge| {
+                edge.full_name == target
+                    && edge.kind == "direct_call"
+                    && edge.certainty == "certain"
+            }));
+        }
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.full_name == "main.First.finish")
+        );
+
+        let active = format!("{source}First.run(Second())\nFirst().run()\n");
+        let report = analyze_phase03(&[module("main.py", "main", &active)], &[]);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        for target in ["main.First.finish", "main.Second.finish"] {
+            assert!(report.evidence.iter().any(|edge| {
+                edge.full_name == target
+                    && edge.kind == "direct_call"
+                    && edge.certainty == "possible"
+            }));
+        }
+
+        let unresolved = format!("{source}item = Second()\nFirst.run(item)\n");
+        let report = analyze_phase03(&[module("main.py", "main", &unresolved)], &[]);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == "unresolved_call")
+        );
     }
 
     #[test]

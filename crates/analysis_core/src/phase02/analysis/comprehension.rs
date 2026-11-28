@@ -14,6 +14,58 @@ struct Evaluation<'a> {
 }
 
 impl Graph<'_> {
+    pub(super) fn fresh_instance_comprehension(
+        &mut self,
+        scope: ScopeId,
+        expression: &Expression,
+        before: Location,
+    ) -> Option<Vec<Value>> {
+        let ExpressionKind::Comprehension {
+            form: ComprehensionForm::List,
+            iterators,
+            elements,
+        } = &expression.kind
+        else {
+            return None;
+        };
+        let [iterator] = iterators.as_slice() else {
+            return None;
+        };
+        let ExpressionKind::Sequence { items, .. } = &iterator.iterable.kind else {
+            return None;
+        };
+        let [element] = elements.as_slice() else {
+            return None;
+        };
+        if !iterator.filters.is_empty()
+            || items.len() > MAX_COMPREHENSION_STEPS
+            || !items.iter().all(|item| {
+                matches!(
+                    item.kind,
+                    ExpressionKind::None
+                        | ExpressionKind::Bool(_)
+                        | ExpressionKind::Scalar(_)
+                        | ExpressionKind::Text(_)
+                )
+            })
+            || self.scopes[scope]
+                .owner
+                .is_some_and(|owner| self.is_class(owner))
+        {
+            return None;
+        }
+        if items.is_empty() {
+            return Some(Vec::new());
+        }
+        let class = self.plain_provider_constructor(scope, element, before)?;
+        let access = (scope, before);
+        (self.plain_default_provider(class, access, &BTreeSet::new())
+            && self
+                .class_member_at(class, "__del__", 0, Some(access))
+                .is_none())
+        .then(|| vec![Value::Instance(class); items.len()])
+    }
+
     pub(super) fn scalar_callback_comprehension(
         &mut self,
         scope: ScopeId,
