@@ -26,7 +26,157 @@ enum ConstructorField<'a> {
     Literal,
 }
 
-impl Graph<'_> {
+struct AliasedMethodStore<'a> {
+    initializer: ScopeId,
+    statement: &'a Statement,
+    field: &'a str,
+    provider: &'a Expression,
+    method: &'a str,
+}
+
+impl<'a> Graph<'a> {
+    fn aliased_method_store(&self, class: SymbolId) -> Option<AliasedMethodStore<'a>> {
+        let definition = self.fresh_field_class(class)?;
+        let Binding::Definition(_, class_scope) = self.symbols[class].binding else {
+            return None;
+        };
+        let initializer = self.local(class_scope, "__init__", END)?;
+        let Binding::Definition(init, scope) = self.symbols[initializer].binding else {
+            return None;
+        };
+        if !plain_method(init, 1)
+            || !body_without_docstring(definition).iter().all(|statement| {
+                matches!(&statement.kind, StatementKind::Define(method)
+                    if method.kind == DefinitionKind::Function && method.decorators.is_empty()
+                        && (std::ptr::eq(method, init) || !method.name.text.starts_with("__")))
+            })
+        {
+            return None;
+        }
+        let [alias, write] = body_without_docstring(init) else {
+            return None;
+        };
+        let StatementKind::Assign {
+            names,
+            value: Some(rhs),
+            annotation: None,
+        } = &alias.kind
+        else {
+            return None;
+        };
+        let [alias] = names.as_slice() else {
+            return None;
+        };
+        let StatementKind::WriteAttribute {
+            receiver,
+            member: field,
+            value: Some(value),
+        } = &write.kind
+        else {
+            return None;
+        };
+        let ExpressionKind::Member(provider, method) = &value.kind else {
+            return None;
+        };
+        let parameter = &init.parameters[0].text;
+        (!field.starts_with("__")
+            && !method.starts_with("__")
+            && &alias.text != parameter
+            && matches!(&rhs.kind, ExpressionKind::Name(name) if name == parameter)
+            && matches!(&receiver.kind, ExpressionKind::Name(name) if name == &alias.text))
+        .then_some(AliasedMethodStore {
+            initializer: scope,
+            statement: write,
+            field,
+            provider,
+            method,
+        })
+    }
+
+    fn aliased_method_value(
+        &mut self,
+        class: SymbolId,
+        store: &AliasedMethodStore<'a>,
+        access: (ScopeId, Location),
+    ) -> Option<Invocation> {
+        let provider_class =
+            self.plain_provider_constructor(store.initializer, store.provider, store.statement.at)?;
+        if provider_class == class
+            || self.has_unmodeled_class_write(class)
+            || !self.class_discovery_writes(class, access.0).is_empty()
+            || !self.plain_default_provider(provider_class, access, &BTreeSet::new())
+            || self
+                .class_member_at(provider_class, "__del__", 0, Some(access))
+                .is_some()
+            || !self.source_provider_definition_precedes(
+                provider_class,
+                (self.symbols[class].scope, self.symbols[class].name.at),
+            )
+        {
+            return None;
+        }
+        let Value::Callable(method) =
+            self.class_member_at(provider_class, store.method, 0, Some(access))?
+        else {
+            return None;
+        };
+        let Binding::Definition(definition, _) = self.symbols[method.target].binding else {
+            return None;
+        };
+        (!method.verified
+            && self.scopes[self.symbols[method.target].scope].owner == Some(provider_class)
+            && !definition.parameters.is_empty()
+            && plain_method(definition, definition.parameters.len()))
+        .then(|| method.bind_receiver(Receiver::Bound(provider_class)))
+    }
+
+    pub(super) fn modeled_aliased_method_store(
+        &mut self,
+        scope: ScopeId,
+        statement: &Statement,
+    ) -> bool {
+        let Some(initializer) = self.scopes[scope].owner else {
+            return false;
+        };
+        let Some(class) = self.scopes[self.symbols[initializer].scope].owner else {
+            return false;
+        };
+        let Some(store) = self.aliased_method_store(class) else {
+            return false;
+        };
+        if store.initializer != scope || !std::ptr::eq(store.statement, statement) {
+            return false;
+        }
+        self.aliased_method_value(class, &store, (scope, statement.at))
+            .is_some()
+    }
+
+    pub(super) fn aliased_constructor_member(
+        &mut self,
+        class: SymbolId,
+        field: &str,
+        receiver: Option<&Expression>,
+        (scope, before): (ScopeId, Location),
+    ) -> Option<Value> {
+        let store = self.aliased_method_store(class)?;
+        if store.field != field {
+            return None;
+        }
+        if receiver.is_some_and(|receiver| {
+            self.plain_provider_constructor(scope, receiver, before) == Some(class)
+        }) && let Some(callback) = self.aliased_method_value(class, &store, (scope, before))
+        {
+            return Some(Value::Callable(callback));
+        }
+        self.scope_issue(
+            scope,
+            before,
+            "unresolved_descriptor",
+            "constructor method replacement requires a bounded fresh receiver",
+        );
+        Some(Value::Unknown)
+    }
+
     pub(super) fn invoke_fresh_field_method(
         &mut self,
         invocation: Invocation,
@@ -461,7 +611,7 @@ impl Graph<'_> {
         }
     }
 
-    fn fresh_field_class(&self, class: SymbolId) -> Option<&Definition> {
+    fn fresh_field_class(&self, class: SymbolId) -> Option<&'a Definition> {
         let Binding::Definition(definition, _) = self.symbols[class].binding else {
             return None;
         };

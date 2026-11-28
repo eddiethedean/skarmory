@@ -1289,6 +1289,32 @@ fn gate_coverage_is_independent_of_the_verdict_and_display_filters() {
 }
 
 #[test]
+fn constructor_receiver_alias_replaces_the_method_of_a_fresh_instance() {
+    let source = concat!(
+        "def called(): return 1\n",
+        "class Replacement:\n",
+        "    def perform(self): return called()\n",
+        "class Service:\n",
+        "    def __init__(self):\n",
+        "        alias = self\n",
+        "        alias.perform = Replacement().perform\n",
+        "    def perform(self): return 0\n",
+        "Service().perform()\n",
+    );
+    let root = project(&[("worker.py", source)]);
+    let report = scan(root.path(), &["--json", "--confidence", "0"], 0);
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    assert_eq!(names(&report, "unused_functions"), ["Service.perform"]);
+    let dynamic = source.replace(
+        "Service().perform()",
+        "service = Service()\nservice.perform()",
+    );
+    let root = project(&[("worker.py", &dynamic)]);
+    let report = scan(root.path(), &["--json", "--confidence", "0"], 2);
+    assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+}
+
+#[test]
 fn literal_receiver_loop_calls_each_member_and_leaves_the_last_target_bound() {
     let source = concat!(
         "class First:\n",

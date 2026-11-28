@@ -3662,6 +3662,13 @@ impl<'a> Graph<'a> {
                 {
                     return value;
                 }
+                if self.phase03
+                    && matches!(base, Value::Instance(_))
+                    && let Some(value) =
+                        self.aliased_constructor_member(class, name, receiver, access)
+                {
+                    return value;
+                }
                 let member = self
                     .class_member_at(class, name, depth, Some(access))
                     .unwrap_or(Value::Unknown);
@@ -9309,6 +9316,7 @@ impl<'a> Graph<'a> {
                         && self.record_celery_backend_write(scope, at, &statement.kind);
                     let fresh_field_write = self.phase03
                         && (self.is_fresh_field_initializer(scope, statement)
+                            || self.modeled_aliased_method_store(scope, statement)
                             || self.defer_constructor_hook_store(scope, statement));
                     let form_field_write =
                         self.phase03 && self.modeled_django_instance_field_write(scope, statement);
