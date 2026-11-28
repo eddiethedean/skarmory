@@ -53,6 +53,7 @@ mod gunicorn;
 mod instance_replacement;
 mod lazy_tables;
 mod lazy_type_imports;
+mod literal_mapping;
 mod literal_text;
 mod logging_calls;
 mod logging_config;
@@ -787,6 +788,7 @@ pub(super) fn analyze_with_verification(
         iteration_locals: Vec::new(),
         literal_loop_targets: BTreeSet::new(),
         literal_loop_lifetimes: Vec::new(),
+        literal_mapping_reads: Vec::new(),
         grep_verify: verification.is_some(),
         dynamic_references: BTreeSet::new(),
         grep_import_declarations: BTreeMap::new(),
@@ -1069,6 +1071,7 @@ struct Graph<'a> {
     iteration_locals: Vec<([usize; 2], Value)>,
     literal_loop_targets: BTreeSet<(ScopeId, &'a str)>,
     literal_loop_lifetimes: Vec<LiteralLoopLifetime>,
+    literal_mapping_reads: Vec<literal_mapping::MappingRead>,
     grep_verify: bool,
     dynamic_references: BTreeSet<(ScopeId, SymbolId, usize, usize)>,
     grep_import_declarations: BTreeMap<SymbolId, SymbolId>,
@@ -2463,6 +2466,7 @@ impl<'a> Graph<'a> {
             if (matches!(
                 edge.kind,
                 "direct_call"
+                    | literal_mapping::CALL
                     | field_dispatch::DIRECT
                     | "constructor"
                     | "decorator"
@@ -5842,7 +5846,10 @@ impl<'a> Graph<'a> {
                 && matches!(invocation.receiver, Receiver::Explicit(Some(_)))
                 && owner != Some(class))
         {
-            if specialized && (scope != self.scopes[scope].file || kind != "direct_call") {
+            if specialized
+                && (scope != self.scopes[scope].file
+                    || !matches!(kind, "direct_call" | literal_mapping::CALL))
+            {
                 // The initializer proof is scoped to module calls. A dormant
                 // nested call must not change the receiver of an active call.
                 self.scope_issue(
@@ -5891,7 +5898,7 @@ impl<'a> Graph<'a> {
         if !self.django_command_has_code_write(target) {
             return false;
         }
-        if kind == "direct_call" {
+        if matches!(kind, "direct_call" | literal_mapping::CALL) {
             match self.django_command_code_write(target, (scope, at)) {
                 Some(mutations::MemberWriteValue::Replacement(_)) => return true,
                 None => return false,
@@ -8103,6 +8110,7 @@ impl<'a> Graph<'a> {
                     && (!Self::has_literal_mapping_keys(&mapping)
                         || !(key.is_builtin_scalar()
                             || self.is_module_getattr_parameter(scope, index, before)))
+                    && !(self.phase03 && self.defer_literal_mapping_read(scope, expr))
                 {
                     self.scope_issue(
                         scope,
@@ -8330,7 +8338,12 @@ impl<'a> Graph<'a> {
                     self.edge(scope, parameter, "django_command_parameter", "possible");
                 }
             }
-            self.invoke(scope, invocation, "direct_call", certainty, at);
+            let kind = if self.phase03 && self.literal_mapping_method_call(invocation, call) {
+                literal_mapping::CALL
+            } else {
+                "direct_call"
+            };
+            self.invoke(scope, invocation, kind, certainty, at);
         }
         if self.is_class(id) {
             let (kind, certainty) = if invocation.verified {
@@ -13171,7 +13184,7 @@ impl<'a> Graph<'a> {
             .flat_map(|scope| &scope.edges)
             .filter_map(|edge| {
                 let target = &self.symbols[edge.target];
-                (edge.kind == "direct_call"
+                (matches!(edge.kind, "direct_call" | literal_mapping::CALL)
                     && self.scopes[target.scope]
                         .owner
                         .is_some_and(|owner| self.is_class(owner)))
@@ -13184,12 +13197,10 @@ impl<'a> Graph<'a> {
                 continue;
             }
             if let Binding::Definition(_, body) = self.symbols[target].binding {
-                pending.extend(
-                    self.scopes[body]
-                        .edges
-                        .iter()
-                        .filter_map(|edge| (edge.kind == "direct_call").then_some(edge.target)),
-                );
+                pending.extend(self.scopes[body].edges.iter().filter_map(|edge| {
+                    matches!(edge.kind, "direct_call" | literal_mapping::CALL)
+                        .then_some(edge.target)
+                }));
             }
         }
         referenced
@@ -13359,6 +13370,7 @@ impl<'a> Graph<'a> {
             self.retain_source_class_fields(&mut reach);
             self.retain_discovered_subclasses(&mut reach);
             self.retain_caller_frame_reads(&reach);
+            self.report_literal_mapping_reads(&reach);
             self.report_django_widget_data_gets(&reach);
             self.report_flask_parameter_hooks(&reach);
         }
@@ -13415,7 +13427,7 @@ impl<'a> Graph<'a> {
                 if !reachable_symbols.contains(&edge.target) {
                     // Record whether any static reference is a direct call.
                     *unrooted_references.entry(edge.target).or_default() |=
-                        edge.kind == "direct_call";
+                        matches!(edge.kind, "direct_call" | literal_mapping::CALL);
                 }
             }
             // A from-import references the source binding even if its local
@@ -13452,7 +13464,10 @@ impl<'a> Graph<'a> {
         let independently_retained: BTreeSet<_> = evidence
             .iter()
             .filter_map(|&(target, kind, _)| {
-                if matches!(kind, "direct_call" | "grep_dynamic_call" | "type_reference") {
+                if matches!(
+                    kind,
+                    "direct_call" | literal_mapping::CALL | "grep_dynamic_call" | "type_reference"
+                ) {
                     return None;
                 }
                 if is_runtime_execution_edge(kind)
@@ -19361,6 +19376,62 @@ left.perform()
             assert!(!report.evidence.iter().any(|edge| {
                 edge.full_name == "main.Second.replacement" && edge.kind == "direct_call"
             }));
+        }
+    }
+
+    #[test]
+    fn phase03_literal_mapping_method_requires_a_proved_key_at_every_call() {
+        let source = r#"class Handler:
+    def process(self, event):
+        return event['id']
+    def cleanup(self):
+        return 'unused'
+class Alternate:
+    def process(self, event):
+        return event['legacy']
+live = Handler()
+result = live.process({'id': 'boot'})
+"#;
+        let report = analyze_phase03(&[module("main.py", "main", source)], &[]);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert!(report.evidence.iter().any(|edge| {
+            edge.full_name == "main.Handler.process"
+                && edge.kind == literal_mapping::CALL
+                && edge.certainty == "certain"
+        }));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| { finding.full_name == "main.Handler.cleanup" })
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| { finding.full_name == "main.Alternate" })
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|finding| { finding.full_name == "main.Handler.process" })
+        );
+
+        for call in [
+            "live.process({'other': 'boot'})",
+            "class Dynamic:\n    def __getitem__(self, key): return 'live'\nlive.process(Dynamic())",
+        ] {
+            let source = format!("{source}{call}\n");
+            let report = analyze_phase03(&[module("main.py", "main", &source)], &[]);
+            assert!(
+                report
+                    .issues
+                    .iter()
+                    .any(|issue| { issue.kind == "unresolved_subscript" }),
+                "{call}\n{:?}",
+                report.issues
+            );
         }
     }
 
