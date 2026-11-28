@@ -216,6 +216,19 @@ fn stdlib_logging_and_mock_patch_reject_shadowed_import_dependencies() {
         );
     }
 
+    let modified_resolver = format!(
+        "import functools\ndef replacement(*args): raise RuntimeError('changed')\n\
+         setattr(functools, 'partial', replacement)\n{mock}"
+    );
+    let root = project(&[("app.py", &modified_resolver), ("target.py", "import os\n")]);
+    let report = scan(root.path(), &["--confidence", "0"], 2);
+    assert!(
+        items(&report, "analysis_errors")
+            .iter()
+            .any(|issue| { issue["kind"] == "unresolved_context_manager" }),
+        "{report}"
+    );
+
     let root = project(&[
         (
             "app.py",
@@ -223,18 +236,25 @@ fn stdlib_logging_and_mock_patch_reject_shadowed_import_dependencies() {
         ),
         ("_json.py", "def make_scanner(context): return str\n"),
     ]);
-    for selection in [
-        vec!["--confidence", "0"],
-        vec!["--confidence", "0", "--exclude", "_json.py"],
-    ] {
-        let report = scan(root.path(), &selection, 2);
-        assert!(
-            items(&report, "analysis_errors").iter().any(|issue| {
-                issue["message"] == "logging call may depend on a configured or replaced provider"
-            }),
-            "{report}"
-        );
-    }
+    let report = scan(root.path(), &["--confidence", "0"], 2);
+    assert!(
+        items(&report, "analysis_errors").iter().any(|issue| {
+            issue["message"] == "logging call may depend on a configured or replaced provider"
+        }),
+        "{report}"
+    );
+    let report = scan(
+        root.path(),
+        &["--confidence", "0", "--exclude", "_json.py"],
+        2,
+    );
+    assert_eq!(report["selected_paths"], serde_json::json!(["app.py"]));
+    assert!(
+        items(&report, "analysis_errors").iter().any(|issue| {
+            issue["kind"] == "unresolved_call" && issue["file"] == "app.py" && issue["line"] == 3
+        }),
+        "{report}"
+    );
 }
 
 #[test]
