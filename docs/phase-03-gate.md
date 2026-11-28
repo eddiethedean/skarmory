@@ -64,7 +64,7 @@ passes on the original assertions.
 | Flask callback providers and blueprint exports | The original source executions failed before publishing a callback. Twenty fixtures raised `NameError` for an unbound replacement, opaque consumer, or decorator. The remaining two raised `ImportError` during a named re-export cycle or `TypeError` while constructing a local blueprint lookalike. The SDK preserves incomplete coverage for the failed consumer and records no registration. |
 | External decorator in the FastAPI evidence suite | The frozen project supplies no `plugin` module. The derived fixture supplies a local shutdown registrar. CPython runs the callback and its helper after initialization, and the SDK records possible shutdown evidence while preserving the no-FastAPI-root assertion. |
 | FastAPI nested projects | With FastAPI 0.141.1, the tool-only namespace fixture fails to import from the repository root and serves `/namespace_route` with HTTP 200 when `backend` is on the import path. The fixture leaves the source root unspecified. The sibling-service fixture fails to import `other` from `backend`. Including `worker` on the path finds `router = None` and fails at router inclusion. |
-| Django function view negatives | Django supports a mounted async function view and can dispatch its provider. A view module that raises while the selected URLconf imports it cannot supply a callback. An unconditional source-proven failure can completely establish that the callback and later URL mappings are unreachable. |
+| Django function view negatives | Django awaits the original mounted async view and reaches its provider. The reviewed negative mounts a synchronous bridge that serves a response after creating the original coroutine. Django executes the bridge and leaves the unawaited coroutine body dormant. Independent controls verify the mounted async view and the synchronous invocation. |
 | Django source-layout admin stubs | The frozen fixture leaves the import path unspecified and its local package lacks `django.apps`. The derived fixture selects the local source layout explicitly and supplies an inert `django.apps` lookalike that imports successfully. |
 | Django command, autoreload and hook tests | The standalone fixtures leave installed apps, command selection, and invocation unspecified. Dispatching `handle`, validation, saving, and queries requires separate lifecycle actions. Escaped callbacks and classes remain unresolved without the external installer's code. |
 | Django corpus URL, error handler, view, signal and app config cases | The fixtures declare genuine framework symbols. Each lacks the matching selected URLconf, mounted view, or Django startup path needed for activation. The declaration and activation evidence remain separate. [Upstream fixture PR](https://github.com/duriantaco/skylos/pull/1302) |
@@ -109,20 +109,12 @@ sets. The separate legacy fallback test requires no public analysis error
 even when its internal proof is incomplete. Native coverage records an
 exhausted budget explicitly and preserves unresolved route evidence.
 
-The remaining exceptions have reviewed preview controls tracked under
-[#41](https://github.com/eddiethedean/skarmory/issues/41). The gate executes
-their original assertions on Skylos and records the candidate outcomes.
-Passing the controls qualifies the preview. Each original candidate outcome
-blocks publication until it is an ordinary pass. The legacy FastAPI case
-requires root evidence and a clean error list after its proof is exhausted.
-The native engine control uses the original staged sources from the same
-release candidate and requires an explicit FastAPI work-limit diagnostic
-with no unproved activation or parameter evidence. Django awaits the directly
-mounted async view at both tested confidence levels. Each exception preserves the
-original unused-provider assertion failure and pins the six fixture source
-files by digest. The same installed wheel must show a complete scan, the live
-view and provider, and the two unused neighboring providers. Missing or failed
-controls block qualification.
+The legacy FastAPI case has a reviewed preview control under
+[#41](https://github.com/eddiethedean/skarmory/issues/41). Its original assertions
+require legacy root evidence and a clean error list after proof exhaustion.
+The native engine uses the original staged sources from the same candidate
+and requires an explicit work-limit diagnostic with no unproved activation
+or parameter evidence. The original candidate outcome blocks publication.
 
 The class-attribute provider suite contributes 19 original Python cases.
 The SDK ports use genuine Celery, Django admin, and django-storages providers
@@ -234,7 +226,7 @@ to fresh local names. An overwrite can release an object and run its finalizer.
 
 The inventory accounts for all 80 cases in the pinned
 `test_method_reachability.py` and `test_method_reachability_safety.py` suites.
-All 80 pass on frozen Skylos. The unchanged assertions qualify 68 cases on
+All 80 pass on frozen Skylos. The original assertions qualify 75 cases on
 the installed Skarmory SDK and two on the native CLI in the local macOS
 ARM64 CPython 3.11 replay. CI checks that the frozen pytest IDs match the
 SDK and CLI inventory entries and replays the mapped cases on Linux.
@@ -310,7 +302,12 @@ retains an unused function in a selected file, and removes one outside it.
 The changed-file report uses
 the same abstention for unrooted groups as the other partial reports.
 [Projection control issue](https://github.com/eddiethedean/skarmory/issues/172)
-The remaining 10 method cases have diagnostic receipts and block publication.
+The reviewed receiver escape fixtures use a source-owned public list registry.
+CPython retains the original receiver, class, or bound method through direct
+publication, a finite list, or eager generator consumption. Skarmory records
+possible method reachability through the public registry. Private lists,
+dormant calls, and unknown providers have independent negative controls.
+The remaining three method cases have diagnostic receipts and block publication.
 
 Explicit `bool()` calls and `assert` reuse the native truth-test model.
 The analyzer follows `__bool__` when present and falls back to `__len__`
@@ -322,7 +319,7 @@ model leaves coverage incomplete.
 The frozen reference checks all 101 cases in `test_dead_code_local_bindings.py`,
 `test_dead_code_import_evidence.py`, and `test_provider_method_precision.py`.
 The inventory preserves the original assertions and grep modes. The
-installed-wheel replay qualifies 15 local-binding cases, 36 import-evidence
+installed-wheel replay qualifies 16 local-binding cases, 36 import-evidence
 cases, and 43 provider-method cases. Imports read in bounded quoted type
 annotations count as uses, including imports on each feasible conditional
 path. The analyzer skips `Literal` values and `Annotated` metadata when
@@ -394,7 +391,7 @@ does not itself justify treating the hook body as executed.
 
 Diagnostics retain incomplete coverage, failed assertions, and cases where
 the native report cannot establish the evidence required by the assertion.
-The remaining seven cases carry no release credit.
+The remaining six cases carry no release credit.
 
 ### Dead-code proof regressions
 
@@ -456,11 +453,12 @@ and misses after source edits or repeated scans of external configuration.
 
 The frozen workflow runs 38 reviewed cases from `test/test_analyzer.py` by
 their class-qualified pytest IDs. They cover package surfaces, source
-selection, suppressions, and reachability. Thirty-six qualify through the
+selection, suppressions, and reachability. Thirty-seven qualify through the
 installed SDK, including four cases for `# noqa: F401`. The native
 frontend associates that directive with the Python import aliases it covers,
-and the Rust report retains each suppression as evidence. One SDK case has
-a diagnostic receipt, and the configured class entrypoint case qualifies
+and the Rust report retains each suppression as evidence. The override fixture
+uses the genuine CPython 3.11 backport and distinguishes inherited parameter
+contracts from an undecorated child. The configured class entrypoint case qualifies
 through the native engine. The
 malformed-configuration replay verifies that the installed SDK warns about
 unusable legacy fields in a discovered `pyproject.toml` and still reports

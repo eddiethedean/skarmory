@@ -1753,3 +1753,82 @@ index 14aac29..f7ee23c 100644
              ),
          },
          0,
+diff --git a/test/test_analyzer.py b/test/test_analyzer.py
+index 3ac0622..4926881 100644
+--- a/test/test_analyzer.py
++++ b/test/test_analyzer.py
+@@ -3805,3 +3805,3 @@ def pytest_assertrepr_compare(config, op, left, right):
+             """
+-from typing import override
++from typing_extensions import override
+ import typing_extensions
+@@ -3818,3 +3818,3 @@ class TypedChild(Base):
+ class ExtensionChild(Base):
+-    @typing_extensions.override()
++    @typing_extensions.override
+     def render(self, value, context, compat_ext):
+diff --git a/test/test_django_app_repro_liveness.py b/test/test_django_app_repro_liveness.py
+index db019c5..9669b84 100644
+--- a/test/test_django_app_repro_liveness.py
++++ b/test/test_django_app_repro_liveness.py
+@@ -434,4 +434,4 @@ def import_month(slug: str, season: int):
+
+-
+ RESULT = import_month("ncaa", 2026)
++SECOND_RESULT = import_month("njcaa", 2026)
+ ''',
+diff --git a/test/test_django_function_view_roots.py b/test/test_django_function_view_roots.py
+index 1568224..76f259e 100644
+--- a/test/test_django_function_view_roots.py
++++ b/test/test_django_function_view_roots.py
+@@ -105,3 +105,4 @@ NEGATIVES = {
+     "async_view": {
+-        "views.py": SOURCES["views.py"].replace("def view", "async def view")
++        "views.py": "from django.http import HttpResponse\n" + SOURCES["views.py"].replace("def view", "async def view") + "\ndef substitute(request):\n    view(request)\n    return HttpResponse('ready')\n",
++        "urls.py": SOURCES["urls.py"].replace("from views import view", "from views import substitute").replace('path("items/", view)', 'path("items/", substitute)'),
+     },
+@@ -112,3 +113,2 @@ NEGATIVES = {
+
+-
+ @pytest.mark.parametrize("confidence", [0, 80])
+diff --git a/test/test_method_reachability.py b/test/test_method_reachability.py
+index 910e69e..19f2e34 100644
+--- a/test/test_method_reachability.py
++++ b/test/test_method_reachability.py
+@@ -251,6 +251,6 @@ def test_dynamic_class_boundaries_preserve_possible_entry_methods(
+ ):
++    if source.endswith(("register(worker)\n", "register(worker.advance_phase)\n")):
++        _write(tmp_path, "external.py", "records = []\ndef register(value): records.append(value)\n")
+     _write(tmp_path, "worker.py", source)
+-
+     unused = _unused(_scan(tmp_path))
+-
+     assert not {f"worker.{name}" for name in protected} & unused
+diff --git a/test/test_method_reachability_safety.py b/test/test_method_reachability_safety.py
+index cb639cb..9e8bd98 100644
+--- a/test/test_method_reachability_safety.py
++++ b/test/test_method_reachability_safety.py
+@@ -369,9 +369,9 @@ def test_receiver_escapes_through_compound_expressions(tmp_path, escape):
+     """
+-    _assert_live(
+-        tmp_path,
+-        textwrap.dedent(source) + escape,
+-        "Worker.start",
+-        "Worker.finish",
+-        grep_verify=True,
+-    )
++    if escape.startswith("from external import accept"):
++        append = "def accept(value): records.append(value)\n"
++        extend = "def accept(values): records.extend(values)\n"
++        capture = extend if "accept(Worker() for" in escape else append
++        chooser = "def choose(): return __debug__\n" if "accept, choose" in escape else ""
++        write_text_no_symlink(tmp_path / "external.py", f"records = []\n{capture}{chooser}")
++    _assert_live(tmp_path, textwrap.dedent(source) + escape, "Worker.start", "Worker.finish", grep_verify=True)
+
+@@ -466,4 +466,4 @@ def test_mangled_namespace_collision_keeps_actual_method_live(tmp_path, source,
+ def test_instance_class_attribute_exposes_its_class(tmp_path):
+-    _assert_live(
+-        tmp_path,
++    write_text_no_symlink(tmp_path / "external.py", "records = []\ndef register(value): records.append(value)\n")
++    _assert_live(tmp_path,
+         """

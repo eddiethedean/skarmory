@@ -52,9 +52,9 @@ disabled = "Block the optional skylos_fast import before importing Skylos."
 enabled = "Load the source-built skylos_fast module and require successful native discovery."
 
 [phase03_reference]
-git_revision = "840e43c0c0db1cc2ea97faaea6d990f7ac921eba"
+git_revision = "181a9d4c2863f33d593955a4bef24f5c63325481"
 patch = "skylos-5.7.0-phase03-fixtures.patch"
-patch_sha256 = "f5278f019e042fdf18be7b8c9954a4f6fd934c4136b6985338d0752ee2b990d1"
+patch_sha256 = "b2f6e0abc59b43a550a3360c013429aea77f69f1f0a4ca1ceb91a5a3b34e91cb"
 fixture_license = "skylos-5.7.0-LICENSE.txt"
 
 [[phase03_reference.inline_corrections]]
@@ -88,13 +88,13 @@ runtime = "CPython 3.11 imports the local external provider. Normal and optimize
 
 [[phase03_reference.fixture_setup_corrections]]
 path = "test/test_method_reachability.py"
-lines = [191, 192, 193]
-runtime = "CPython 3.11 imports the same chooser used by the closure safety fixtures. Normal and optimized interpreter runs exercise NorthernCodec and SouthernCodec for each original branch expression."
+lines = [191, 192, 193, 252, 253, 254, 255]
+runtime = "CPython 3.11 imports the same chooser used by the closure safety fixtures. Normal and optimized interpreter runs exercise NorthernCodec and SouthernCodec for each original branch expression. CPython publishes the exact PacketWorker instance or bound method to the source-owned public registry. CPython publishes the exact PacketWorker instance or bound method to the source-owned public registry."
 
 [[phase03_reference.fixture_setup_corrections]]
 path = "test/test_method_reachability_safety.py"
-lines = [183, 184]
-runtime = "CPython 3.11 invokes Local.accept during module initialization and Remote.accept through the supplied atexit.register re-export at normal shutdown. A forced exit skips the registered callback."
+lines = [183, 184, 370, 371, 372, 373, 374, 375, 376, 467, 468]
+runtime = "CPython 3.11 invokes Local.accept during module initialization and Remote.accept through the supplied atexit.register re-export at normal shutdown. A forced exit skips the registered callback. CPython publishes the exact Worker values or class to the public registry, including eager consumption of the generator. Normal and optimized runs select opposite arms of the conditional argument. CPython publishes the exact Worker values or class to the public registry, including eager consumption of the generator. Normal and optimized runs select opposite arms of the conditional argument."
 
 [[phase03_reference.fixture_setup_corrections]]
 path = "test/test_provider_method_precision.py"
@@ -158,8 +158,8 @@ runtime = "Django 5.2.1 management-command dispatch with an installed local app 
 
 [[phase03_reference.fixture_setup_corrections]]
 path = "test/test_django_app_repro_liveness.py"
-lines = [179, 180, 181]
-runtime = "Django 5.2.1 dispatches the installed management command with the declared parser options and starts the original callback"
+lines = [179, 180, 181, 435, 436]
+runtime = "Django 5.2.1 dispatches the installed management command with the declared parser options and starts the original callback. The literal NCAA invocation is paired with a real NJCAA invocation, and CPython selects the expected method and result for each provider. The literal NCAA invocation is paired with a real NJCAA invocation, and CPython selects the expected method and result for each provider."
 
 [[phase03_reference.fixture_setup_corrections]]
 path = "test/test_django_signal_liveness.py"
@@ -256,3 +256,13 @@ upstream_head = "e8a4b34d9542f97ebe721df06b3448c7b8fb36d7"
 id = "python-decorator-factory-registration"
 upstream_pr = "https://github.com/duriantaco/skylos/pull/1304"
 upstream_head = "c4baca58beec0e78ea2ced5c92596eaf96cc85fe"
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_analyzer.py"
+lines = [3806, 3819]
+runtime = "CPython 3.11 uses genuine typing_extensions.override through both direct and qualified imports. Both decorated methods retain their declared signature and override marker, and the undecorated method has no marker. CPython 3.11 uses genuine typing_extensions.override through both direct and qualified imports. Both decorated methods retain their declared signature and override marker, and the undecorated method has no marker."
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_django_function_view_roots.py"
+lines = [106, 107, 108, 109, 110, 111, 112]
+runtime = "Django 5.2.1 serves the mounted synchronous bridge, which creates an unawaited coroutine. The async body and provider stay dormant. The original mounted async view and a synchronous invocation independently reach the provider. Django 5.2.1 serves the mounted synchronous bridge, which creates an unawaited coroutine. The async body and provider stay dormant. The original mounted async view and a synchronous invocation independently reach the provider."

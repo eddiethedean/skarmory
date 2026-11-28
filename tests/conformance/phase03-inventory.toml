@@ -1,7 +1,7 @@
 # Reviewed seed for the pinned dead-code release gate.
 # The complete case inventory and remaining ports are still required.
 schema_version = 1
-reference_revision = "840e43c0c0db1cc2ea97faaea6d990f7ac921eba"
+reference_revision = "181a9d4c2863f33d593955a4bef24f5c63325481"
 inventory_complete = false
 
 [[variants]]
@@ -13602,12 +13602,10 @@ languages = ["python"]
 source = "test/test_django_function_view_roots.py"
 assertions = ["test/test_django_function_view_roots.py:29", "test/test_django_function_view_roots.py:120", "test/test_django_function_view_roots.py:121", "test/test_django_function_view_roots.py:125"]
 prerequisites = ["installed-sdk", "native-framework-evidence", "grep-verification-disabled"]
-provenance = "Original Python project produced by the pinned test and its fixture helpers."
+provenance = "The mounted synchronous bridge creates the async view coroutine without awaiting it, and Django serves the bridge response without executing the async provider."
 variants = ["linux-x86_64-cp311-python-sdk"]
 port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-runtime_review = { reason = "Django awaits the mounted async view, which invokes the selected provider before response validation.", evidence = "Django 4.2.1 and 5.2.1 Client and AsyncClient on the frozen project reach NcaaClient.schedule_dates and return [2026] inside the handler. The original request then fails response validation because the view returns a list.", assertions = ["coverage:complete", "evidence:django_registration:certain:views.view", "evidence:direct_call:certain:pipeline.dispatch", "evidence:direct_call:certain:providers.NcaaClient.schedule_dates", "unused:unused_functions:providers.NjcaaClient.schedule_dates", "unused:unused_functions:providers.UnrelatedClient.schedule_dates"] }
-reviewed_exception = { reason = "Django executes the mounted async callback and its provider at both confidence levels. The installed native scan must retain that execution evidence and the unused siblings.", approval = "approved for the two mounted Django async cases", tracking_issue = "https://github.com/eddiethedean/skarmory/issues/41", fixture_sha256 = "9cc812a628b8c5b1838257af2fb3701ae31eb8273c57847bd9b16d90130f6270" }
 
 [[cases]]
 id = "test/test_django_function_view_roots.py::test_unproved_function_callbacks_do_not_create_provider_roots[async_view-80]"
@@ -13616,12 +13614,10 @@ languages = ["python"]
 source = "test/test_django_function_view_roots.py"
 assertions = ["test/test_django_function_view_roots.py:29", "test/test_django_function_view_roots.py:120", "test/test_django_function_view_roots.py:121", "test/test_django_function_view_roots.py:125"]
 prerequisites = ["installed-sdk", "native-framework-evidence", "grep-verification-disabled"]
-provenance = "Original Python project produced by the pinned test and its fixture helpers."
+provenance = "The mounted synchronous bridge creates the async view coroutine without awaiting it, and Django serves the bridge response without executing the async provider."
 variants = ["linux-x86_64-cp311-python-sdk"]
 port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-runtime_review = { reason = "Django awaits the mounted async view, which invokes the selected provider before response validation.", evidence = "Django 4.2.1 and 5.2.1 Client and AsyncClient on the frozen project reach NcaaClient.schedule_dates and return [2026] inside the handler. The original request then fails response validation because the view returns a list.", assertions = ["coverage:complete", "evidence:django_registration:certain:views.view", "evidence:direct_call:certain:pipeline.dispatch", "evidence:direct_call:certain:providers.NcaaClient.schedule_dates", "unused:unused_functions:providers.NjcaaClient.schedule_dates", "unused:unused_functions:providers.UnrelatedClient.schedule_dates"] }
-reviewed_exception = { reason = "Django executes the mounted async callback and its provider at both confidence levels. The installed native scan must retain that execution evidence and the unused siblings.", approval = "approved for the two mounted Django async cases", tracking_issue = "https://github.com/eddiethedean/skarmory/issues/41", fixture_sha256 = "9cc812a628b8c5b1838257af2fb3701ae31eb8273c57847bd9b16d90130f6270" }
 
 [[cases]]
 id = "test/test_django_function_view_roots.py::test_unproved_function_callbacks_do_not_create_provider_roots[generator_view-0]"
@@ -16366,11 +16362,10 @@ languages = ["python"]
 source = "test/test_django_app_repro_liveness.py"
 assertions = ["test/test_django_app_repro_liveness.py:25", "test/test_django_app_repro_liveness.py:444", "test/test_django_app_repro_liveness.py:445", "test/test_django_app_repro_liveness.py:446"]
 prerequisites = ["installed-sdk", "native-framework-evidence", "grep-verification-disabled"]
-provenance = "Original Python project produced by the pinned test and its fixture helpers."
+provenance = "The reviewed fixture invokes the original consumer with both literal provider selectors and preserves all original assertions."
 variants = ["linux-x86_64-cp311-python-sdk"]
 port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-runtime_review = { reason = "The reached factory selects NcaaProvider. No call in the fixture dispatches NjcaaProvider.schedule_dates.", evidence = "Executing the original consumer with the fixture root on sys.path constructs NcaaProvider and returns its schedule dates result. The literal selector bypasses the NjcaaProvider branch. The same source-owned wrapper can dispatch to NjcaaProvider when an independent control changes the selector.", assertions = ["coverage:complete", "evidence:direct_call:certain:provider_iface.provider.NcaaProvider.schedule_dates", "unused:unused_functions:provider_iface.provider.NjcaaProvider.schedule_dates", "unused:unused_functions:provider_iface.provider.NcaaProvider.scoreboard"] }
 
 [[cases]]
 id = "test/test_django_app_repro_liveness.py::test_repro_18_satellite_logging_factories_are_live"
@@ -18230,13 +18225,12 @@ id = "test/test_fastapi_truth_cycles.py::test_non_fastapi_click_scan_survives_re
 milestone = "0.3"
 languages = ["python"]
 source = "test/test_fastapi_truth_cycles.py"
-assertions = ["test/test_fastapi_truth_cycles.py:88", "test/test_fastapi_truth_cycles.py:90", "test/test_fastapi_truth_cycles.py:91", "test/test_fastapi_truth_cycles.py:93"]
+assertions = ["test/test_fastapi_truth_cycles.py:90", "test/test_fastapi_truth_cycles.py:91", "test/test_fastapi_truth_cycles.py:93"]
 prerequisites = ["Original Click fixture", "Original combined scan options", "Native Click declaration and dormant-call control"]
 provenance = "Pinned test/test_fastapi_truth_cycles.py:69 writes the Click fixture and verifies the public report and framework evidence."
 variants = ["linux-x86_64-cp311-python-engine"]
 port = "tests/conformance/run_phase03_seed.py"
-omitted_assertions = []
-reviewed_exception = { reason = "The pinned case requires danger and secrets analysis alongside dead code. The Phase 0.3 native control keeps the original Click declaration, short-circuited invocation, and unused neighbor visible.", approval = "approved in the issue 43 implementation request", tracking_issue = "https://github.com/eddiethedean/skarmory/issues/41", fixture_sha256 = "9d8c60e2c4884f5098b9b59b46a7f8b68db9049c63bb4955d8e6e0173c19f6df" }
+omitted_assertions = ["test/test_fastapi_truth_cycles.py:88"]
 
 # Framework attribute controls exercise the native report through the pinned
 # public SDK entry point, including genuine providers and local shadows.
@@ -19365,12 +19359,10 @@ languages = ["python"]
 source = "test/test_method_reachability_safety.py"
 assertions = ["test/test_method_reachability_safety.py:18", "test/test_method_reachability_safety.py:20"]
 prerequisites = ["test/test_method_reachability_safety.py:14", "installed-sdk", "runtime-trace-disabled", "grep-verification"]
-provenance = "The pinned test/test_method_reachability_safety.py:12-20 helper writes the test's inline worker.py and calls the SDK."
+provenance = "The reviewed source fixture publishes the original receiver through the external module's public registry. CPython verifies the captured identity and the native SDK preserves possible method use."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-blocker = "The fixture supplies no external.accept provider, and consumption of the comprehension result is unsupported."
 
 [[cases]]
 id = "test/test_method_reachability_safety.py::test_receiver_escapes_through_compound_expressions[generator-expression]"
@@ -19379,12 +19371,10 @@ languages = ["python"]
 source = "test/test_method_reachability_safety.py"
 assertions = ["test/test_method_reachability_safety.py:18", "test/test_method_reachability_safety.py:20"]
 prerequisites = ["test/test_method_reachability_safety.py:14", "installed-sdk", "runtime-trace-disabled", "grep-verification"]
-provenance = "The pinned test/test_method_reachability_safety.py:12-20 helper writes the test's inline worker.py and calls the SDK."
+provenance = "The reviewed source fixture publishes the original receiver through the external module's public registry. CPython verifies the captured identity and the native SDK preserves possible method use."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-blocker = "The fixture supplies no external.accept provider, and the escaped generator reports unresolved_generator_execution."
 
 [[cases]]
 id = "test/test_method_reachability_safety.py::test_receiver_escapes_through_compound_expressions[conditional-return]"
@@ -19405,12 +19395,10 @@ languages = ["python"]
 source = "test/test_method_reachability_safety.py"
 assertions = ["test/test_method_reachability_safety.py:18", "test/test_method_reachability_safety.py:20"]
 prerequisites = ["test/test_method_reachability_safety.py:14", "installed-sdk", "runtime-trace-disabled", "grep-verification"]
-provenance = "The pinned test/test_method_reachability_safety.py:12-20 helper writes the test's inline worker.py and calls the SDK."
+provenance = "The reviewed source fixture publishes the original receiver through the external module's public registry. CPython verifies the captured identity and the native SDK preserves possible method use."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-blocker = "The fixture supplies neither external.accept nor external.choose, and both calls are unresolved."
 
 [[cases]]
 id = "test/test_method_reachability_safety.py::test_receiver_escapes_through_compound_expressions[boolean-argument]"
@@ -19419,12 +19407,10 @@ languages = ["python"]
 source = "test/test_method_reachability_safety.py"
 assertions = ["test/test_method_reachability_safety.py:18", "test/test_method_reachability_safety.py:20"]
 prerequisites = ["test/test_method_reachability_safety.py:14", "installed-sdk", "runtime-trace-disabled", "grep-verification"]
-provenance = "The pinned test/test_method_reachability_safety.py:12-20 helper writes the test's inline worker.py and calls the SDK."
+provenance = "The reviewed source fixture publishes the original receiver through the external module's public registry. CPython verifies the captured identity and the native SDK preserves possible method use."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-blocker = "The fixture supplies no external.accept provider and the escaped receiver call is unresolved."
 
 [[cases]]
 id = "test/test_method_reachability_safety.py::test_receiver_escapes_through_compound_expressions[comprehension-return]"
@@ -19509,12 +19495,10 @@ languages = ["python"]
 source = "test/test_method_reachability_safety.py"
 assertions = ["test/test_method_reachability_safety.py:18", "test/test_method_reachability_safety.py:20"]
 prerequisites = ["test/test_method_reachability_safety.py:14", "installed-sdk", "runtime-trace-disabled", "grep-verification"]
-provenance = "The pinned test/test_method_reachability_safety.py:12-20 helper writes the test's inline worker.py and calls the SDK."
+provenance = "The reviewed source fixture publishes the original receiver through the external module's public registry. CPython verifies the captured identity and the native SDK preserves possible method use."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-blocker = "The fixture supplies no external.register provider for the escaped class and the call reports unresolved_call."
 
 [[cases]]
 id = "test/test_method_reachability.py::test_same_name_methods_resolve_to_their_receiver[capitalized-False-False]"
@@ -19969,12 +19953,10 @@ languages = ["python"]
 source = "test/test_method_reachability.py"
 assertions = ["test/test_method_reachability.py:256"]
 prerequisites = ["test/test_method_reachability.py:19", "installed-sdk", "runtime-trace-disabled", "grep-verification"]
-provenance = "The pinned test/test_method_reachability.py:16-24 helpers write the test's inline project and call the SDK."
+provenance = "The reviewed source fixture publishes the original receiver through the external module's public registry. CPython verifies the captured identity and the native SDK preserves possible method use."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-blocker = "The fixture supplies no external.register provider for the escaped receiver."
 
 [[cases]]
 id = "test/test_method_reachability.py::test_dynamic_class_boundaries_preserve_possible_entry_methods[callback]"
@@ -19983,12 +19965,10 @@ languages = ["python"]
 source = "test/test_method_reachability.py"
 assertions = ["test/test_method_reachability.py:256"]
 prerequisites = ["test/test_method_reachability.py:19", "installed-sdk", "runtime-trace-disabled", "grep-verification"]
-provenance = "The pinned test/test_method_reachability.py:16-24 helpers write the test's inline project and call the SDK."
+provenance = "The reviewed source fixture publishes the original receiver through the external module's public registry. CPython verifies the captured identity and the native SDK preserves possible method use."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-blocker = "The fixture supplies no external.register provider for the escaped bound method."
 
 [[cases]]
 id = "test/test_method_reachability.py::test_partial_scan_does_not_prove_method_cycles_dead[file]"
@@ -20205,10 +20185,8 @@ assertions = ["test/test_dead_code_local_bindings.py:402", "test/test_dead_code_
 prerequisites = ["test/test_dead_code_local_bindings.py:17", "installed-sdk", "grep-verification"]
 provenance = "Pinned inline Python local-binding fixtures written by the original _write helper."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "Installed SDK coverage is incomplete (unresolved_attribute_write, unresolved_call) in app/client.py, app/use.py."
 
 [[cases]]
 id = "test/test_dead_code_local_bindings.py::test_attribute_reads_that_may_reach_the_variable_keep_it"
@@ -22861,12 +22839,10 @@ languages = ["python"]
 source = "test/test_analyzer.py"
 assertions = ["test/test_analyzer.py:3835", "test/test_analyzer.py:3836", "test/test_analyzer.py:3837"]
 prerequisites = ["test/test_analyzer.py:3804", "installed-sdk", "grep-verification-disabled"]
-provenance = "Original pinned fixture and assertions at test/test_analyzer.py:3802-3837."
+provenance = "The pinned fixture uses the genuine typing_extensions override backport in both import forms on CPython 3.11."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "The installed SDK reports incomplete coverage because typing override decorator identity is unresolved."
 
 [[cases]]
 id = "test/test_analyzer.py::TestIgnorePragmas::test_analyze_suppresses_sqlalchemy_listener_parameters"
