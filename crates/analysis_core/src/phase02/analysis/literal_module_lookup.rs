@@ -55,6 +55,11 @@ impl Graph<'_> {
         ) {
             return false;
         }
+        // These descriptors take precedence over an identically named import
+        // in the module namespace.
+        if matches!(lookup.member, "__class__" | "__dict__") {
+            return false;
+        }
         let Some(member) = self.local(target, lookup.member, END) else {
             return false;
         };

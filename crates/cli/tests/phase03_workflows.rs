@@ -391,6 +391,21 @@ fn literal_module_lookup_respects_cpython_loader_precedence() {
 }
 
 #[test]
+fn literal_module_lookup_respects_module_data_descriptors() {
+    for member in ["__class__", "__dict__"] {
+        let source = TERMINAL_LITERAL_LOOKUP.replace("numbers", member);
+        let provider = format!("import math as {member}\nimport os as unused\n");
+        let root = project(&[
+            ("data/__init__.py", ""),
+            ("data/providers.py", &provider),
+            ("app.py", &source),
+        ]);
+        let report = scan_with_grep(root.path(), &["--confidence", "0"], 2, true);
+        assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+    }
+}
+
+#[test]
 fn stdlib_clock_logging_and_mock_patch_keep_only_read_imports() {
     let tests = concat!(
         "import logging\n",
