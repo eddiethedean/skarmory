@@ -19209,6 +19209,70 @@ run()
     }
 
     #[test]
+    fn phase03_factory_dispatch_proves_only_the_methods_for_finite_call_inputs() {
+        let providers = "class First:\n    def run(self, value): return value\n\
+                         class Second:\n    @staticmethod\n    def run(value): return value\n\
+                         class Unrelated:\n    def run(self, value): return value\n\
+                         def build(kind):\n    if kind == 'first': return First()\n    return Second()\n";
+        let report = |receiver: &str, selector: &str, providers: &str| {
+            let source = format!(
+                "from providers import build\ndef dispatch(kind):\n{receiver}\ndispatch({selector})\n"
+            );
+            analyze_phase03(
+                &[
+                    module("app.py", "app", &source),
+                    module("providers.py", "providers", providers),
+                ],
+                &[],
+            )
+        };
+        let rescued = |report: &Analysis, class: &str, certainty| {
+            report.evidence.iter().any(|event| {
+                event.full_name == format!("providers.{class}.run")
+                    && event.kind == SOURCE_FACTORY_METHOD
+                    && event.certainty == certainty
+            })
+        };
+        for receiver in [
+            "    provider = build(kind)\n    return provider.run(kind)",
+            "    return build(kind).run(kind)",
+        ] {
+            let alternatives = report(receiver, "'first' if __debug__ else 'second'", providers);
+            assert!(alternatives.issues.is_empty(), "{:?}", alternatives.issues);
+            assert!(rescued(&alternatives, "First", "possible"));
+            assert!(rescued(&alternatives, "Second", "possible"));
+            assert!(!rescued(&alternatives, "Unrelated", "possible"));
+
+            let selected = report(receiver, "'first'", providers);
+            assert!(selected.issues.is_empty(), "{:?}", selected.issues);
+            assert!(rescued(&selected, "First", "certain"));
+            assert!(
+                selected
+                    .findings
+                    .iter()
+                    .any(|finding| finding.full_name == "providers.Second.run")
+            );
+
+            let opaque = report(receiver, "'first' if __debug__ else object()", providers);
+            assert!(
+                opaque
+                    .issues
+                    .iter()
+                    .any(|issue| issue.kind == "unresolved_call")
+            );
+
+            let shadowed = format!("def staticmethod(value): return value\n{providers}");
+            let unknown = report(receiver, "'second'", &shadowed);
+            assert!(
+                unknown
+                    .issues
+                    .iter()
+                    .any(|issue| issue.kind == "unresolved_call")
+            );
+        }
+    }
+
+    #[test]
     fn phase03_global_cell_replay_requires_the_only_invocation_to_be_last() {
         let source = r#"
 class First:

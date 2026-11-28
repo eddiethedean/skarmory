@@ -134,6 +134,7 @@ fn proof_provider_members() -> impl Iterator<Item = (&'static str, &'static [&'s
                 "str",
                 "print",
                 "classmethod",
+                "staticmethod",
                 "setattr",
                 "type",
                 "globals",

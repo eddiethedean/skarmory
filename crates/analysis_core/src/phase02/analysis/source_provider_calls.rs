@@ -97,7 +97,7 @@ impl<'a> Graph<'a> {
         {
             return false;
         }
-        let Some((name, member, supplied)) = provider_member(returned) else {
+        let Some((receiver, member, supplied)) = provider_member_call(returned) else {
             return false;
         };
         if member.starts_with("__")
@@ -115,48 +115,36 @@ impl<'a> Graph<'a> {
         {
             return false;
         }
-        let receiver = if let Some(initializer) = initializer {
-            let StatementKind::Assign {
-                names,
-                value: Some(expression),
-                annotation: None,
-            } = &initializer.kind
-            else {
-                return false;
-            };
-            let [assigned] = names.as_slice() else {
-                return false;
-            };
-            let ExpressionKind::Call { arguments, .. } = &expression.kind else {
-                return false;
-            };
-            let [selector] = arguments.as_slice() else {
-                return false;
-            };
-            if assigned.text != name
-                || self
-                    .parameter_binding(scope, selector, initializer.at)
-                    .is_none()
+        let receiver = match (initializer, &receiver.kind) {
+            (Some(initializer), ExpressionKind::Name(name)) => {
+                let StatementKind::Assign {
+                    names,
+                    value: Some(expression),
+                    annotation: None,
+                } = &initializer.kind
+                else {
+                    return false;
+                };
+                if !matches!(names.as_slice(), [assigned] if assigned.text == *name) {
+                    return false;
+                }
+                self.factory_provider_receiver(scope, expression, initializer.at)
+            }
+            (None, ExpressionKind::Name(name))
+                if wrapper
+                    .parameters
+                    .iter()
+                    .any(|parameter| parameter.text == *name) =>
             {
-                return false;
+                Some(ProviderReceiver::Argument)
             }
-            let ExpressionKind::Name(selector) = &selector.kind else {
-                unreachable!("a parameter binding is a name")
-            };
-            ProviderReceiver::Factory {
-                expression,
-                before: initializer.at,
-                selector,
+            (None, ExpressionKind::Call { .. }) if !bound_wrapper => {
+                self.factory_provider_receiver(scope, receiver, returned_at)
             }
-        } else {
-            if !wrapper
-                .parameters
-                .iter()
-                .any(|parameter| parameter.text == name)
-            {
-                return false;
-            }
-            ProviderReceiver::Argument
+            _ => None,
+        };
+        let Some(receiver) = receiver else {
+            return false;
         };
         self.source_provider_calls.insert(
             owner,
@@ -177,6 +165,34 @@ impl<'a> Graph<'a> {
             },
         );
         true
+    }
+
+    fn factory_provider_receiver(
+        &self,
+        scope: ScopeId,
+        expression: &'a Expression,
+        before: Location,
+    ) -> Option<ProviderReceiver<'a>> {
+        let ExpressionKind::Call {
+            arguments,
+            keywords,
+            ..
+        } = &expression.kind
+        else {
+            return None;
+        };
+        let [argument] = arguments.as_slice() else {
+            return None;
+        };
+        let ExpressionKind::Name(selector) = &argument.kind else {
+            return None;
+        };
+        (keywords.is_empty() && self.parameter_binding(scope, argument, before).is_some())
+            .then_some(ProviderReceiver::Factory {
+                expression,
+                before,
+                selector,
+            })
     }
 
     pub(super) fn is_bound_source_provider_wrapper(&self, owner: SymbolId) -> bool {
@@ -448,24 +464,24 @@ impl<'a> Graph<'a> {
                 .filter(|call| reach.scopes.contains(&call.caller))
                 .take(MAX_PROVIDER_CALLS + 1)
                 .map(|call| {
-                    let receiver = match site.receiver {
-                        ProviderReceiver::Argument => call.fresh_provider.map(ProviderInput::Class),
-                        ProviderReceiver::Factory { selector, .. } => match call
-                            .values
-                            .get(selector)
-                        {
-                            Some(Value::Text(value)) => Some(ProviderInput::Text(value.clone())),
-                            _ => None,
-                        },
-                    };
                     let bound = call.arguments_bound
                         && call.implicit_receiver == site.bound_wrapper
                         && !call.verified;
+                    let receivers = bound
+                        .then(|| match site.receiver {
+                            ProviderReceiver::Argument => call
+                                .fresh_provider
+                                .map(|argument| vec![ProviderInput::Class(argument)]),
+                            ProviderReceiver::Factory { selector, .. } => {
+                                provider_choices(call.values.get(selector)?)
+                            }
+                        })
+                        .flatten();
                     (
                         call.caller,
                         call.at,
                         call.conditional,
-                        receiver.filter(|_| bound),
+                        receivers,
                         call.bound_class,
                     )
                 })
@@ -493,54 +509,68 @@ impl<'a> Graph<'a> {
                     complete = false;
                     continue;
                 }
-                let Some((target, class)) = input.and_then(|input| {
-                    self.source_provider_target(site, input, access, &invalidated)
-                }) else {
+                let Some(inputs) = input else {
                     complete = false;
                     continue;
                 };
-                let literal_text_dispatch = site.literal_text_argument
-                    && matches!(self.symbols[target].binding, Binding::Definition(method, _)
-                        if literal_text_method_parameter(method).is_some());
-                let unpacked = self
-                    .unpacked_source_provider_calls
-                    .contains(&(caller, position(at)));
-                if (unpacked || site.bound_wrapper && !literal_text_dispatch)
-                    && !self.source_provider_returns_scalar(target, &invalidated, 0)
-                {
-                    self.scope_issue(
-                        caller,
-                        at,
-                        "unresolved_finalizer",
-                        if unpacked {
-                            "the unpacked provider call may return a value with an unmodeled finalizer"
-                        } else {
-                            "the bound provider call may return a value with an unmodeled finalizer"
-                        },
-                    );
-                }
-                self.direct.insert(target);
-                let certainty = if possible || conditional {
+                let certainty = if possible || conditional || inputs.len() > 1 {
                     "possible"
                 } else {
                     "certain"
                 };
-                reach
-                    .deferred_method_receivers
-                    .entry(target)
-                    .or_default()
-                    .insert(class);
-                let kind = if literal_text_dispatch {
-                    LITERAL_TEXT_CALL
-                } else {
-                    "direct_call"
-                };
-                if !reach.evidence.contains(&(target, kind, certainty)) {
-                    pending.push_back(Edge {
-                        target,
-                        kind,
-                        certainty,
-                    });
+                for input in inputs {
+                    let Some((target, receiver)) =
+                        self.source_provider_target(site, input, access, &invalidated)
+                    else {
+                        complete = false;
+                        continue;
+                    };
+                    let literal_text_dispatch = site.literal_text_argument
+                        && matches!(self.symbols[target].binding, Binding::Definition(method, _)
+                            if literal_text_method_parameter(method).is_some());
+                    let unpacked = self
+                        .unpacked_source_provider_calls
+                        .contains(&(caller, position(at)));
+                    if (unpacked || site.bound_wrapper && !literal_text_dispatch)
+                        && !self.source_provider_returns_scalar(target, &invalidated, 0)
+                    {
+                        self.scope_issue(
+                            caller,
+                            at,
+                            "unresolved_finalizer",
+                            if unpacked {
+                                "the unpacked provider call may return a value with an unmodeled finalizer"
+                            } else {
+                                "the bound provider call may return a value with an unmodeled finalizer"
+                            },
+                        );
+                    }
+                    self.direct.insert(target);
+                    if let Some(class) = receiver {
+                        reach
+                            .deferred_method_receivers
+                            .entry(target)
+                            .or_default()
+                            .insert(class);
+                    }
+                    let kind = if literal_text_dispatch {
+                        LITERAL_TEXT_CALL
+                    } else {
+                        "direct_call"
+                    };
+                    let factory = matches!(site.receiver, ProviderReceiver::Factory { .. });
+                    for kind in [Some(kind), factory.then_some(SOURCE_FACTORY_METHOD)]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if !reach.evidence.contains(&(target, kind, certainty)) {
+                            pending.push_back(Edge {
+                                target,
+                                kind,
+                                certainty,
+                            });
+                        }
+                    }
                 }
             }
             if complete {
@@ -612,7 +642,8 @@ impl<'a> Graph<'a> {
         input: ProviderInput,
         access: (ScopeId, Location),
         invalidated: &BTreeSet<SymbolId>,
-    ) -> Option<(SymbolId, SymbolId)> {
+    ) -> Option<(SymbolId, Option<SymbolId>)> {
+        let from_factory = matches!(site.receiver, ProviderReceiver::Factory { .. });
         let class = match (site.receiver, input) {
             (ProviderReceiver::Argument, ProviderInput::Class(argument)) => {
                 if let Some((assigned, called)) = argument.assignment
@@ -653,7 +684,7 @@ impl<'a> Graph<'a> {
         };
         if !self.source_provider_definition_precedes(class, access)
             || !self.plain_default_provider(class, access, invalidated)
-            || (site.bound_wrapper || site.literal_text_argument)
+            || (site.bound_wrapper || site.literal_text_argument || from_factory)
                 && self
                     .class_member_at(class, "__del__", 0, Some(access))
                     .is_some()
@@ -668,12 +699,35 @@ impl<'a> Graph<'a> {
         let Binding::Definition(method, _) = self.symbols[invocation.target].binding else {
             return None;
         };
-        (!invocation.verified
-            && matches!(invocation.receiver, Receiver::Ordinary)
-            && !invalidated.contains(&invocation.target)
+        if invocation.verified
+            || !matches!(invocation.receiver, Receiver::Ordinary)
+            || invalidated.contains(&invocation.target)
+        {
+            return None;
+        }
+        if field_dispatch::plain_method(method, site.supplied + 1)
             && !self.receiver_conflicts(invocation.bind_receiver(Receiver::Bound(class)))
-            && field_dispatch::plain_method(method, site.supplied + 1))
-        .then_some((invocation.target, class))
+        {
+            return Some((invocation.target, Some(class)));
+        }
+        if from_factory
+            && method.kind == DefinitionKind::Function
+            && !method.is_generator
+            && method.simple_positional_parameters
+            && method.defaults.is_empty()
+            && method.parameters.len() == site.supplied
+            && let [decorator] = method.decorators.as_slice()
+            && let method_scope = self.symbols[invocation.target].scope
+            && self.scopes[method_scope].owner == Some(class)
+            && matches!(self.probe_identity(method_scope, decorator, method.name.at),
+                Value::Provider(name) if name == "builtins.staticmethod")
+            && self
+                .module_member_write("builtins", "staticmethod", (method_scope, method.name.at))
+                .is_none()
+        {
+            return Some((invocation.target, None));
+        }
+        None
     }
 
     pub(super) fn source_provider_definition_precedes(
@@ -736,6 +790,21 @@ enum ProviderInput {
     Text(String),
 }
 
+fn provider_choices(value: &Value) -> Option<Vec<ProviderInput>> {
+    fn text_input(value: &Value) -> Option<ProviderInput> {
+        match value {
+            Value::Text(text) => Some(ProviderInput::Text(text.clone())),
+            _ => None,
+        }
+    }
+    match value {
+        Value::Alternatives(values) if !values.is_empty() && values.len() <= MAX_PROVIDER_CALLS => {
+            values.iter().map(text_input).collect()
+        }
+        _ => Some(vec![text_input(value)?]),
+    }
+}
+
 fn fresh_assignment(statement: &Statement) -> Option<(&Name, &Expression)> {
     let StatementKind::Assign {
         names,
@@ -780,6 +849,14 @@ pub(super) fn literal_text_method_parameter(method: &Definition) -> Option<&Name
 }
 
 fn provider_member(expression: &Expression) -> Option<(&str, &str, &[Expression])> {
+    let (receiver, member, arguments) = provider_member_call(expression)?;
+    let ExpressionKind::Name(receiver) = &receiver.kind else {
+        return None;
+    };
+    Some((receiver, member, arguments))
+}
+
+fn provider_member_call(expression: &Expression) -> Option<(&Expression, &str, &[Expression])> {
     let ExpressionKind::Call {
         function,
         arguments,
@@ -789,9 +866,6 @@ fn provider_member(expression: &Expression) -> Option<(&str, &str, &[Expression]
         return None;
     };
     let ExpressionKind::Member(receiver, member) = &function.kind else {
-        return None;
-    };
-    let ExpressionKind::Name(receiver) = &receiver.kind else {
         return None;
     };
     keywords.is_empty().then_some((receiver, member, arguments))
