@@ -1351,10 +1351,17 @@ fn source_dispatch_proves_a_string_parameter_from_a_literal_forwarded_argument()
         "{report}"
     );
 
-    let dynamic = format!("{source}Live().handle(13)\n");
-    let root = project(&[("service.py", &dynamic)]);
-    let report = scan(root.path(), &["--json", "--confidence", "0"], 2);
-    assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+    for dynamic in [
+        format!("{source}Live().handle(13)\n"),
+        source.replace(
+            "class Live:\n",
+            "class Live:\n    def __del__(self): print('released')\n",
+        ),
+    ] {
+        let root = project(&[("service.py", &dynamic)]);
+        let report = scan(root.path(), &["--json", "--confidence", "0"], 2);
+        assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+    }
 }
 
 #[test]

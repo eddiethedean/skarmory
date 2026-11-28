@@ -5738,7 +5738,7 @@ impl<'a> Graph<'a> {
                 && matches!(invocation.receiver, Receiver::Explicit(Some(_)))
                 && owner != Some(class))
         {
-            if specialized && scope != self.scopes[scope].file && !atexit {
+            if specialized && (scope != self.scopes[scope].file || kind != "direct_call") {
                 // The initializer proof is scoped to module calls. A dormant
                 // nested call must not change the receiver of an active call.
                 self.scope_issue(
@@ -5869,6 +5869,7 @@ impl<'a> Graph<'a> {
                 } else {
                     "possible"
                 };
+                let specialized = self.fresh_explicit_receiver_methods.contains(&owner);
                 for class in receivers {
                     if !self.resolved_receiver_calls.insert((index, class)) {
                         continue;
@@ -5880,13 +5881,22 @@ impl<'a> Graph<'a> {
                     {
                         Some(Value::ConstantFunction) => {}
                         Some(Value::UnittestComparison) if call.bounded_comparison => {}
-                        Some(Value::Callable(invocation)) => self.invoke(
-                            call.scope,
-                            invocation.bind_receiver(Receiver::Bound(class)),
-                            "direct_call",
-                            certainty,
-                            call.at,
-                        ),
+                        Some(Value::Callable(invocation))
+                            if !specialized
+                                || self.source_provider_returns_scalar(
+                                    invocation.target,
+                                    &BTreeSet::new(),
+                                    0,
+                                ) =>
+                        {
+                            self.invoke(
+                                call.scope,
+                                invocation.bind_receiver(Receiver::Bound(class)),
+                                "direct_call",
+                                certainty,
+                                call.at,
+                            )
+                        }
                         _ => {
                             if self.receiver_call_issues.insert(index) {
                                 self.scope_issue(
@@ -18871,6 +18881,20 @@ class Second:
                 .issues
                 .iter()
                 .any(|issue| issue.kind == "unresolved_call")
+        );
+
+        let mixed = drops_result
+            .replace("return Result()", "return 2")
+            .replace("return 1", "return Result()")
+            + "First().run()\n";
+        let report = analyze_phase03(&[module("main.py", "main", &mixed)], &[]);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == "unresolved_call"),
+            "{:?}",
+            report.issues
         );
     }
 

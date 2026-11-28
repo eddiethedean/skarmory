@@ -652,7 +652,7 @@ impl<'a> Graph<'a> {
         };
         if !self.source_provider_definition_precedes(class, access)
             || !self.plain_default_provider(class, access, invalidated)
-            || site.bound_wrapper
+            || (site.bound_wrapper || site.literal_text_argument)
                 && self
                     .class_member_at(class, "__del__", 0, Some(access))
                     .is_some()
