@@ -4102,6 +4102,44 @@ impl<'a> Graph<'a> {
         Some(self.binding(attribute, END, depth + 1))
     }
 
+    fn plain_protocol_metadata(
+        &self,
+        definition: &Definition,
+        scope: ScopeId,
+        access: Option<(ScopeId, Location)>,
+    ) -> bool {
+        let site = access.unwrap_or((scope, definition.name.at));
+        // A simple protocol's subclass hook only installs typing metadata.
+        // Calls or ordinary members inherited from Protocol remain unresolved.
+        !definition.has_class_keywords()
+            && definition.decorators.is_empty()
+            && self.imported_module_write("typing", site).is_none()
+            && [
+                "Protocol",
+                "_ProtocolMeta",
+                "_get_protocol_attrs",
+                "_no_init_or_replace_init",
+            ]
+            .iter()
+            .all(|member| self.module_member_write("typing", member, site).is_none())
+            && self
+                .module_member_write("typing.Protocol", "__init_subclass__", site)
+                .is_none()
+            && body_without_docstring(definition).iter().all(|statement| {
+                matches!(&statement.kind, StatementKind::Define(method)
+                if method.kind == DefinitionKind::Function
+                    && !method.name.text.starts_with("__")
+                    && method.decorators.is_empty()
+                    && method.defaults.is_empty()
+                    && !method.is_generator
+                    && body_without_docstring(method).iter().all(|entry| {
+                        matches!(&entry.kind, StatementKind::Evaluate(Expression {
+                            kind: ExpressionKind::Scalar(_), ..
+                        }))
+                    }))
+            })
+    }
+
     fn class_member_at(
         &mut self,
         id: SymbolId,
@@ -4191,6 +4229,14 @@ impl<'a> Graph<'a> {
                         "to_python" | "to_url" => Some(Value::Provider(format!("{base}.{name}"))),
                         _ => Some(Value::Unknown),
                     }
+                }
+                Value::Provider(base)
+                    if self.phase03
+                        && name == "__init_subclass__"
+                        && base == "typing.Protocol"
+                        && self.plain_protocol_metadata(definition, decl_scope, access) =>
+                {
+                    None
                 }
                 Value::Provider(base)
                     if name == "__init_subclass__" && builtin_noop_subclass_hook(&base) =>
@@ -4366,6 +4412,13 @@ impl<'a> Graph<'a> {
                 if builtin_noop_subclass_hook(&name)
                     || self.phase03
                         && (name == "builtins.type"
+                            || single_base
+                                && name == "typing.Protocol"
+                                && self.plain_protocol_metadata(
+                                    subclass,
+                                    scope,
+                                    Some((scope, at)),
+                                )
                             || framework_managed_base(&name)
                             || self.wagtail_declaration_base(&name)
                             || self.wagtail_plain_snippet_base(&name, subclass)

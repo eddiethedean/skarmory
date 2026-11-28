@@ -1289,6 +1289,26 @@ fn gate_coverage_is_independent_of_the_verdict_and_display_filters() {
 }
 
 #[test]
+fn a_protocol_base_does_not_call_implementation_methods_when_the_class_is_referenced() {
+    let source = concat!(
+        "from typing import Protocol\n",
+        "class Handler(Protocol):\n",
+        "    def handle(self, payload: str) -> str: ...\n",
+        "class LegacyHandler(Handler):\n",
+        "    def handle(self, payload: str) -> str: return payload.lower()\n",
+        "REGISTRY = {'legacy': LegacyHandler}\n",
+    );
+    let root = project(&[("service.py", source)]);
+    let report = scan(root.path(), &["--json", "--confidence", "0"], 0);
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    assert!(items(&report, "unused_classes").is_empty(), "{report}");
+    assert!(
+        names(&report, "unused_functions").contains(&"LegacyHandler.handle"),
+        "{report}"
+    );
+}
+
+#[test]
 fn constructor_receiver_alias_replaces_the_method_of_a_fresh_instance() {
     let source = concat!(
         "def called(): return 1\n",
