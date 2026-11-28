@@ -142,3 +142,43 @@ fn terminal_atexit_dispatch_abstains_for_additional_shutdown_effects() {
         );
     }
 }
+
+#[test]
+fn terminal_atexit_dispatch_checks_the_binding_at_each_startup_call() {
+    let startup = "def dispatch(receiver): return receiver.accept()\ndispatch(Local())";
+    let rebound = WORKER.replace(startup, &format!("class dispatch: pass\n{startup}"));
+    let early = WORKER.replace(
+        startup,
+        "class dispatch: pass\ndispatch(Local())\ndef dispatch(receiver): return receiver.accept()",
+    );
+    for grep in [false, true] {
+        let (code, report) = scan(&rebound, Some(PROVIDER), grep);
+        assert_eq!(code, 0, "{report}");
+        assert!(
+            has_evidence(&report, "worker.Local.accept", "direct_call", "certain"),
+            "{report}"
+        );
+        assert!(
+            has_evidence(
+                &report,
+                "worker.Remote.accept",
+                "atexit_provider_call",
+                "possible"
+            ),
+            "{report}"
+        );
+
+        let (code, report) = scan(&early, Some(PROVIDER), grep);
+        assert_eq!(code, 2, "{report}");
+        assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+        assert!(
+            !has_evidence(
+                &report,
+                "worker.Remote.accept",
+                "atexit_provider_call",
+                "possible"
+            ),
+            "{report}"
+        );
+    }
+}

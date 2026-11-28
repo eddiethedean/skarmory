@@ -88,7 +88,7 @@ impl<'a> Graph<'a> {
             || !self.closed_atexit_provider(scope, import, at)
             || !prefix
                 .iter()
-                .all(|statement| self.quiet_atexit_prefix(scope, statement, wrapper))
+                .all(|statement| self.quiet_atexit_prefix(scope, statement, owner, wrapper))
         {
             return false;
         }
@@ -155,6 +155,7 @@ impl<'a> Graph<'a> {
         &mut self,
         scope: ScopeId,
         statement: &Statement,
+        owner: SymbolId,
         wrapper: &Definition,
     ) -> bool {
         match &statement.kind {
@@ -170,7 +171,8 @@ impl<'a> Graph<'a> {
                     },
                 ..
             }) if keywords.is_empty()
-                && matches!(&function.kind, ExpressionKind::Name(name) if name == &wrapper.name.text) =>
+                && matches!(&function.kind, ExpressionKind::Name(name)
+                    if self.local(scope, name, statement.at) == Some(owner)) =>
             {
                 matches!(arguments.as_slice(), [argument]
                     if self.plain_provider_constructor(scope, argument, statement.at).is_some())
