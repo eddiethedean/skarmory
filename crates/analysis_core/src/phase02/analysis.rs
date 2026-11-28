@@ -70,6 +70,7 @@ mod starlette;
 mod subclass_discovery;
 mod terminal;
 mod traitlets;
+mod typing_generics;
 mod wagtail;
 
 pub(super) use django_templates::TemplateProject;
@@ -104,6 +105,8 @@ enum Value {
     CommandNamespaceGet(ScopeId),
     FrameworkCode(SymbolId),
     Provider(String),
+    TypingTypeVariable,
+    TypingGenericAlias,
     WarningPrintReplacement,
     StdlibLogger,
     StdlibLoggerInfo,
@@ -4543,6 +4546,14 @@ impl<'a> Graph<'a> {
             Value::Callable(Invocation { target: id, .. }) if self.is_class(id) => {
                 self.class_member_at(id, "__init_subclass__", 0, Some((scope, at)))
             }
+            Value::TypingGenericAlias
+                if single_base
+                    && !subclass.has_class_keywords()
+                    && subclass.decorators.is_empty()
+                    && body_without_docstring(subclass).is_empty() =>
+            {
+                None
+            }
             Value::MissingFrameworkMember => None,
             Value::Provider(name)
                 if builtin_noop_subclass_hook(&name)
@@ -5010,6 +5021,18 @@ impl<'a> Graph<'a> {
                 arguments,
                 keywords,
             } => match self.call_target_identity(scope, function, before, depth + 1) {
+                Value::Provider(name)
+                    if name == typing_generics::TYPE_VAR
+                        && self.bounded_type_variable(CallArguments {
+                            scope,
+                            before,
+                            at: expression.at,
+                            positional: arguments,
+                            keywords,
+                        }) =>
+                {
+                    Value::TypingTypeVariable
+                }
                 Value::Provider(provider)
                     if self.phase03 && mcp_tools::is_server_provider(&provider) =>
                 {
@@ -5676,6 +5699,9 @@ impl<'a> Graph<'a> {
                     );
                 }
                 let index = recurse(self, index);
+                if self.bounded_generic_alias(&value, &index, (scope, before)) {
+                    return Value::TypingGenericAlias;
+                }
                 match (value, index) {
                     (Value::Mapping(items), Value::Text(index)) => items
                         .as_chunks::<2>()
@@ -7810,6 +7836,11 @@ impl<'a> Graph<'a> {
                             );
                         }
                     }
+                    Value::Provider(name)
+                        if name == typing_generics::TYPE_VAR
+                            && self.bounded_type_variable(CallArguments {
+                                scope, before, at: expr.at, positional: arguments, keywords,
+                            }) => {}
                     Value::Provider(name) if is_known_call(&name, self.phase03) => {
                         if self.phase03 {
                             for (index, arg) in arguments.iter().chain(keywords.iter().map(|(_, expr)| expr)).enumerate() {
@@ -8107,6 +8138,7 @@ impl<'a> Graph<'a> {
                 }
                 let key = self.identity(scope, index, before, 0);
                 if !(self.phase03 && is_typing_annotated(&mapping))
+                    && !self.bounded_generic_alias(&mapping, &key, (scope, before))
                     && (!Self::has_literal_mapping_keys(&mapping)
                         || !(key.is_builtin_scalar()
                             || self.is_module_getattr_parameter(scope, index, before)))
@@ -19185,6 +19217,49 @@ print(workers)
         let unrelated = source.replace("setattr(Worker,", "setattr(Unrelated,");
         let report = analyze_phase03(&[module("main.py", "main", &unrelated)], &[]);
         assert!(report.issues.is_empty(), "{:?}", report.issues);
+    }
+
+    #[test]
+    fn phase03_genuine_generic_base_preserves_local_forward_references() {
+        let source = r#"from typing import Generic, TypeVar
+from types_local import Parameter
+
+T = TypeVar("T")
+class Literal(Generic[T]):
+    pass
+
+def use(value: Literal["Parameter"] = None):
+    return value
+
+use()
+"#;
+        let run = |text: &str| {
+            analyze_phase03(
+                &[
+                    module("main.py", "main", text),
+                    module("types_local.py", "types_local", "class Parameter: pass\n"),
+                ],
+                &[],
+            )
+        };
+        let report = run(source);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert!(names(&report, Category::Import).is_empty());
+
+        for invalid in [
+            source.replace("Generic[T]", "Generic[str]"),
+            source.replace("Generic[T]", "Generic"),
+            source.replace("TypeVar(\"T\")", "TypeVar(\"T\", bound=str)"),
+            source.replace("T = TypeVar", "TypeVar = print\nT = TypeVar"),
+        ] {
+            let report = run(&invalid);
+            assert!(report.issues.iter().any(|issue| {
+                matches!(
+                    issue.kind,
+                    "unresolved_subscript" | "unresolved_subclass_hook"
+                )
+            }));
+        }
     }
 
     #[test]
