@@ -1,7 +1,7 @@
 # Reviewed seed for the pinned dead-code release gate.
 # The complete case inventory and remaining ports are still required.
 schema_version = 1
-reference_revision = "181a9d4c2863f33d593955a4bef24f5c63325481"
+reference_revision = "fc454fd537b83ccb5ceedbdc1a0fba86552e0729"
 inventory_complete = false
 
 [[variants]]
@@ -19431,12 +19431,10 @@ languages = ["python"]
 source = "test/test_method_reachability_safety.py"
 assertions = ["test/test_method_reachability_safety.py:18", "test/test_method_reachability_safety.py:20"]
 prerequisites = ["test/test_method_reachability_safety.py:14", "installed-sdk", "runtime-trace-disabled", "grep-verification"]
-provenance = "The pinned test/test_method_reachability_safety.py:12-20 helper writes the test's inline worker.py and calls the SDK."
+provenance = "CPython binds the original source-backed registry publisher to the class receiver and records the exact instance in the public registry."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-blocker = "The fixture supplies no external.invoke provider and class mutation reports unresolved_attribute_write."
 
 [[cases]]
 id = "test/test_method_reachability_safety.py::test_new_class_member_can_pass_receiver_to_external_code[foreign-descriptor]"

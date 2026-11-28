@@ -226,7 +226,7 @@ to fresh local names. An overwrite can release an object and run its finalizer.
 
 The inventory accounts for all 80 cases in the pinned
 `test_method_reachability.py` and `test_method_reachability_safety.py` suites.
-All 80 pass on frozen Skylos. The original assertions qualify 75 cases on
+All 80 pass on frozen Skylos. The original assertions qualify 76 cases on
 the installed Skarmory SDK and two on the native CLI in the local macOS
 ARM64 CPython 3.11 replay. CI checks that the frozen pytest IDs match the
 SDK and CLI inventory entries and replays the mapped cases on Linux.
@@ -307,7 +307,9 @@ CPython retains the original receiver, class, or bound method through direct
 publication, a finite list, or eager generator consumption. Skarmory records
 possible method reachability through the public registry. Private lists,
 dormant calls, and unknown providers have independent negative controls.
-The remaining three method cases have diagnostic receipts and block publication.
+A publisher installed on the class can receive and retain the original
+instance through normal method binding. The remaining two method cases have
+diagnostic receipts and block publication.
 
 Explicit `bool()` calls and `assert` reuse the native truth-test model.
 The analyzer follows `__bool__` when present and falls back to `__len__`

@@ -96,7 +96,8 @@ class DiagnosticPortTests(unittest.TestCase):
         self.assertIn(f"{binding}::test_local_read_through_locals_is_kept", release)
         self.assertIn(f"{binding}::test_local_read_by_another_frame_through_f_locals_is_kept", release)
         self.assertIn(f"{binding}::test_local_import_named_like_its_function_is_used", release)
-        self.assertIn(f"{binding}::test_variables_whose_same_named_attributes_read_other_objects_are_reported", diagnostics)
+        self.assertIn(f"{binding}::test_variables_whose_same_named_attributes_read_other_objects_are_reported", release)
+        self.assertIn(f"{binding}::test_attribute_reads_that_may_reach_the_variable_keep_it", diagnostics)
         self.assertFalse(release.keys() & diagnostics.keys())
 
 

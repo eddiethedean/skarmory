@@ -1805,7 +1805,7 @@ index 910e69e..19f2e34 100644
 -
      assert not {f"worker.{name}" for name in protected} & unused
 diff --git a/test/test_method_reachability_safety.py b/test/test_method_reachability_safety.py
-index cb639cb..9e8bd98 100644
+index cb639cb..900514d 100644
 --- a/test/test_method_reachability_safety.py
 +++ b/test/test_method_reachability_safety.py
 @@ -369,9 +369,9 @@ def test_receiver_escapes_through_compound_expressions(tmp_path, escape):
@@ -1825,6 +1825,15 @@ index cb639cb..9e8bd98 100644
 +        write_text_no_symlink(tmp_path / "external.py", f"records = []\n{capture}{chooser}")
 +    _assert_live(tmp_path, textwrap.dedent(source) + escape, "Worker.start", "Worker.finish", grep_verify=True)
 
+@@ -397,5 +397,5 @@ def test_new_class_member_can_pass_receiver_to_external_code(tmp_path, extension
+     """
+-    _assert_live(
+-        tmp_path,
+-        textwrap.dedent(source) + extension,
++    if extension.startswith("from external import invoke\n"):
++        write_text_no_symlink(tmp_path / "external.py", "records = []\ndef invoke(receiver): records.append(receiver)\n")
++    _assert_live(tmp_path, textwrap.dedent(source) + extension,
+         "Worker.start",
 @@ -466,4 +466,4 @@ def test_mangled_namespace_collision_keeps_actual_method_live(tmp_path, source,
  def test_instance_class_attribute_exposes_its_class(tmp_path):
 -    _assert_live(
