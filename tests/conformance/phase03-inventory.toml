@@ -20355,10 +20355,8 @@ assertions = ["test/test_dead_code_import_evidence.py:182", "test/test_dead_code
 prerequisites = ["test/test_dead_code_import_evidence.py:14", "test/test_dead_code_import_evidence.py:18", "installed-sdk", "grep-verification"]
 provenance = "Original pinned pytest case and inline project written by test/test_dead_code_import_evidence.py:13-14 using test/fixture_paths.py::write_fixture."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-blocker = "The importlib call, dynamic member, and subsequent subscript leave coverage incomplete."
 
 [[cases]]
 id = "test/test_dead_code_import_evidence.py::test_functions_registered_through_bound_container_methods_or_instances_are_live"

@@ -321,7 +321,7 @@ model leaves coverage incomplete.
 The frozen reference checks all 101 cases in `test_dead_code_local_bindings.py`,
 `test_dead_code_import_evidence.py`, and `test_provider_method_precision.py`.
 The inventory preserves the original assertions and grep modes. The
-installed-wheel replay qualifies 15 local-binding cases, 35 import-evidence
+installed-wheel replay qualifies 15 local-binding cases, 36 import-evidence
 cases, and 43 provider-method cases. Imports read in bounded quoted type
 annotations count as uses, including imports on each feasible conditional
 path. The analyzer skips `Literal` values and `Annotated` metadata when
@@ -375,6 +375,8 @@ can select the success or caught-raise suite when the project definitively
 supplies an inert initializer and the declared member. A write that could
 change the import target leaves coverage incomplete. Later self-copies and
 overwrites resolve against the bindings installed by that suite.
+A literal module attribute lookup records the `math` import read before a
+known missing dictionary key ends the caller.
 
 The provider cases compare original assertions with paired installed-wheel
 controls. An executed call on a fresh, unmodified source factory result records
@@ -391,7 +393,7 @@ does not itself justify treating the hook body as executed.
 
 Diagnostics retain incomplete coverage, failed assertions, and cases where
 the native report cannot establish the evidence required by the assertion.
-The remaining eight cases carry no release credit.
+The remaining seven cases carry no release credit.
 
 ### Dead-code proof regressions
 
@@ -430,8 +432,8 @@ can override `__subclasses__`. A straight-line direct assignment or genuine
 These calls provide no builtin discovery evidence. Literal enumeration of a
 selected module namespace can reach a subclass owned by that module. The
 reviewed deprecation fixture supplies the missing `configure()` call before
-the existing warning. The diagnostics record the two
-remaining SDK cases. The workflow checks the complete frozen case list against
+the existing warning. The diagnostics record the two remaining SDK cases.
+The workflow checks the complete frozen case list against
 the SDK, CLI, and engine inventory entries.
 
 ### Reachability integration
