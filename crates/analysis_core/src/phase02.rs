@@ -156,6 +156,8 @@ struct Evidence {
     full_name: String,
     kind: &'static str,
     certainty: &'static str,
+    #[serde(skip)]
+    suppression: Option<config::EntrypointSuppression>,
 }
 
 #[derive(Default)]
@@ -481,6 +483,8 @@ struct SymbolDecision {
 struct SymbolEvent {
     kind: &'static str,
     certainty: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suppression: Option<config::EntrypointSuppression>,
 }
 
 impl RetainedEvidence {
@@ -506,6 +510,7 @@ impl RetainedEvidence {
                         other => other,
                     },
                     certainty: event.certainty,
+                    suppression: event.suppression,
                 });
         }
         for event in verification {
@@ -519,6 +524,7 @@ impl RetainedEvidence {
                 .insert(SymbolEvent {
                     kind: "grep_rescue",
                     certainty: event.certainty,
+                    suppression: None,
                 });
         }
         Self::Grouped {

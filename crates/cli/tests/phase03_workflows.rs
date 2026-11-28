@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn git(root: &Path, args: &[&str]) {
     let result = Command::new("git")
@@ -181,6 +181,79 @@ fn phase03_configured_entrypoints_match_methods_and_short_qualified_names() {
             .any(|item| item["full_name"] == "app.Other.Nested"),
         "{report}"
     );
+}
+
+#[test]
+fn configured_class_entrypoints_preserve_the_first_matching_reason() {
+    let declaration = "from framework import Application\n\
+                       class OtherBase: pass\n\
+                       class _Main(Application):\n    def __init__(self): start()\n\
+                       def start(): pass\n\
+                       class _Other(Application): pass\n\
+                       class _Default: pass\n";
+    let root = project(&[
+        (
+            "pyproject.toml",
+            "[[tool.skylos.dead_code.entrypoints]]\n\
+             type = 'class'\nname = '_Main'\npath = 'app/main.py'\nbase_classes = ['Application']\n\
+             reason = 'custom app entrypoint'\n\
+             [[tool.skylos.dead_code.entrypoints]]\n\
+             type = 'class'\nname = '_Main'\npath = 'app/main.py'\nbase_classes = ['Application']\n\
+             reason = 'later rule'\n\
+             [[tool.skylos.dead_code.entrypoints]]\n\
+             type = 'class'\nname = '_Default'\n",
+        ),
+        ("framework.py", "class Application: pass\n"),
+        ("app/main.py", declaration),
+        (
+            "app/other.py",
+            "from framework import Application\nclass _Main(Application): pass\n",
+        ),
+    ]);
+    let matched = |report: &Value| {
+        report["dead_code_evidence"]["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|symbol| {
+                symbol["evidence"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|edge| edge["kind"] == "configured_entrypoint")
+                    .map(move |edge| {
+                        (
+                            symbol["qualified_name"].clone(),
+                            edge["suppression"].clone(),
+                        )
+                    })
+            })
+            .collect::<Vec<_>>()
+    };
+    let report = scan(root.path(), &["--json", "--confidence", "0"], 0);
+    let default = (
+        json!("app.main._Default"),
+        json!({"confidence": 0, "reason": "configured dead-code entrypoint", "suppression_code": "configured_entrypoint"}),
+    );
+    assert_eq!(
+        matched(&report),
+        [
+            default.clone(),
+            (
+                json!("app.main._Main"),
+                json!({"confidence": 0, "reason": "custom app entrypoint", "suppression_code": "configured_entrypoint"}),
+            ),
+        ]
+    );
+    assert!(!names(&report, "unused_functions").contains(&"start"));
+    fs::write(
+        root.path().join("app/main.py"),
+        declaration.replace("class _Main(Application)", "class _Main(OtherBase)"),
+    )
+    .unwrap();
+    let report = scan(root.path(), &["--json", "--confidence", "0"], 0);
+    assert_eq!(matched(&report), [default]);
+    assert!(names(&report, "unused_functions").contains(&"start"));
 }
 
 #[test]

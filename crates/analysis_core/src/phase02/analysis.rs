@@ -14,7 +14,7 @@ use skarmory_python::phase02::{
     Expression, ExpressionKind, Import, Name, Statement, StatementKind, is_private_name,
 };
 
-use super::config::{Entrypoint, FastapiRouterMode};
+use super::config::{CONFIGURED_ENTRYPOINT, Entrypoint, EntrypointSuppression, FastapiRouterMode};
 use super::{
     Analysis, AnalyzedFile, Category, DefinitionContext, Evidence, Finding, SOURCE_FACTORY_METHOD,
     WEAK_HELPER_FUNCTION,
@@ -771,6 +771,7 @@ pub(super) fn analyze_with_verification(
         source_provider_opaque_arguments: BTreeSet::new(),
         resolved_receiver_calls: BTreeSet::new(),
         receiver_call_issues: BTreeSet::new(),
+        entrypoint_suppressions: BTreeMap::new(),
         issues: Vec::new(),
         scope_issues: Vec::new(),
         probing_identity: false,
@@ -1056,6 +1057,7 @@ struct Graph<'a> {
     source_provider_opaque_arguments: BTreeSet<SymbolId>,
     resolved_receiver_calls: BTreeSet<(usize, SymbolId)>,
     receiver_call_issues: BTreeSet<usize>,
+    entrypoint_suppressions: BTreeMap<SymbolId, EntrypointSuppression>,
     issues: Vec<Issue>,
     scope_issues: Vec<(ScopeId, Issue)>,
     probing_identity: bool,
@@ -12623,7 +12625,7 @@ impl<'a> Graph<'a> {
                     qualifiers,
                 )
             });
-            if entrypoints.iter().any(|selector| {
+            if let Some(selector) = entrypoints.iter().find(|selector| {
                 selector.matches(
                     &file.path,
                     &file.module,
@@ -12644,9 +12646,13 @@ impl<'a> Graph<'a> {
                         )
                     })
             }) {
+                if self.phase03 {
+                    self.entrypoint_suppressions
+                        .insert(id, selector.suppression.clone());
+                }
                 roots.push(Edge {
                     target: id,
-                    kind: "configured_entrypoint",
+                    kind: CONFIGURED_ENTRYPOINT,
                     certainty: "certain",
                 });
                 if self.is_class(id) {
@@ -13698,6 +13704,11 @@ impl<'a> Graph<'a> {
                 full_name: self.full_name(id),
                 kind,
                 certainty,
+                suppression: if kind == CONFIGURED_ENTRYPOINT {
+                    self.entrypoint_suppressions.get(&id).cloned()
+                } else {
+                    None
+                },
             });
         }
         let mut definitions = BTreeMap::new();
@@ -13775,6 +13786,7 @@ impl<'a> Graph<'a> {
                             full_name: self.full_name(id),
                             kind: reason,
                             certainty: "certain",
+                            suppression: None,
                         });
                     }
                     (
@@ -15003,6 +15015,23 @@ mod tests {
     use super::*;
     use skarmory_python::phase02::extract;
 
+    #[test]
+    #[ignore = "requires the pinned Skylos configured class entrypoint fixture"]
+    fn pinned_configured_class_entrypoint() {
+        let root = std::env::var_os("SKARMORY_PHASE03_ENTRYPOINT_FIXTURE").unwrap();
+        let output = std::env::var_os("SKARMORY_PHASE03_ENTRYPOINT_REPORT").unwrap();
+        let report = super::super::scan(
+            Path::new(&root),
+            &super::super::Options {
+                profile: super::super::Profile::SkylosPhase03,
+                confidence: Some(0),
+                grep_verify: Some(false),
+                ..super::super::Options::default()
+            },
+        )
+        .unwrap();
+        std::fs::write(output, serde_json::to_vec(&report).unwrap()).unwrap();
+    }
     fn module(path: &str, name: &str, text: &str) -> AnalyzedFile {
         AnalyzedFile {
             path: path.into(),

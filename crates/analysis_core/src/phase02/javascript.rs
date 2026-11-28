@@ -397,6 +397,7 @@ pub(super) fn analyze(
                     "js_reachable_module"
                 },
                 certainty: "definite",
+                suppression: None,
             });
         } else {
             let has_importers = imported.contains(file.as_str());

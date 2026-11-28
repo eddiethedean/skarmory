@@ -5,13 +5,15 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use globset::{GlobBuilder, GlobMatcher};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use time::{Date, Month, OffsetDateTime};
 
 use super::{ConfigError, Finding, Options};
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_CONFIG_LAYERS: usize = 64;
+pub(super) const CONFIGURED_ENTRYPOINT: &str = "configured_entrypoint";
+const DEFAULT_ENTRYPOINT_REASON: &str = "configured dead-code entrypoint";
 const GLOB_METACHARACTERS: [char; 3] = ['*', '?', '['];
 const DEFAULT_EXCLUDES: &[&str] = &[
     ".git",
@@ -574,8 +576,7 @@ struct Selector {
     base_class: Values,
     #[serde(alias = "parent_class")]
     parent: Option<ParentSelector>,
-    #[serde(rename = "reason")]
-    _reason: Option<String>,
+    reason: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -615,6 +616,14 @@ impl Values {
 pub(super) struct Entrypoint {
     fields: Vec<(&'static str, Vec<Pattern>)>,
     locations: Option<Arc<BTreeSet<String>>>,
+    pub(super) suppression: EntrypointSuppression,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub(super) struct EntrypointSuppression {
+    confidence: u8,
+    reason: String,
+    suppression_code: &'static str,
 }
 
 impl Entrypoint {
@@ -655,6 +664,14 @@ impl Entrypoint {
         Ok(Self {
             fields,
             locations: None,
+            suppression: EntrypointSuppression {
+                confidence: 0,
+                reason: selector
+                    .reason
+                    .filter(|reason| !reason.is_empty())
+                    .unwrap_or_else(|| DEFAULT_ENTRYPOINT_REASON.into()),
+                suppression_code: CONFIGURED_ENTRYPOINT,
+            },
         })
     }
 

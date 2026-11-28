@@ -152,8 +152,15 @@ DEPRECATION_CASES = {
     DEPRECATION_ALIAS: ("test_aliased_pep702_decorator_is_resolved", [127], 120),
     DEPRECATION_SHADOW: ("test_deprecation_cache_notices_new_provider_shadow", [137, 141], 131),
 }
+ENTRYPOINT_SOURCE = "test/test_analyzer.py"
+ENTRYPOINT_SUITE = "TestConfiguredDeadCodeEntrypoints"
+ENTRYPOINT_FUNCTION = "test_configured_class_entrypoint_matches_path_and_base"
+ENTRYPOINT_CASE = f"{ENTRYPOINT_SOURCE}::{ENTRYPOINT_SUITE}::{ENTRYPOINT_FUNCTION}"
+ENTRYPOINT_TEST = "phase02::analysis::tests::pinned_configured_class_entrypoint"
+ENTRYPOINT_ASSERTIONS = [f"{ENTRYPOINT_SOURCE}:{line}" for line in (3553, 3554, 3555)]
 TRACED_ENGINE_CASES = {
-    *INCLUDE_CASES, *TRUTH_CASES, *EXTERNAL_CASES, *LAZY_CASES, *DEPRECATION_CASES, BUDGET_CASE,
+    *INCLUDE_CASES, *TRUTH_CASES, *EXTERNAL_CASES, *LAZY_CASES, *DEPRECATION_CASES,
+    BUDGET_CASE, ENTRYPOINT_CASE,
 }
 ENGINE_CASES = {CASE, IMPORT_ROOT_CASE, *TRACED_ENGINE_CASES, *EXCEPTION_CONTROLS}
 ROOT = Path(__file__).resolve().parents[2]
@@ -676,6 +683,91 @@ def replay_exception_control(key, source, fixture, argv, env):
     return outcome, fixtures, {"exception_control": observations}
 
 
+def replay_configured_entrypoint(source, fixture, argv, env, trace):
+    suite = source[ENTRYPOINT_SUITE]
+    original = getattr(suite, ENTRYPOINT_FUNCTION)
+    stage = None
+    suppression = None
+    project = fixture / "project"
+    report_path = fixture / "entrypoint-report.json"
+
+    def apply(definition, analyzer, _test_visitor, _framework_visitor, config):
+        nonlocal stage, suppression
+        if stage is not None or definition.type != "class":
+            raise ValueError("the pinned penalty case must select one class")
+        path = definition.filename.relative_to(analyzer._project_root)
+        [qualified_base] = definition.base_classes
+        provider, base = qualified_base.rsplit(".", 1)
+        parts = (*path.with_suffix("").parts, definition.simple_name, provider, base)
+        if (path.suffix != ".py" or not all(part.isidentifier() for part in parts)
+                or definition.name != ".".join(parts[:-2])):
+            raise ValueError("the pinned class must have a source path and a qualified base")
+        [selector] = config["dead_code"]["entrypoints"]
+        if set(selector) != {"type", "name", "path", "base_classes", "reason"}:
+            raise ValueError("unexpected selector fields in the pinned penalty case")
+        definition_path = project / path
+        definition_path.parent.mkdir(parents=True)
+        definition_path.write_text(
+            f"import {provider}\nclass {definition.simple_name}({qualified_base}): pass\n",
+            encoding="utf-8",
+        )
+        (project / f"{provider}.py").write_text(f"class {base}: pass\n", encoding="utf-8")
+        config_path = project / "pyproject.toml"
+        config_path.write_text(
+            "[[tool.skylos.dead_code.entrypoints]]\n"
+            + "".join(f"{key} = {json.dumps(value)}\n" for key, value in selector.items()),
+            encoding="utf-8",
+        )
+        fixtures = {
+            path.relative_to(project).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in sorted(project.rglob("*")) if path.is_file()
+        }
+        outcome = subprocess.run(
+            argv, capture_output=True, text=True, timeout=60, check=False,
+            env={
+                **env,
+                "SKARMORY_PHASE03_ENTRYPOINT_FIXTURE": str(project),
+                "SKARMORY_PHASE03_ENTRYPOINT_REPORT": str(report_path),
+            },
+        )
+        stage = outcome, fixtures
+        if not passed_exact_test(outcome, ENTRYPOINT_TEST):
+            raise ValueError("the named native entrypoint test failed")
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        if report["coverage"]["status"] != "complete":
+            raise ValueError("the staged class selection requires complete native analysis")
+        [suppression] = [
+            edge["suppression"]
+            for symbol in report["dead_code_evidence"]["symbols"]
+            if symbol["qualified_name"] == definition.name and symbol["file"] == path.as_posix()
+            for edge in symbol["evidence"]
+            if edge["kind"] == "configured_entrypoint" and "suppression" in edge
+        ]
+        definition.confidence = suppression["confidence"]
+        definition.skip_reason = suppression["reason"]
+        definition.suppression_code = suppression["suppression_code"]
+
+    previous_trace = sys.gettrace()
+    failure = None
+    try:
+        with patch.dict(original.__wrapped__.__globals__, {"apply_penalties": apply}):
+            sys.settrace(trace)
+            original(
+                suite(),
+                mock_definition=source["mock_definition"].__wrapped__(),
+                mock_test_aware_visitor=source["mock_test_aware_visitor"].__wrapped__(),
+                mock_framework_aware_visitor=source["mock_framework_aware_visitor"].__wrapped__(),
+            )
+    except (AssertionError, ValueError, OSError) as error:
+        failure = str(error)
+    finally:
+        sys.settrace(previous_trace)
+    if stage is None:
+        raise ValueError("the original penalty case did not invoke native analysis")
+    outcome, fixtures = stage
+    return outcome, fixtures, {"entrypoint_suppression": suppression, "assertion_error": failure}
+
+
 def engine_case(args, key, case, env, trace=None):
     if key == IMPORT_ROOT_CASE:
         source_file = IMPORT_ROOT_SOURCE
@@ -707,6 +799,10 @@ def engine_case(args, key, case, env, trace=None):
         source_file, test = DEPRECATION_SOURCE, DEPRECATION_TEST
         assertions = [f"{source_file}:{line}" for line in lines]
         prerequisites = [f"{source_file}:{fixture}", "native-deprecation-facts"]
+    elif key == ENTRYPOINT_CASE:
+        source_file, assertions, prerequisites, test = (
+            ENTRYPOINT_SOURCE, ENTRYPOINT_ASSERTIONS, [], ENTRYPOINT_TEST,
+        )
     elif key in EXCEPTION_CONTROLS:
         source_file, _, test, assertions, prerequisites = EXCEPTION_CONTROLS[key]
     else:
@@ -737,6 +833,8 @@ def engine_case(args, key, case, env, trace=None):
             outcome, fixtures, details = replay_lazy_export_guard(key, source, fixture, argv, env, trace)
         elif key in DEPRECATION_CASES:
             outcome, fixtures, details = replay_deprecation_facts(key, source, fixture, argv, env, trace)
+        elif key == ENTRYPOINT_CASE:
+            outcome, fixtures, details = replay_configured_entrypoint(source, fixture, argv, env, trace)
         elif key in EXCEPTION_CONTROLS:
             outcome, fixtures, details = replay_exception_control(key, source, fixture, argv, env)
         elif key == CASE:
