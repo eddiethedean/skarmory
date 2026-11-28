@@ -206,6 +206,9 @@ impl<'a> Graph<'a> {
             return None;
         }
         if let Some((caller, at, class)) = scalar_receiver {
+            if self.class_argument_consumers.contains_key(&class) {
+                return None;
+            }
             let Binding::Definition(_, scope) = self.symbols[owner].binding else {
                 return None;
             };
@@ -466,7 +469,10 @@ impl<'a> ClosedExecution<'_, 'a> {
         let member = import.member.as_deref()?;
         let module = self.graph.import_module(file, import)?;
         let &provider = self.graph.modules.get(module.as_str())?;
+        let owner = self.graph.scopes[scope].owner?;
         if self.graph.symbols[alias].scope != file
+            || position(self.graph.symbols[alias].name.at)
+                >= position(self.graph.symbols[owner].name.at)
             || self.graph.scopes[file].names.get(name)?.len() != 1
             || self.graph.conditional.contains_key(&alias)
             || self.graph.has_module_binding_write(file, name)

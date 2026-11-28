@@ -156,6 +156,32 @@ fn scalar_instance_fields_and_terminal_arguments_keep_bindings_separate() {
         "{report}"
     );
 
+    let import = "from app.settings import TIMEOUT\n";
+    fs::write(
+        root.path().join("app/client.py"),
+        format!("{}{import}", client.strip_prefix(import).unwrap()),
+    )
+    .unwrap();
+    let late_import = scan(root.path(), &["--confidence", "0"], 2);
+    assert_eq!(
+        late_import["coverage"]["status"], "incomplete",
+        "{late_import}"
+    );
+
+    fs::write(
+        root.path().join("app/client.py"),
+        client.replace(
+            "print(run(Policy()))",
+            "def execute(): return run(Alias())\nprint(execute())\nAlias = Policy",
+        ),
+    )
+    .unwrap();
+    let late_constructor = scan(root.path(), &["--confidence", "0"], 2);
+    assert_eq!(
+        late_constructor["coverage"]["status"], "incomplete",
+        "{late_constructor}"
+    );
+
     fs::write(
         root.path().join("app/client.py"),
         client.replace(

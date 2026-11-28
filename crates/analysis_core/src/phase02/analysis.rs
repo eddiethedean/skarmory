@@ -8592,6 +8592,9 @@ impl<'a> Graph<'a> {
                 && !invocation.verified
                 && !invocation.implicit_descriptor_receiver
                 && matches!(invocation.receiver, Receiver::Ordinary)
+                && caller == self.scopes[caller].file
+                && self.symbols[callee].scope == caller
+                && self.source_provider_definition_precedes(callee, (caller, before))
                 && field_dispatch::plain_method(definition, 1)
                 && matches!(
                     body_without_docstring(definition),
@@ -8605,8 +8608,11 @@ impl<'a> Graph<'a> {
                 )
                 && let [argument] = call.positional
                 && call.keywords.is_empty()
+                && let ExpressionKind::Call { function, .. } = &argument.kind
+                && let ExpressionKind::Name(name) = &function.kind
             {
                 self.plain_provider_constructor(caller, argument, before)
+                    .filter(|&class| self.local(caller, name, before) == Some(class))
             } else {
                 None
             };

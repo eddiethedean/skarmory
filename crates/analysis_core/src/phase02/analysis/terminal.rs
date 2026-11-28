@@ -193,6 +193,7 @@ impl Graph<'_> {
                 })), ..
             }] if !member.starts_with('_') && matches!(&receiver.kind, ExpressionKind::Name(name)
                 if name == &definition.parameters[0].text))
+            && !self.field_callback_replacements().contains(&callee.target)
     }
 
     fn quiet_literal_module_argument(
