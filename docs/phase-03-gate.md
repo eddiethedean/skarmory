@@ -95,9 +95,12 @@ seed that yields a determinate registration decision in FastAPI 0.141.1.
 The derived baseline supplies a runtime seed for the six reassignment
 cases, preserving each reassignment chain, pytest ID, and assertion. The
 engine port checks the route declaration and possible registration
-independently. The native Click control checks the declaration and dormant
-callback after reassignment on the pinned fixture. The original combined
-Click case still runs on Skylos with the danger and secrets analyzers enabled.
+independently. The Click port runs the pinned fixture and preserves its
+dead-code assertions at lines 90, 91, and 93. Its candidate omits the combined
+no-errors assertion at line 88, which also covers danger, secrets, and general
+quality analysis. The complete reference test still runs on Skylos, and the
+receipt records that it finished line 88. The native scan must establish
+complete dead-code coverage, the declaration, and the dormant callback.
 
 The native engine adapter replays the original acyclic initializer fixture
 with its 40-call-event budget. It measures the bounded native expansion and
@@ -106,18 +109,16 @@ sets. The separate legacy fallback test requires no public analysis error
 even when its internal proof is incomplete. Native coverage records an
 exhausted budget explicitly and preserves unresolved route evidence.
 
-Four cases have reviewed preview controls tracked under
+The remaining exceptions have reviewed preview controls tracked under
 [#41](https://github.com/eddiethedean/skarmory/issues/41). The gate executes
 their original assertions on Skylos and records the candidate outcomes.
 Passing the controls qualifies the preview. Each original candidate outcome
-blocks publication until it is an ordinary pass. The installed SDK lacks the
-combined Click analyzer options. The legacy FastAPI case requires root
-evidence and a clean error list after its proof is exhausted. The native
-engine controls use the original staged sources from the same release
-candidate. They verify the Click declaration, dormant call, and unused
-neighbor, and require an explicit FastAPI work-limit diagnostic with no
-unproved activation or parameter evidence. Django awaits the directly mounted
-async view at both tested confidence levels. Each exception preserves the
+blocks publication until it is an ordinary pass. The legacy FastAPI case
+requires root evidence and a clean error list after its proof is exhausted.
+The native engine control uses the original staged sources from the same
+release candidate and requires an explicit FastAPI work-limit diagnostic
+with no unproved activation or parameter evidence. Django awaits the directly
+mounted async view at both tested confidence levels. Each exception preserves the
 original unused-provider assertion failure and pins the six fixture source
 files by digest. The same installed wheel must show a complete scan, the live
 view and provider, and the two unused neighboring providers. Missing or failed
@@ -539,7 +540,7 @@ python scripts/check_dead_code_gate.py \
 
 The report includes artifact hashes, receipt contents, and each required case
 and variant's decision. The ordinary pass and blocker counts cover the Python
-cases outside the four approved exceptions. The approved cases have their own
+cases outside the reviewed exceptions. The approved cases have their own
 acceptance status and retain their original reference and candidate outcomes.
 The checker exits 1 if a required result is missing,
 blocked, skipped, duplicated, stale, or unsuccessful, or if the inventory is

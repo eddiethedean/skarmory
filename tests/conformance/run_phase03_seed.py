@@ -42,7 +42,9 @@ from phase03_dependencies import (
     dependency_declarations,
     unused_dependencies,
 )
-from phase03_engine import ENGINE_CASES, INCLUDE_SOURCE, TRACED_ENGINE_CASES, engine_case
+from phase03_engine import (
+    CLICK_CASE, CLICK_OMITTED, ENGINE_CASES, INCLUDE_SOURCE, TRACED_ENGINE_CASES, engine_case,
+)
 from phase03_factory import BOUNDED_FACTORY_CASES, PROXY_CASES
 from phase03_factory import METHOD_CASES as FACTORY_METHOD_CASES
 from phase03_factory import PREREQUISITE as FACTORY_METHOD_EXECUTION
@@ -1016,6 +1018,8 @@ def pytest_worker(args):
             and (CONFIG_OMITTED_ASSERTION in lines) != (args.mode == "reference")
         ):
             outcome = "blocked"
+        if key == CLICK_CASE and outcome == "passed" and CLICK_OMITTED not in lines:
+            outcome = "blocked"
         proved = (
             key in capture.scans
             and all(value == "passed" for value in prerequisites.values())
@@ -1029,6 +1033,8 @@ def pytest_worker(args):
             "failed_assertion": capture.failed_assertions.get(key),
             "prerequisites": prerequisites,
         }
+        if key == CLICK_CASE and args.mode == "reference" and CLICK_OMITTED in lines:
+            report[key]["completed_combined_assertion"] = CLICK_OMITTED
         if key in capture.diagnostic_failures:
             report[key]["diagnostic_failure"] = capture.diagnostic_failures[key]
         runtime_results = capture.runtime_results.get(key, ())
@@ -1136,6 +1142,8 @@ def write_receipt(args):
                 "prerequisites", dict.fromkeys(case["prerequisites"], "blocked")
             ),
         }
+        if "completed_combined_assertion" in reference:
+            result["reference_completed_combined_assertion"] = reference["completed_combined_assertion"]
         if args.diagnostics:
             expected_reference = "xfailed" if "reference_xfail" in case else "passed"
             if (result["reference_status"] != expected_reference

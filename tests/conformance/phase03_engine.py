@@ -89,15 +89,16 @@ BUDGET_PREREQUISITES = [
 CLICK_FUNCTION = "test_non_fastapi_click_scan_survives_reassigned_truth_alias"
 CLICK_CASE = f"{TRUTH_SOURCE}::{CLICK_FUNCTION}"
 CLICK_CONTROL = "phase02::analysis::tests::pinned_click_dead_code_control"
+CLICK_ASSERTIONS = [f"{TRUTH_SOURCE}:{line}" for line in (90, 91, 93)]
+CLICK_OMITTED = f"{TRUTH_SOURCE}:88"
+CLICK_PREREQUISITES = [
+    "Original Click fixture", "Original combined scan options",
+    "Native Click declaration and dormant-call control",
+]
+CLICK_FIXTURE_SHA256 = "9d8c60e2c4884f5098b9b59b46a7f8b68db9049c63bb4955d8e6e0173c19f6df"
 LEGACY_FALLBACK = "test_incomplete_fastapi_proofs_preserve_all_legacy_hints"
 LEGACY_CASE = f"{BUDGET_SOURCE}::{LEGACY_FALLBACK}"
 EXCEPTION_CONTROLS = {
-    CLICK_CASE: (
-        TRUTH_SOURCE, CLICK_FUNCTION, CLICK_CONTROL,
-        [f"{TRUTH_SOURCE}:{line}" for line in (88, 90, 91, 93)],
-        ["Original Click fixture", "Original combined scan options",
-         "Native Click declaration and dormant-call control"],
-    ),
     LEGACY_CASE: (
         BUDGET_SOURCE, LEGACY_FALLBACK, BUDGET_TEST,
         [f"{BUDGET_SOURCE}:{line}" for line in (349, 351, 352, 353, 357, 358, 359)],
@@ -160,7 +161,7 @@ ENTRYPOINT_TEST = "phase02::analysis::tests::pinned_configured_class_entrypoint"
 ENTRYPOINT_ASSERTIONS = [f"{ENTRYPOINT_SOURCE}:{line}" for line in (3553, 3554, 3555)]
 TRACED_ENGINE_CASES = {
     *INCLUDE_CASES, *TRUTH_CASES, *EXTERNAL_CASES, *LAZY_CASES, *DEPRECATION_CASES,
-    BUDGET_CASE, ENTRYPOINT_CASE,
+    BUDGET_CASE, CLICK_CASE, ENTRYPOINT_CASE,
 }
 ENGINE_CASES = {CASE, IMPORT_ROOT_CASE, *TRACED_ENGINE_CASES, *EXCEPTION_CONTROLS}
 ROOT = Path(__file__).resolve().parents[2]
@@ -631,6 +632,87 @@ def replay_deprecation_facts(key, source, fixture, argv, env, trace):
     }
 
 
+def click_dead_code_test(original):
+    """Keep the original dead-code assertions and their source locations."""
+    filename = original.__code__.co_filename
+    tree = ast.parse(Path(filename).read_bytes(), filename=filename)
+    [test] = [node for node in tree.body
+              if isinstance(node, ast.FunctionDef) and node.name == CLICK_FUNCTION]
+    assertions = {f"{TRUTH_SOURCE}:{node.lineno}": node
+                  for node in test.body if isinstance(node, ast.Assert)}
+    if assertions.keys() != {*CLICK_ASSERTIONS, CLICK_OMITTED}:
+        raise ValueError("the pinned Click test changed its assertion locations")
+    combined = assertions[CLICK_OMITTED]
+    [expected] = ast.parse('assert not result.get("analysis_errors")').body
+    if ast.dump(combined) != ast.dump(expected):
+        raise ValueError("the pinned combined-analysis assertion changed")
+    # The combined no-errors assertion also requires danger, secrets and
+    # general quality analysis, which are outside the Phase 0.3 profile.
+    test.body.remove(combined)
+    namespace = {}
+    unit = ast.Module(body=[test], type_ignores=[])
+    exec(compile(unit, filename, "exec", optimize=0), original.__globals__, namespace)
+    return namespace[CLICK_FUNCTION]
+
+
+def replay_click_dead_code(source, fixture, argv, env, trace):
+    original = source[CLICK_FUNCTION]
+    test = click_dead_code_test(original)
+    input_path = fixture / "app.py"
+    report_path = fixture / "click-dead-code.json"
+    scanned = []
+
+    class Analyzer:
+        def analyze(self, path, **options):
+            if Path(path) != fixture or options != {
+                "thr": 0, "grep_verify": False, "enable_danger": True,
+                "enable_secrets": True, "enable_quality": True,
+            }:
+                raise ValueError("the original Click fixture must request the reviewed combined scan")
+            if hashlib.sha256(input_path.read_bytes()).hexdigest() != CLICK_FIXTURE_SHA256:
+                raise ValueError("the original Click fixture changed")
+            outcome = subprocess.run(argv, env={
+                **env,
+                "SKARMORY_PHASE03_CLICK_CONTROL_FIXTURE": str(input_path),
+                "SKARMORY_PHASE03_CLICK_CONTROL_REPORT": str(report_path),
+            }, capture_output=True, text=True, timeout=60, check=False)
+            report = json.loads(report_path.read_bytes()) if report_path.is_file() else None
+            scanned.append((outcome, report, options))
+            if not passed_exact_test(outcome, CLICK_CONTROL):
+                raise ValueError("the named native Click control failed")
+            if (report is None or report["complete"] is not True
+                    or report["entry_declarations"] != ["possible"]
+                    or report["entry_called"] is not False):
+                raise ValueError("Click requires a declaration and complete coverage of its dormant call")
+            # Project the declaration into the legacy heuristic field.
+            self.defs = {"app.entry": SimpleNamespace(
+                name="app.entry", heuristic_refs={"framework_root": 1.0},
+            )}
+            return json.dumps({
+                "unused_functions": [{"full_name": name} for name in report["unused"]],
+            })
+
+    previous_trace = sys.gettrace()
+    failure = None
+    try:
+        with patch.dict(original.__globals__, {"Skylos": Analyzer}):
+            sys.settrace(trace)
+            test(fixture)
+    except (AssertionError, ValueError, OSError) as error:
+        failure = str(error)
+    finally:
+        sys.settrace(previous_trace)
+    if len(scanned) != 1:
+        raise ValueError(f"the pinned Click test did not analyze its original fixture exactly once: {failure}")
+    outcome, report, options = scanned[0]
+    fixtures = {input_path.name: hashlib.sha256(input_path.read_bytes()).hexdigest()}
+    if fixtures[input_path.name] != CLICK_FIXTURE_SHA256 or CLICK_OMITTED in trace.completed:
+        raise ValueError("the Click port changed the original fixture or ran an omitted assertion")
+    return outcome, fixtures, {
+        "click_dead_code": report, "original_scan_options": options, "assertion_error": failure,
+    }
+
+
 def replay_exception_control(key, source, fixture, argv, env):
     import pytest
     from skylos.deadcode import fastapi_liveness
@@ -646,36 +728,23 @@ def replay_exception_control(key, source, fixture, argv, env):
     def stage(path, **options):
         if Path(path) != fixture or not input_path.is_file():
             raise ValueError("approved exception did not stage the original app.py")
-        if key == CLICK_CASE:
-            if options != {"thr": 0, "grep_verify": False, "enable_danger": True,
-                           "enable_secrets": True, "enable_quality": True}:
-                raise ValueError("the original Click fixture must request the reviewed combined scan")
-        elif options != {"thr": 80, "grep_verify": False} or fastapi_liveness._MAX_ANALYSIS_STEPS != 200:
+        if options != {"thr": 80, "grep_verify": False} or fastapi_liveness._MAX_ANALYSIS_STEPS != 200:
             raise ValueError("the original FastAPI fixture must set the reviewed analysis-step limit")
         raise FixtureStaged
 
     try:
         with patch.dict(original.__globals__, {"Skylos": lambda: SimpleNamespace(analyze=stage)}):
             with pytest.MonkeyPatch.context() as monkeypatch:
-                if key == CLICK_CASE:
-                    original(fixture)
-                else:
-                    original(fixture, monkeypatch)
+                original(fixture, monkeypatch)
     except FixtureStaged:
         pass
     else:
         raise ValueError("approved exception did not reach the original scan boundary")
-    if key == CLICK_CASE:
-        fixture_env = {
-            "SKARMORY_PHASE03_CLICK_CONTROL_FIXTURE": str(input_path),
-            "SKARMORY_PHASE03_CLICK_CONTROL_REPORT": str(report_path),
-        }
-    else:
-        fixture_env = {
-            "SKARMORY_PHASE03_FASTAPI_BUDGET_FIXTURE": str(input_path),
-            "SKARMORY_PHASE03_FASTAPI_BUDGET_REPORT": str(report_path),
-            "SKARMORY_PHASE03_FASTAPI_CALL_LIMIT": "200",
-        }
+    fixture_env = {
+        "SKARMORY_PHASE03_FASTAPI_BUDGET_FIXTURE": str(input_path),
+        "SKARMORY_PHASE03_FASTAPI_BUDGET_REPORT": str(report_path),
+        "SKARMORY_PHASE03_FASTAPI_CALL_LIMIT": "200",
+    }
     fixtures = {input_path.name: hashlib.sha256(input_path.read_bytes()).hexdigest()}
     outcome = subprocess.run(argv, env={**env, **fixture_env}, capture_output=True,
                              text=True, timeout=60, check=False)
@@ -787,6 +856,12 @@ def engine_case(args, key, case, env, trace=None):
         source_file, assertions, prerequisites, test = (
             BUDGET_SOURCE, BUDGET_ASSERTIONS, BUDGET_PREREQUISITES, BUDGET_TEST,
         )
+    elif key == CLICK_CASE:
+        source_file, assertions, prerequisites, test = (
+            TRUTH_SOURCE, CLICK_ASSERTIONS, CLICK_PREREQUISITES, CLICK_CONTROL,
+        )
+        if case["omitted_assertions"] != [CLICK_OMITTED]:
+            raise ValueError(f"{key}: Click port must omit exactly the combined-analysis assertion")
     elif key in EXTERNAL_CASES:
         source_file, assertions, prerequisites = EXTERNAL_CASES[key]
         test = EXTERNAL_TEST
@@ -827,6 +902,8 @@ def engine_case(args, key, case, env, trace=None):
             outcome, fixtures, details = replay_truth_chain(key, source, fixture, argv, env, trace)
         elif key == BUDGET_CASE:
             outcome, fixtures, details = replay_initializer_budget(source, fixture, argv, env, trace)
+        elif key == CLICK_CASE:
+            outcome, fixtures, details = replay_click_dead_code(source, fixture, argv, env, trace)
         elif key in EXTERNAL_CASES:
             outcome, fixtures, details = replay_external_classes(key, source, fixture, argv, env, trace)
         elif key in LAZY_CASES:

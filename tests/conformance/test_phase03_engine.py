@@ -4,7 +4,10 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from phase03_engine import EXCEPTION_CONTROLS, TEST, engine_case, locate_test_artifact, passed_exact_test
+from phase03_engine import (
+    CLICK_ASSERTIONS, CLICK_CASE, CLICK_OMITTED, CLICK_PREREQUISITES,
+    EXCEPTION_CONTROLS, TEST, TRUTH_SOURCE, engine_case, locate_test_artifact, passed_exact_test,
+)
 
 
 class EngineReceiptTests(unittest.TestCase):
@@ -16,6 +19,16 @@ class EngineReceiptTests(unittest.TestCase):
                     reduced = {**case, field: case[field][:-1]}
                     with self.assertRaisesRegex(ValueError, "reviewed assertion and fixture mapping"):
                         engine_case(None, case_id, reduced, {})
+
+    def test_click_replay_requires_the_reviewed_dead_code_split(self):
+        case = {
+            "source": TRUTH_SOURCE, "assertions": CLICK_ASSERTIONS,
+            "prerequisites": CLICK_PREREQUISITES, "omitted_assertions": [CLICK_OMITTED],
+        }
+        with self.assertRaisesRegex(ValueError, "omit exactly the combined-analysis assertion"):
+            engine_case(None, CLICK_CASE, {**case, "omitted_assertions": []}, {})
+        with self.assertRaisesRegex(ValueError, "reviewed assertion and fixture mapping"):
+            engine_case(None, CLICK_CASE, {**case, "assertions": CLICK_ASSERTIONS[1:]}, {})
 
     def test_requires_exactly_the_named_passing_test(self):
         success = (

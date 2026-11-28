@@ -22,13 +22,17 @@ REVIEW_PORT = "tests/conformance/run_phase03_seed.py"
 SDK_CLI_PARITY = "installed-sdk-native-cli-parity"
 FRAMEWORK_CORPUS_SOURCE = "corpus/manifest.json"
 REVIEW_COVERAGE_ASSERTION = "test/web_framework_fixtures.py:16"
+CLICK_SOURCE = "test/test_fastapi_truth_cycles.py"
+CLICK_CASE = f"{CLICK_SOURCE}::test_non_fastapi_click_scan_survives_reassigned_truth_alias"
+CLICK_COMBINED_ASSERTION = f"{CLICK_SOURCE}:88"
+CLICK_DEAD_CODE_ASSERTIONS = [f"{CLICK_SOURCE}:{line}" for line in (90, 91, 93)]
+CLICK_FIXTURE_SHA256 = "9d8c60e2c4884f5098b9b59b46a7f8b68db9049c63bb4955d8e6e0173c19f6df"
+CLICK_CONTROL = "phase02::analysis::tests::pinned_click_dead_code_control"
 APPROVED_EXCEPTION_TESTS = {
-    "test/test_fastapi_truth_cycles.py::test_non_fastapi_click_scan_survives_reassigned_truth_alias":
-        "phase02::analysis::tests::pinned_click_dead_code_control",
+    CLICK_CASE: CLICK_CONTROL,
     "test/test_fastapi_route_precision.py::test_incomplete_fastapi_proofs_preserve_all_legacy_hints":
         "phase02::analysis::tests::pinned_fastapi_initializer_call_budget",
 }
-CLICK_CONTROL = "phase02::analysis::tests::pinned_click_dead_code_control"
 DJANGO_ASYNC_SOURCE = "test/test_django_function_view_roots.py"
 DJANGO_ASYNC_EXCEPTIONS = frozenset(
     f"{DJANGO_ASYNC_SOURCE}::test_unproved_function_callbacks_do_not_create_provider_roots[async_view-{confidence}]"
@@ -254,6 +258,11 @@ def read_inventory(path):
             raise ValueError(f"{case_id}: reference_xfail must name a mapped assertion")
         string_list(case, "prerequisites", unique=True)
         string_list(case, "omitted_assertions", unique=True)
+        if case_id == CLICK_CASE and "reviewed_exception" not in case and (
+            case["source"] != CLICK_SOURCE or assertions != CLICK_DEAD_CODE_ASSERTIONS
+            or case["omitted_assertions"] != [CLICK_COMBINED_ASSERTION]
+        ):
+            raise ValueError(f"{case_id}: Click port must preserve the exact dead-code assertion scope")
         if "reviewed_exception" in case and case_id in DJANGO_ASYNC_EXCEPTIONS and (
             case["source"] != DJANGO_ASYNC_SOURCE
             or assertions != DJANGO_ASYNC_ASSERTIONS
@@ -341,6 +350,20 @@ def verify_preview_result(result, case):
     if is_exception and case["id"] in APPROVED_EXCEPTION_TESTS:
         reasons.extend(verify_exception_control(result, case))
         return reasons
+    if case["id"] == CLICK_CASE:
+        if result.get("reference_completed_combined_assertion") != CLICK_COMBINED_ASSERTION:
+            reasons.append("the full reference Click test did not complete its combined-analysis assertion")
+        evidence = result.get("native_test", {})
+        if (not isinstance(evidence, dict) or evidence.get("returncode") != 0
+                or not isinstance(evidence.get("argv"), list)
+                or evidence["argv"][1:4] != ["--ignored", "--exact", CLICK_CONTROL]
+                or evidence.get("fixture_sha256") != {"app.py": CLICK_FIXTURE_SHA256}
+                or evidence.get("original_scan_options") != {
+                    "thr": 0, "grep_verify": False, "enable_danger": True,
+                    "enable_secrets": True, "enable_quality": True,
+                }
+                or not verified_click_control(evidence.get("click_dead_code"))):
+            reasons.append("Click port lacks complete native coverage and a dormant-call control")
     review = case.get("runtime_review")
     if not review and status != "passed":
         if status not in RESULT_STATUSES:
@@ -384,6 +407,16 @@ def verify_preview_result(result, case):
     return reasons
 
 
+def verified_click_control(control):
+    return (
+        isinstance(control, dict)
+        and control.get("complete") is True
+        and control.get("unused") == ["app.unused_neighbor"]
+        and control.get("entry_declarations") == ["possible"]
+        and control.get("entry_called") is False
+    )
+
+
 def verify_exception_control(result, case):
     if result["status"] != "blocked" or string_list(result, "assertions", unique=True):
         return ["approved exception must preserve the original candidate case without pass credit"]
@@ -407,12 +440,7 @@ def verify_exception_control(result, case):
     if not isinstance(control, dict):
         return ["approved exception native observations are missing"]
     if expected == CLICK_CONTROL:
-        verified = (
-            control.get("complete") is True
-            and string_list(control, "unused", unique=True) == ["app.unused_neighbor"]
-            and control.get("entry_declarations") == ["possible"]
-            and control.get("entry_called") is False
-        )
+        verified = verified_click_control(control)
     else:
         verified = (
             control.get("complete") is False
