@@ -83,6 +83,15 @@ impl<'a> Graph<'a> {
         let StatementKind::Import(import) = &statement.kind else {
             return;
         };
+        self.register_project_import_members(scope, import, raises_import_error);
+    }
+
+    fn register_project_import_members(
+        &mut self,
+        scope: ScopeId,
+        import: &Import,
+        raises_import_error: bool,
+    ) {
         let Some((module, member)) = self
             .import_module(scope, import)
             .zip(import.member.as_deref())
@@ -110,23 +119,29 @@ impl<'a> Graph<'a> {
 
     pub(super) fn register_settled_import_members(&mut self) {
         for file in 0..self.files.len() {
-            let watched: BTreeSet<_> = self.scopes[file]
-                .names
-                .iter()
-                .filter_map(|(&name, bindings)| {
-                    (bindings.len() > 1
-                        && bindings.iter().any(|&binding| {
-                            matches!(self.symbols[binding].binding, Binding::Import(import)
-                                if self.quiet_definition_import(file, import).is_some())
-                        }))
-                    .then(|| name.to_owned())
-                })
-                .collect();
-            if !watched.is_empty() {
+            let mut names = BTreeSet::new();
+            let mut imports = Vec::new();
+            for (&name, bindings) in &self.scopes[file].names {
+                if bindings.len() <= 1 {
+                    continue;
+                }
+                for &binding in bindings {
+                    if let Binding::Import(import) = self.symbols[binding].binding
+                        && self.quiet_definition_import(file, import).is_some()
+                    {
+                        names.insert(name.to_owned());
+                        imports.push(import);
+                    }
+                }
+            }
+            if !names.is_empty() {
                 self.guarded_import_members
                     .entry(self.files[file].module.clone())
                     .or_default()
-                    .extend(watched);
+                    .extend(names);
+                for import in imports {
+                    self.register_project_import_members(file, import, false);
+                }
             }
         }
     }
@@ -398,6 +413,7 @@ impl<'a> Graph<'a> {
             && definition.decorators.is_empty()
             && !definition.has_class_keywords()
             && definition.bases.len() <= 1
+            && !self.has_unmodeled_class_write(class)
             && !self.has_module_binding_write(file, &definition.name.text)
             && body_without_docstring(definition).iter().all(|statement| {
                 matches!(&statement.kind, StatementKind::Define(method)
@@ -715,8 +731,13 @@ impl<'a> Graph<'a> {
         let Binding::Definition(definition, _) = self.symbols[target].binding else {
             return None;
         };
+        let access = (file, import.local.at);
         (source != file
             && !import.wildcard_member
+            && self.local(file, "__builtins__", import.local.at).is_none()
+            && self
+                .module_member_write("builtins", "__import__", access)
+                .is_none()
             && !self.has_module_binding_write(source, member)
             && !self.scopes[source].names.contains_key("__getattr__")
             && !self.has_module_binding_write(source, "__getattr__")
@@ -846,7 +867,12 @@ mod tests {
 
     #[test]
     fn early_call_and_rebound_alias_have_different_import_usage() {
-        let prefix = "from pkg.core import fn\ndef read(): return fn(1)\n                      def other(): return 1\nreader = read\n";
+        let prefix = concat!(
+            "from pkg.core import fn\n",
+            "def read(): return fn(1)\n",
+            "def other(): return 1\n",
+            "reader = read\n",
+        );
         let suffix = "reader()\ndef fn(value): return value\ndef use(): return fn(1)\n";
         for rebind in ["", "reader = other\n"] {
             let report = scan_module(&format!("{prefix}{rebind}{suffix}"));
@@ -862,9 +888,17 @@ mod tests {
 
     #[test]
     fn annotation_only_preserves_the_runtime_binding() {
-        let report = scan_module(
-            "import sys\nif sys.platform == 'win32':\n    from pkg.core import fn, Item\n             else:\n    def fn(value): return value\n    class Item: pass\n             fn: int = 1\nItem: object\ndef use(): return fn, Item\n",
-        );
+        let report = scan_module(concat!(
+            "import sys\n",
+            "if sys.platform == 'win32':\n",
+            "    from pkg.core import fn, Item\n",
+            "else:\n",
+            "    def fn(value): return value\n",
+            "    class Item: pass\n",
+            "fn: int = 1\n",
+            "Item: object\n",
+            "def use(): return fn, Item\n",
+        ));
         assert!(report.is_complete(), "{:?}", report.coverage.issues);
         let imports = report
             .categories
@@ -877,9 +911,14 @@ mod tests {
 
     #[test]
     fn initializer_does_not_resolve_reads_through_unknown_effects() {
-        let report = scan_module(
-            "from pkg.core import fn\ndef read(): return fn(1)\n             from pkg import missing\nmissing(read)\ndef fn(value): return value\n             def use(): return read()\n",
-        );
+        let report = scan_module(concat!(
+            "from pkg.core import fn\n",
+            "def read(): return fn(1)\n",
+            "from pkg import missing\n",
+            "missing(read)\n",
+            "def fn(value): return value\n",
+            "def use(): return read()\n",
+        ));
         assert!(!report.is_complete());
         assert!(
             report
