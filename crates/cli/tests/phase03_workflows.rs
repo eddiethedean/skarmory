@@ -1464,6 +1464,43 @@ fn bound_source_dispatch_uses_only_receivers_from_live_calls() {
 }
 
 #[test]
+fn bound_source_dispatch_checks_reflective_instance_writes() {
+    let source = concat!(
+        "class Live:\n",
+        "    def handle(self, payload): return payload.upper()\n",
+        "class Processor:\n",
+        "    def dispatch(self, handler): return handler.handle('welcome')\n",
+        "processor = Processor()\n",
+        "def hook(payload): print(payload)\n",
+    );
+    let unrelated =
+        format!("{source}setattr(processor, 'flag', True)\nprocessor.dispatch(Live())\n");
+    let root = project(&[("service.py", &unrelated)]);
+    let report = scan(root.path(), &["--json", "--confidence", "0"], 0);
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    assert_eq!(names(&report, "unused_functions"), ["hook"], "{report}");
+
+    for installer in [
+        "setattr(processor, 'dispatch', hook)\n",
+        "def configure(): setattr(processor, 'dispatch', hook)\nconfigure()\n",
+        "def configure(target): setattr(target, 'dispatch', hook)\nconfigure(processor)\n",
+    ] {
+        let changed = format!("{source}{installer}processor.dispatch(Live())\n");
+        let root = project(&[("service.py", &changed)]);
+        let report = scan(root.path(), &["--json", "--confidence", "0"], 2);
+        assert!(
+            items(&report["coverage"], "issues").iter().any(|issue| {
+                issue["kind"] == "unresolved_descriptor"
+                    && issue["message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains("bound source wrapper"))
+            }),
+            "{report}"
+        );
+    }
+}
+
+#[test]
 fn constructor_receiver_alias_replaces_the_method_of_a_fresh_instance() {
     let source = concat!(
         "def called(): return 1\n",
@@ -1487,6 +1524,65 @@ fn constructor_receiver_alias_replaces_the_method_of_a_fresh_instance() {
     let root = project(&[("worker.py", &dynamic)]);
     let report = scan(root.path(), &["--json", "--confidence", "0"], 2);
     assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+
+    let mutates_provider = source.replace(
+        "\nService().perform()\n",
+        "\ndef hook(self): print('replacement runs')\n\
+         def configure(): setattr(Replacement, 'perform', hook)\n\
+         configure()\nService().perform()\n",
+    );
+    let root = project(&[("worker.py", &mutates_provider)]);
+    let report = scan(root.path(), &["--json", "--confidence", "0"], 2);
+    assert!(
+        items(&report["coverage"], "issues")
+            .iter()
+            .any(|issue| issue["kind"] == "unresolved_descriptor"),
+        "{report}"
+    );
+
+    let releases_result = source
+        .replace(
+            "class Replacement:",
+            "class Result:\n    def __del__(self): called()\nclass Replacement:",
+        )
+        .replace(
+            "def perform(self): return called()",
+            "def perform(self): return Result()",
+        );
+    let root = project(&[("worker.py", &releases_result)]);
+    let report = scan(root.path(), &["--json", "--confidence", "0"], 2);
+    assert!(
+        items(&report["coverage"], "issues")
+            .iter()
+            .any(|issue| issue["kind"] == "unresolved_finalizer"),
+        "{report}"
+    );
+}
+
+#[test]
+fn explicit_source_receiver_checks_reflective_class_writes() {
+    let source = concat!(
+        "class First:\n",
+        "    def run(self): return self.finish()\n",
+        "    def finish(self): return 1\n",
+        "class Second:\n",
+        "    def finish(self): return 2\n",
+        "def hook(self): print('replacement runs')\n",
+    );
+    for installer in [
+        "def configure(): setattr(Second, 'finish', hook)\nconfigure()\n",
+        "def configure(target): setattr(target, 'finish', hook)\nconfigure(Second)\n",
+    ] {
+        let changed = format!("{source}{installer}First.run(Second())\n");
+        let root = project(&[("worker.py", &changed)]);
+        let report = scan(root.path(), &["--json", "--confidence", "0"], 2);
+        assert!(
+            items(&report["coverage"], "issues")
+                .iter()
+                .any(|issue| issue["kind"] == "unresolved_call"),
+            "{report}"
+        );
+    }
 }
 
 #[test]

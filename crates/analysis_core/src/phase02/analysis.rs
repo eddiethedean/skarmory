@@ -3700,6 +3700,20 @@ impl<'a> Graph<'a> {
                 let member = self
                     .class_member_at(class, name, depth, Some(access))
                     .unwrap_or(Value::Unknown);
+                if self.phase03
+                    && matches!(base, Value::Instance(_))
+                    && matches!(&member, Value::Callable(invocation)
+                        if self.is_bound_source_provider_wrapper(invocation.target))
+                    && self.source_instance_member_may_change(class, name, access)
+                {
+                    self.scope_issue(
+                        access.0,
+                        access.1,
+                        "unresolved_descriptor",
+                        "a possible receiver attribute write can replace the bound source wrapper",
+                    );
+                    return Value::Unknown;
+                }
                 if matches!(&member, Value::Provider(provider) if provider == "django.views.View.as_view")
                     && matches!(base, Value::Callable(_))
                 {
@@ -8974,7 +8988,8 @@ impl<'a> Graph<'a> {
         }
         let access = (call.scope, call.before);
         if ![owner, receiver].into_iter().all(|class| {
-            self.plain_default_provider(class, access, &BTreeSet::new())
+            !self.source_class_may_change(class, access)
+                && self.plain_default_provider(class, access, &BTreeSet::new())
                 && self
                     .class_member_at(class, "__del__", 0, Some(access))
                     .is_none()

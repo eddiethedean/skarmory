@@ -48,6 +48,18 @@ struct ParameterProofWrite {
     member: ProofMember,
 }
 
+#[derive(Clone, Copy, Ord, PartialOrd, Eq, PartialEq)]
+enum SourceReceiver {
+    Class(SymbolId),
+    Instance(SymbolId),
+}
+
+struct SourceWrite {
+    scope: ScopeId,
+    at: Location,
+    member: Option<String>,
+}
+
 #[derive(Default)]
 pub(super) struct Mutations {
     members: BTreeMap<ReceiverKey, BTreeMap<String, Vec<Write>>>,
@@ -64,6 +76,7 @@ pub(super) struct Mutations {
     unmodeled_class_writes: BTreeSet<SymbolId>,
     deferred_member_writes: BTreeMap<ReceiverKey, BTreeSet<String>>,
     parameter_proof_writes: BTreeMap<SymbolId, Vec<ParameterProofWrite>>,
+    source_receiver_writes: BTreeMap<SourceReceiver, Vec<SourceWrite>>,
     framework_escapes: BTreeMap<ReceiverKey, Vec<Write>>,
     modeled: BTreeSet<(ScopeId, [usize; 2])>,
 }
@@ -192,6 +205,7 @@ impl<'a> Graph<'a> {
                     receiver,
                     Some(member),
                     None,
+                    false,
                 ),
                 StatementKind::Evaluate(expression) => {
                     self.index_deferred_attribute_call(scope, statement.at, expression, false);
@@ -476,12 +490,13 @@ impl<'a> Graph<'a> {
             return;
         };
         let resolved = self.probe_identity(scope, receiver, before);
-        let Some(module) = self.proof_receiver_module(&resolved) else {
-            return;
-        };
         let member = match self.probe_identity(scope, member, before) {
             Value::Text(member) => Some(member),
             _ => None,
+        };
+        self.record_source_receiver_write(scope, before, &resolved, member.as_deref());
+        let Some(module) = self.proof_receiver_module(&resolved) else {
+            return;
         };
         let protected = self.protected_module_members(&module);
         for slot in protected
@@ -533,16 +548,14 @@ impl<'a> Graph<'a> {
             }
             _ => None,
         };
-        if let Some(member) = member {
-            if !proof_only
-                || proof_mutation_providers(member).next().is_some()
-                || self.guarded_import_mutation_name(member)
-            {
-                self.index_deferred_proof_write(scope, at, receiver, Some(member), None);
-            }
-        } else {
-            self.index_deferred_proof_write(scope, at, receiver, None, Some(name));
-        }
+        self.index_deferred_proof_write(
+            scope,
+            at,
+            receiver,
+            member,
+            member.is_none().then_some(name),
+            proof_only,
+        );
     }
 
     fn index_deferred_proof_write(
@@ -552,18 +565,11 @@ impl<'a> Graph<'a> {
         receiver: &Expression,
         member: Option<&str>,
         dynamic_name: Option<&Expression>,
+        proof_only: bool,
     ) {
-        if member.is_some_and(|name| {
-            !is_truth_hook(name)
-                && !tracked_deferred_member(name)
-                && !self.guarded_import_mutation_name(name)
-        }) {
-            return;
-        }
-        if member.is_none_or(|name| {
-            proof_mutation_providers(name).next().is_some()
-                || self.guarded_import_mutation_name(name)
-        }) && let Some(parameter) = self.parameter_binding(scope, receiver, at)
+        let resolved = self.probe_identity(scope, receiver, at);
+        self.record_source_receiver_write(scope, at, &resolved, member);
+        if let Some(parameter) = self.parameter_binding(scope, receiver, at)
             && self.symbols[parameter].scope == scope
             && let Some(owner) = self.scopes[scope].owner
         {
@@ -584,9 +590,18 @@ impl<'a> Graph<'a> {
                 .or_default()
                 .push(ParameterProofWrite { receiver, member });
         }
+        if member.is_some_and(|name| {
+            !self.guarded_import_mutation_name(name)
+                && if proof_only {
+                    proof_mutation_providers(name).next().is_none()
+                } else {
+                    !is_truth_hook(name) && !tracked_deferred_member(name)
+                }
+        }) {
+            return;
+        }
         let Some(member) = member else {
-            let receiver = self.probe_identity(scope, receiver, at);
-            if let Some(module) = self.proof_receiver_module(&receiver) {
+            if let Some(module) = self.proof_receiver_module(&resolved) {
                 // An opaque name can modify any protected slot of this provider.
                 let protected = self.protected_module_members(&module);
                 self.mutations
@@ -597,7 +612,7 @@ impl<'a> Graph<'a> {
             }
             return;
         };
-        let receiver = match self.probe_identity(scope, receiver, at) {
+        let receiver = match resolved {
             Value::Callable(invocation)
                 if is_truth_hook(member) && self.is_class(invocation.target) =>
             {
@@ -790,6 +805,9 @@ impl<'a> Graph<'a> {
             _ => None,
         };
         match value {
+            Value::Callable(_) | Value::Instance(_) => {
+                self.record_source_receiver_write(call.scope, call.before, value, name);
+            }
             Value::Provider(_) | Value::Module(_) => {
                 let Some(module) = self.proof_receiver_module(value) else {
                     return;
@@ -1158,6 +1176,16 @@ impl<'a> Graph<'a> {
             return;
         }
         let resolved = self.probe_identity(file, receiver, at);
+        let member = self.probe_identity(file, name, at);
+        self.record_source_receiver_write(
+            file,
+            at,
+            &resolved,
+            match &member {
+                Value::Text(name) => Some(name),
+                _ => None,
+            },
+        );
         let Some(module) = self.proof_receiver_module(&resolved) else {
             return;
         };
@@ -1165,7 +1193,7 @@ impl<'a> Graph<'a> {
         if protected.is_empty() {
             return;
         }
-        if let Value::Text(member) = self.probe_identity(file, name, at) {
+        if let Value::Text(member) = member {
             if protected.contains(&member) {
                 self.index_member_write(file, at, receiver, &member, value, conditional);
             }
@@ -1333,6 +1361,7 @@ impl<'a> Graph<'a> {
             return;
         }
         let receiver = self.probe_identity(file, receiver, at);
+        self.record_source_receiver_write(file, at, &receiver, Some(member));
         if member == "__code__"
             && let Value::Callable(invocation) = receiver
             && !matches!(invocation.receiver, Receiver::Bound(_))
@@ -2772,6 +2801,79 @@ impl<'a> Graph<'a> {
 
     pub(super) fn modeled_framework_write(&self, scope: ScopeId, at: Location) -> bool {
         self.mutations.modeled.contains(&(scope, position(at)))
+    }
+
+    fn record_source_receiver_write(
+        &mut self,
+        scope: ScopeId,
+        at: Location,
+        receiver: &Value,
+        member: Option<&str>,
+    ) {
+        let receiver = match receiver {
+            Value::Callable(invocation) if self.is_class(invocation.target) => {
+                SourceReceiver::Class(invocation.target)
+            }
+            Value::Instance(class) => SourceReceiver::Instance(*class),
+            Value::Alternatives(receivers) => {
+                for receiver in receivers {
+                    self.record_source_receiver_write(scope, at, receiver, member);
+                }
+                return;
+            }
+            _ => return,
+        };
+        self.mutations
+            .source_receiver_writes
+            .entry(receiver)
+            .or_default()
+            .push(SourceWrite {
+                scope,
+                at,
+                member: member.map(str::to_owned),
+            });
+    }
+
+    pub(super) fn source_class_may_change(
+        &self,
+        class: SymbolId,
+        access: (ScopeId, Location),
+    ) -> bool {
+        self.source_receiver_may_change(SourceReceiver::Class(class), access, None)
+    }
+
+    pub(super) fn source_instance_member_may_change(
+        &self,
+        class: SymbolId,
+        member: &str,
+        access: (ScopeId, Location),
+    ) -> bool {
+        self.source_receiver_may_change(SourceReceiver::Instance(class), access, Some(member))
+    }
+
+    fn source_receiver_may_change(
+        &self,
+        receiver: SourceReceiver,
+        (scope, at): (ScopeId, Location),
+        member: Option<&str>,
+    ) -> bool {
+        // A deferred initializer or another module can run before the read.
+        // Operations in the same statement may include earlier operands.
+        self.mutations
+            .source_receiver_writes
+            .get(&receiver)
+            .is_some_and(|writes| {
+                writes.iter().any(|write| {
+                    (scope != self.scopes[scope].file
+                        || write.scope != scope
+                        || position(write.at) <= position(at))
+                        && member.is_none_or(|member| {
+                            write.member.as_deref().is_none_or(|written| {
+                                written == member || matches!(written, "__class__" | "__dict__")
+                            })
+                        })
+                })
+            })
     }
 
     pub(super) fn record_unmodeled_class_write(
