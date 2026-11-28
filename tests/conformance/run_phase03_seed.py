@@ -45,10 +45,10 @@ from phase03_dependencies import (
 from phase03_engine import (
     CLICK_CASE, CLICK_OMITTED, ENGINE_CASES, INCLUDE_SOURCE, TRACED_ENGINE_CASES, engine_case,
 )
-from phase03_factory import BOUNDED_FACTORY_CASES, PROXY_CASES
+from phase03_factory import BOUNDED_FACTORY_CASES, PROXY_CASES, RECEIVER_ESCAPE_CASES
 from phase03_factory import METHOD_CASES as FACTORY_METHOD_CASES
 from phase03_factory import PREREQUISITE as FACTORY_METHOD_EXECUTION
-from phase03_factory import verify_bounded_factory, verify_dormant_proxy, verify_factory_method
+from phase03_factory import verify_bounded_factory, verify_dormant_proxy, verify_factory_method, verify_receiver_escape
 from phase03_framework import framework_report, patch_framework_analysis
 from phase03_fastapi import CASES as FASTAPI_CASES
 from phase03_fastapi import (
@@ -299,7 +299,10 @@ def port_cases(args):
     for key, case in cases.items():
         if (SDK_CLI_PARITY in case["prerequisites"]) != (key == SDK_CLI_PARITY_CASE):
             raise ValueError("missing native CLI adapter for a mapped SDK parity case")
-        provider_control = key.startswith(JSON_PROVIDER_CASE) or key in PROXY_CASES or key in BOUNDED_FACTORY_CASES
+        provider_control = (
+            key.startswith(JSON_PROVIDER_CASE) or key in PROXY_CASES
+            or key in BOUNDED_FACTORY_CASES or key in RECEIVER_ESCAPE_CASES
+        )
         if provider_control and PROVIDER_METHOD_EVIDENCE not in case["prerequisites"]:
             raise ValueError("the provider cases require the native method evidence control")
         if (FACTORY_METHOD_EXECUTION in case["prerequisites"]) != (key in FACTORY_METHOD_CASES):
@@ -746,6 +749,13 @@ def pytest_worker(args):
                         lambda project, settings: scan_candidate(args.sdk_python, project, settings),
                     ):
                         pytest.fail("native factory evidence did not distinguish the selected providers")
+                    self.provider_method_proofs.add(key)
+                if key in RECEIVER_ESCAPE_CASES:
+                    if not verify_receiver_escape(
+                        key, path, options, report,
+                        lambda project, settings: scan_candidate(args.sdk_python, project, settings),
+                    ):
+                        pytest.fail("native receiver publication did not distinguish independent execution")
                     self.provider_method_proofs.add(key)
                 if FACTORY_METHOD_EXECUTION in case["prerequisites"]:
                     if not verify_factory_method(

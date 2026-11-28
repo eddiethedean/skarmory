@@ -65,6 +65,77 @@ PROXY_CASES = {
 PROXY_OWNER = "commands.retired_shell"
 PROXY_TARGET = "app.App.make_shell_context"
 PROXY_PATHS = ("app.py", "commands.py")
+RECEIVER_ESCAPE_CASES = {
+    f"{SOURCE}::test_proven_provider_call_retains_alive_evidence_with_receiver_escape[{wrapped}]": control
+    for wrapped, control in (
+        (False, ("top_level_execution", b"Worker().directly_used()\n")),
+        (True, ("reachable_from_root", b"def consume():\n    Worker().directly_used()\n\nconsume()\n")),
+    )
+}
+
+
+def verify_receiver_escape(case_id, path, options, report, scan):
+    execution, call = RECEIVER_ESCAPE_CASES[case_id]
+    if options != {"conf": 80, "grep_verify": False, "grep_cache": False}:
+        return False
+    released = "app.Worker.handle_refund"
+    invoked = "app.Worker.directly_used"
+    publication = ("registry_publication", "possible")
+    direct = ("direct_call", "certain")
+    original = _receiver_evidence(report)
+    if original is None:
+        return False
+    if original.get(released) != ("uncertain", {publication}):
+        return False
+    classification, events = original.get(invoked, (None, set()))
+    if classification != "alive" or not {direct, (execution, "certain")} <= events:
+        return False
+    if any(kind != execution and kind in {"top_level_execution", "reachable_from_root"}
+           and certainty == "certain" for kind, certainty in events):
+        return False
+
+    # The original direct call must remain certain if publication disappears,
+    # and the other method must lose its execution when the call is removed.
+    source = Path(path)
+    app = (source / "app.py").read_bytes()
+    provider = (source / "provider.py").read_bytes()
+    append = b"records.append(receiver)"
+    if not app.endswith(call) or provider.count(append) != 1:
+        return False
+    with TemporaryDirectory(prefix="skarmory-receiver-escape-control-") as directory:
+        project = Path(directory)
+        app_path = project / "app.py"
+        provider_path = project / "provider.py"
+        app_path.write_bytes(app)
+        provider_path.write_bytes(provider.replace(append, b"return None"))
+        noncapturing = _receiver_evidence(json.loads(scan(project, options)))
+        if noncapturing is None or direct not in noncapturing.get(invoked, (None, set()))[1]:
+            return False
+        if any(kind == "registry_publication" for name in (released, invoked)
+               for kind, _ in noncapturing.get(name, (None, set()))[1]):
+            return False
+        app_path.write_bytes(app.removesuffix(call))
+        provider_path.write_bytes(provider)
+        uninvoked = _receiver_evidence(json.loads(scan(project, options)))
+        return uninvoked is not None and all(
+            uninvoked.get(name) == ("uncertain", {publication}) for name in (released, invoked)
+        )
+
+
+def _receiver_evidence(report):
+    if (
+        report["coverage"]["status"] != "complete"
+        or tuple(report["selected_paths"]) != SELECTED
+        or report["analysis_summary"]["grep_verify"]["enabled"]
+    ):
+        return None
+    return {
+        row["qualified_name"]: (
+            row.get("classification"),
+            {(event["kind"], event["certainty"]) for event in row["evidence"]},
+        )
+        for row in report["dead_code_evidence"]["symbols"]
+    }
 
 
 def verify_dormant_proxy(case_id, path, options, report, scan):

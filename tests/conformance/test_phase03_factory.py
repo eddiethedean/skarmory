@@ -13,10 +13,12 @@ from phase03_factory import (
     PROXY_CASES,
     PROXY_OWNER,
     PROXY_TARGET,
+    RECEIVER_ESCAPE_CASES,
     TARGET,
     verify_bounded_factory,
     verify_dormant_proxy,
     verify_factory_method,
+    verify_receiver_escape,
 )
 
 
@@ -37,6 +39,58 @@ def report(executes=False, *, factory=False):
 
 
 class FactoryMethodProofTests(unittest.TestCase):
+    def test_receiver_escape_requires_publication_distinct_from_independent_execution(self):
+        options = {"conf": 80, "grep_verify": False, "grep_cache": False}
+        published = ("registry_publication", "possible")
+        direct = ("direct_call", "certain")
+
+        def receiver_report(refund, invoked):
+            result = report()
+            result["dead_code_evidence"]["symbols"] = [
+                {
+                    "qualified_name": f"app.Worker.{name}",
+                    "classification": classification,
+                    "evidence": [{"kind": kind, "certainty": certainty} for kind, certainty in events],
+                }
+                for name, (classification, events) in [("handle_refund", refund), ("directly_used", invoked)]
+            ]
+            return result
+
+        for case_id, (execution, call) in RECEIVER_ESCAPE_CASES.items():
+            with self.subTest(case_id=case_id), TemporaryDirectory() as directory:
+                project = Path(directory)
+                app = b"Worker().dispatch()\n" + call
+                provider = b"records = []\ndef external(receiver): records.append(receiver)\n"
+                (project / "app.py").write_bytes(app)
+                (project / "provider.py").write_bytes(provider)
+                uncertain = ("uncertain", [published])
+                original = receiver_report(uncertain, ("alive", [published, direct, (execution, "certain")]))
+                seen = []
+
+                def scan(control, settings):
+                    self.assertEqual(settings, options)
+                    self.assertNotEqual(control, project)
+                    current_provider = (control / "provider.py").read_bytes()
+                    current_app = (control / "app.py").read_bytes()
+                    captured = current_provider == provider
+                    seen.append(captured)
+                    if captured:
+                        self.assertEqual(current_app, app.removesuffix(call))
+                        return json.dumps(receiver_report(uncertain, uncertain))
+                    self.assertEqual(current_provider, provider.replace(b"records.append(receiver)", b"return None"))
+                    self.assertEqual(current_app, app)
+                    return json.dumps(receiver_report((None, []), (None, [direct])))
+
+                self.assertTrue(verify_receiver_escape(case_id, project, options, original, scan))
+                self.assertEqual(seen, [False, True])
+                self.assertFalse(verify_receiver_escape(
+                    case_id, project, options,
+                    receiver_report(uncertain, ("alive", [published, direct, (execution, "possible")])), scan,
+                ))
+                self.assertFalse(verify_receiver_escape(
+                    case_id, project, options, original, lambda *_: json.dumps(original),
+                ))
+
     def test_bounded_factory_requires_distinct_targets_in_literal_controls(self):
         case_id, (confidence, verify) = next(iter(FACTORY_CHOICE_CASES.items()))
         options = {"conf": confidence, "grep_verify": verify, "grep_cache": False}
