@@ -127,24 +127,27 @@ impl Graph<'_> {
 
         // The only caller discards the fresh list. Its contents are class
         // references, with no construction or execution of their methods.
-        let discovered: Vec<_> = self.scopes[provider]
+        let mut discovered = Discovery::default();
+        for &id in self.scopes[provider]
             .names
             .values()
-            .filter_map(|bindings| {
-                let &id = bindings.last()?;
-                match self.symbols[id].binding {
-                    Binding::Import(_) => Some(base_class_id),
-                    Binding::Definition(class, _)
-                        if self.is_class(id)
-                            && (id == base_class_id || !class.bases.is_empty()) =>
-                    {
-                        Some(id)
-                    }
-                    _ => None,
+            .filter_map(|bindings| bindings.last())
+        {
+            match self.symbols[id].binding {
+                Binding::Import(_) => {
+                    discovered.imports.insert(id);
+                    discovered.targets.insert(base_class_id);
                 }
-            })
-            .collect();
-        for class in discovered {
+                Binding::Definition(class, _)
+                    if self.is_class(id) && (id == base_class_id || !class.bases.is_empty()) =>
+                {
+                    discovered.targets.insert(id);
+                }
+                _ => {}
+            }
+        }
+        self.read.extend(discovered.imports);
+        for class in discovered.targets {
             self.edge(scope, class, "subclass_discovery", "possible");
         }
         self.scopes[scope].imports.push(provider);
@@ -171,6 +174,7 @@ impl Graph<'_> {
             && imports.iter().all(|statement| {
                 matches!(&statement.kind, StatementKind::Import(import)
                     if import.level == 0 && !import.wildcard_member && !import.declares_export
+                        && import.local.text != "__builtins__"
                         && (import.member.is_none() && matches!(import.module.as_str(), "importlib" | "inspect")
                             || self.discovery_base_import(import, base)))
             })

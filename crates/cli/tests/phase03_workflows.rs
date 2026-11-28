@@ -759,6 +759,32 @@ discover()
         }));
     }
 
+    let alias_root = project(&[
+        ("app.py", source),
+        ("base.py", base),
+        (
+            "extensions.py",
+            "from base import Plugin as Found\nfrom base import Plugin as Replaced\nReplaced = 0\n",
+        ),
+        ("unloaded.py", "from base import Plugin as Unscanned\n"),
+    ]);
+    let report = scan(alias_root.path(), &["--json", "--confidence", "0"], 0);
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    let unused_imports: Vec<_> = items(&report, "unused_imports")
+        .iter()
+        .map(|item| {
+            (
+                item["file"].as_str().unwrap(),
+                item["line"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        unused_imports,
+        [("extensions.py", 2), ("unloaded.py", 1)],
+        "{report}"
+    );
+
     for (file, original, replacement) in [
         (
             "app.py",
@@ -774,6 +800,13 @@ discover()
             "base.py",
             base,
             "class Plugin:\n    def __init_subclass__(cls): print('loaded')\n".into(),
+        ),
+        (
+            "app.py",
+            source,
+            source
+                .replace("import importlib", "import importlib as __builtins__")
+                .replace("importlib.import_module", "__builtins__.import_module"),
         ),
     ] {
         fs::write(root.path().join(file), replacement).unwrap();
