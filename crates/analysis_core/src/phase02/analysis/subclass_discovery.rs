@@ -51,6 +51,9 @@ impl Graph<'_> {
             return None;
         };
         if !std::ptr::eq(import, early)
+            || self
+                .module_member_write("builtins", "__import__", (extension, import.local.at))
+                .is_some()
             || !plain_class_header(child)
             || child.metaclass.is_some()
             || !child.body.is_empty()
@@ -77,6 +80,12 @@ impl Graph<'_> {
             || class.metaclass.is_some()
             || !class.bases.is_empty()
             || load.level != 0
+            || self
+                .module_member_write("builtins", "__import__", (base, load.local.at))
+                .is_some()
+            || self
+                .module_member_write("builtins", "classmethod", (base, class.name.at))
+                .is_some()
             || load.member.is_some()
             || load.local.text == member
             || self.import_module(base, load).as_deref() != Some(extension_module)

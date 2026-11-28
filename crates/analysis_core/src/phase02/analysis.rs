@@ -4155,9 +4155,12 @@ impl<'a> Graph<'a> {
             && body_without_docstring(definition).iter().all(|statement| {
                 matches!(&statement.kind, StatementKind::Define(method)
                 if method.kind == DefinitionKind::Function
-                    && !method.name.text.starts_with("__")
+                    && !method.name.text.starts_with('_')
                     && method.decorators.is_empty()
                     && method.defaults.is_empty()
+                    && method.annotations.iter().all(|annotation| {
+                        matches!(annotation.kind, ExpressionKind::Name(_) | ExpressionKind::Text(_))
+                    })
                     && !method.is_generator
                     && body_without_docstring(method).iter().all(|entry| {
                         matches!(&entry.kind, StatementKind::Evaluate(Expression {

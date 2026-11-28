@@ -1306,6 +1306,23 @@ fn a_protocol_base_does_not_call_implementation_methods_when_the_class_is_refere
         names(&report, "unused_functions").contains(&"LegacyHandler.handle"),
         "{report}"
     );
+    let replaced_hook = concat!(
+        "from typing import Protocol\n",
+        "def configure(cls): pass\n",
+        "Protocol.__init_subclass__ = classmethod(configure)\n",
+    );
+    fs::write(
+        root.path().join("service.py"),
+        source.replacen("from typing import Protocol\n", replaced_hook, 1),
+    )
+    .unwrap();
+    let report = scan(root.path(), &["--json", "--confidence", "0"], 2);
+    assert!(
+        items(&report["coverage"], "issues")
+            .iter()
+            .any(|issue| issue["kind"] == "unresolved_subclass_hook"),
+        "{report}"
+    );
 }
 
 #[test]

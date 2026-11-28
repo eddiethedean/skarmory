@@ -83,12 +83,23 @@ pub(super) const JSON_ENCODER_GLOBALS: &[&str] = &[
 
 fn proof_provider_members() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
     const MODULE_MEMBERS: &[(&str, &[&str])] = &[
-        ("typing", &["cast", "Any"]),
+        (
+            "typing",
+            &[
+                "cast",
+                "Any",
+                "Protocol",
+                "_ProtocolMeta",
+                "_get_protocol_attrs",
+                "_no_init_or_replace_init",
+            ],
+        ),
+        ("typing.Protocol", &["__init_subclass__"]),
         ("sys", &["platform", "stdout", "stderr", "_getframe"]),
         ("sys.stdout", &["write"]),
         ("sys.stderr", &["write"]),
         ("linecache", &["getline"]),
-        ("builtins", &["open", "str", "print"]),
+        ("builtins", &["open", "str", "print", "classmethod"]),
         ("builtins", deprecation::WARNING_CATEGORIES),
         ("warnings", deprecation::WARNING_DISPATCH_MEMBERS),
         ("typing_extensions", &["deprecated"]),
@@ -3210,6 +3221,7 @@ fn provider_module(name: &str) -> bool {
     matches!(
         name,
         "sys"
+            | "typing"
             | "unittest"
             | "logging"
             | "logging.config"
