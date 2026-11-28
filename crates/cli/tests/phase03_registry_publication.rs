@@ -220,3 +220,88 @@ fn descriptor_publication_requires_a_complete_source_selection() {
         "{report}"
     );
 }
+
+#[test]
+fn a_receiver_published_by_a_method_can_have_separate_execution_evidence() {
+    let classes = "class Worker:\n    def publish(self): accept(self)\n    def available(self): return 1\n    def executed(self): return 2\n";
+    let provider = format!("{APPEND}__all__ = ['accept']\n");
+    let header = format!("from bridge import *\n{classes}Worker().publish()\n");
+    for (call, evidence) in [
+        ("Worker().executed()\n", "top_level_execution"),
+        (
+            "def run(): Worker().executed()\nrun()\n",
+            "reachable_from_root",
+        ),
+    ] {
+        let (code, report) = scan(&format!("{header}{call}"), &provider, false);
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(report["coverage"]["status"], "complete", "{report}");
+        let symbols = report["dead_code_evidence"]["symbols"].as_array().unwrap();
+        for (member, classification) in [("available", "uncertain"), ("executed", "alive")] {
+            let symbol = symbols
+                .iter()
+                .find(|entry| entry["qualified_name"] == format!("worker.Worker.{member}"))
+                .unwrap();
+            assert_eq!(symbol["classification"], classification, "{report}");
+            if member == "executed" {
+                assert!(
+                    symbol["evidence"].as_array().unwrap().iter().any(|event| {
+                        event["kind"] == evidence && event["certainty"] == "certain"
+                    }),
+                    "{report}"
+                );
+            }
+        }
+        assert!(
+            publication_evidence(&report, "worker.Worker.available"),
+            "{report}"
+        );
+        assert_eq!(
+            report["analysis_summary"]["dead_code_evidence"]["classifications"]["uncertain"],
+            1
+        );
+    }
+    let direct =
+        format!("from bridge import accept\n{classes}Worker().publish()\nWorker().executed()\n");
+    let (code, report) = scan(&direct, APPEND, false);
+    assert_eq!(code, 0, "{report}");
+    assert!(
+        publication_evidence(&report, "worker.Worker.available"),
+        "{report}"
+    );
+
+    for (source, provider) in [
+        (
+            format!("{classes}Worker().publish()\nfrom bridge import accept\n"),
+            provider.clone(),
+        ),
+        (
+            header.replace("Worker().publish()", "Worker().executed()"),
+            provider.clone(),
+        ),
+        (format!("{header}accept(computed())\n"), provider.clone()),
+        (
+            header.clone(),
+            provider.replace("['accept']", "['missing']"),
+        ),
+        (
+            header.replace("Worker().publish()", "Worker.publish(None)"),
+            provider.clone(),
+        ),
+        (
+            header.replace(
+                "Worker().publish()",
+                "before_publication()\nWorker().publish()",
+            ),
+            provider.clone(),
+        ),
+    ] {
+        let (code, report) = scan(&source, &provider, false);
+        assert_eq!(code, 2, "{report}");
+        assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+        assert!(
+            !publication_evidence(&report, "worker.Worker.available"),
+            "{report}"
+        );
+    }
+}

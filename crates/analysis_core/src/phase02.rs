@@ -471,6 +471,8 @@ struct SymbolEvidence {
     line: usize,
     evidence: Vec<SymbolEvent>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    classification: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     decision: Option<SymbolDecision>,
 }
 
@@ -539,16 +541,41 @@ impl RetainedEvidence {
                         };
                         Some(SymbolDecision { reason_tags: [tag] })
                     });
+                    let published = evidence.iter().any(|event| {
+                        event.kind == "registry_publication" && event.certainty == "possible"
+                    });
+                    let classification = if evidence.iter().any(|event| {
+                        event.certainty == "certain"
+                            && (matches!(event.kind, "top_level_execution" | "reachable_from_root")
+                                || published && matches!(event.kind, "direct_call" | "trace_hit"))
+                    }) {
+                        Some("alive")
+                    } else if published {
+                        Some("uncertain")
+                    } else {
+                        None
+                    };
                     SymbolEvidence {
                         qualified_name,
                         file,
                         line,
                         evidence: evidence.into_iter().collect(),
+                        classification,
                         decision,
                     }
                 })
                 .collect(),
         }
+    }
+
+    fn classifications(&self) -> BTreeMap<&'static str, usize> {
+        let mut counts = BTreeMap::new();
+        if let Self::Grouped { symbols } = self {
+            for class in symbols.iter().filter_map(|symbol| symbol.classification) {
+                *counts.entry(class).or_default() += 1;
+            }
+        }
+        counts
     }
 
     fn record_unreachable_methods(&mut self, findings: &[Diagnostic]) {
@@ -585,6 +612,7 @@ impl RetainedEvidence {
                     file: file.into(),
                     line,
                     evidence: Vec::new(),
+                    classification: None,
                     decision,
                 }),
             }
@@ -1583,14 +1611,6 @@ fn scan_selected(
     } else if let Some(inputs) = cleanup_inputs {
         inputs.sources = sources;
     }
-    let dead_code_evidence = phase03.then(|| {
-        workflow::EvidenceSummary::new(
-            analysis.definitions.len(),
-            analysis.rescued_count,
-            &categories,
-            &analysis.uncertainties,
-        )
-    });
     if phase03 {
         categories.retain(|item| {
             item.dead_code_classification = Some("likely_dead");
@@ -1640,6 +1660,15 @@ fn scan_selected(
     }
     let retained_evidence =
         RetainedEvidence::for_profile(options.profile, retained_events, &analysis.verification);
+    let dead_code_evidence = phase03.then(|| {
+        workflow::EvidenceSummary::new(
+            analysis.definitions.len(),
+            analysis.rescued_count,
+            &categories,
+            &analysis.uncertainties,
+            retained_evidence.classifications(),
+        )
+    });
     let (quality, unused_dependency_analysis, dependency_usage_evidence) =
         if let Some(result) = dependency_result {
             (Some(result.findings), Some(result.receipt), result.evidence)

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use skarmory_python::phase02::{
-    Expression, ExpressionKind, Import, Name, Statement, StatementKind,
+    DefinitionKind, Expression, ExpressionKind, Import, Name, Statement, StatementKind,
 };
 
 use super::{AnalyzedFile, Issue, preview_source::Project};
@@ -52,6 +52,7 @@ enum Pure<'a> {
     Bool(bool),
     Hashable,
     Sequence { list: bool },
+    ExportNames(Vec<&'a str>),
     Other,
     DefaultLogging,
     Module(Rc<Bindings<'a>>),
@@ -213,6 +214,18 @@ impl<'a> Resolver<'a> {
                     // The analysis pass separately checks default logging dispatch against
                     // the reachable project, including provider changes and shadowing.
                     bindings.insert(&names[0].text, Pure::Other);
+                }
+                StatementKind::Define(definition)
+                    if definition.kind == DefinitionKind::Function
+                        && !definition.name.text.starts_with("__")
+                        && definition.defaults.is_empty()
+                        && definition.annotations.is_empty()
+                        && definition.decorators.is_empty() =>
+                {
+                    bindings.insert(&definition.name.text, Pure::Other);
+                }
+                _ if let Some(names) = literal_export_names(statement) => {
+                    bindings.insert("__all__", Pure::ExportNames(names));
                 }
                 _ => declarations(statement, &mut bindings, 0, remaining)?,
             }
@@ -414,12 +427,19 @@ fn star_imports<'a>(
     statement: &Statement,
     module: &str,
     bindings: &mut Bindings<'a>,
-    environment: Bindings<'a>,
+    mut environment: Bindings<'a>,
 ) -> Option<Vec<Statement>> {
-    let exports: Vec<_> = environment
-        .into_iter()
-        .filter(|(name, _)| !name.starts_with('_'))
-        .collect();
+    let exports: Vec<_> = if let Some(Pure::ExportNames(names)) = environment.remove("__all__") {
+        names
+            .into_iter()
+            .map(|name| environment.remove(name).map(|value| (name, value)))
+            .collect::<Option<_>>()?
+    } else {
+        environment
+            .into_iter()
+            .filter(|(name, _)| !name.starts_with('_'))
+            .collect()
+    };
     if exports.is_empty() || exports.len() > MAX_EXPORTS {
         return None;
     }
@@ -446,6 +466,38 @@ fn star_imports<'a>(
             })
             .collect(),
     )
+}
+
+pub(super) fn literal_export_names(statement: &Statement) -> Option<Vec<&str>> {
+    let StatementKind::Assign {
+        names,
+        value:
+            Some(Expression {
+                kind: ExpressionKind::Sequence { items, .. },
+                ..
+            }),
+        annotation: None,
+    } = &statement.kind
+    else {
+        return None;
+    };
+    if !matches!(names.as_slice(), [name] if name.text == "__all__") || items.len() > MAX_EXPORTS {
+        return None;
+    }
+    let mut names = Vec::new();
+    for item in items {
+        let ExpressionKind::Text(name) = &item.kind else {
+            return None;
+        };
+        if !skarmory_python::simple_name(name)
+            || name.starts_with("__")
+            || names.contains(&name.as_str())
+        {
+            return None;
+        }
+        names.push(name.as_str());
+    }
+    Some(names)
 }
 
 fn declarations<'a>(

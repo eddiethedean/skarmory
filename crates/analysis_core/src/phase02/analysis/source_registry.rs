@@ -25,6 +25,7 @@ struct Writer<'a> {
     argument: &'a Expression,
     at: Location,
     operation: ListOperation,
+    explicit_export: bool,
 }
 
 struct InstalledWriter<'a> {
@@ -76,9 +77,12 @@ impl<'a> Graph<'a> {
         if !items.is_empty()
             || storage.text.starts_with('_')
             || storage.text == definition.parameters[0].text
-            || !declarations.iter().all(|statement| {
+            || !declarations.iter().enumerate().all(|(index, statement)| {
                 matches!(&statement.kind, StatementKind::Define(other)
                     if std::ptr::eq(other, definition) || passive_registry_helper(other))
+                    || index + 1 == declarations.len()
+                        && super::super::wildcards::literal_export_names(statement)
+                            .is_some_and(|names| names == [definition.name.text.as_str()])
             })
             || self.has_module_binding_write(file, &storage.text)
         {
@@ -130,6 +134,9 @@ impl<'a> Graph<'a> {
             argument,
             at: *at,
             operation,
+            explicit_export: declarations.last().is_some_and(|statement| {
+                super::super::wildcards::literal_export_names(statement).is_some()
+            }),
         })
     }
 
@@ -156,8 +163,11 @@ impl<'a> Graph<'a> {
         call: CallArguments<'_>,
     ) -> bool {
         let scope = call.scope;
-        if scope != self.scopes[scope].file || !call.keywords.is_empty() {
+        if !call.keywords.is_empty() {
             return false;
+        }
+        if scope != self.scopes[scope].file {
+            return self.walk_nested_registry_call(function, call);
         }
         if matches!(function.kind, ExpressionKind::Member(..))
             && call.positional.is_empty()
@@ -191,6 +201,165 @@ impl<'a> Graph<'a> {
         self.walk_expression(scope, function, call.before, true);
         self.record_registry_publication(scope, writer.target, call.at, value);
         true
+    }
+
+    fn walk_nested_registry_call(
+        &mut self,
+        function: &Expression,
+        call: CallArguments<'_>,
+    ) -> bool {
+        let [argument] = call.positional else {
+            return false;
+        };
+        let scope = call.scope;
+        let Some(method) = self.scopes[scope].owner else {
+            return false;
+        };
+        let file = self.scopes[scope].file;
+        let Some(class) = self.scopes[self.symbols[method].scope].owner else {
+            return false;
+        };
+        let Binding::Definition(definition, _) = self.symbols[method].binding else {
+            return false;
+        };
+        if self.symbols[class].scope != file
+            || !matches!(function.kind, ExpressionKind::Name(_))
+            || !field_dispatch::plain_method(definition, 1)
+            || !matches!(&argument.kind, ExpressionKind::Name(name) if *name == definition.parameters[0].text)
+            || !matches!(body_without_docstring(definition), [Statement { kind: StatementKind::Evaluate(value), .. }]
+                if position(value.at) == position(call.at))
+        {
+            return false;
+        }
+        let Some(writer) = self.imported_registry_writer(scope, function, call.before) else {
+            return false;
+        };
+        if writer.operation != ListOperation::Append {
+            return false;
+        }
+        let Some(sites) = self.closed_registry_method_calls(file, &writer, method) else {
+            return false;
+        };
+        self.walk_expression(scope, function, call.before, true);
+        self.walk(scope, argument, call.before);
+        self.record_registry_publication(scope, writer.target, call.at, Value::Instance(class));
+        for (caller, target) in sites {
+            let kind = if caller == file {
+                "top_level_execution"
+            } else {
+                "reachable_from_root"
+            };
+            self.edge(caller, target, kind, "certain");
+        }
+        true
+    }
+
+    // A bounded initializer can invoke plain methods on fresh local objects
+    // directly, or through a plain no-argument source helper. The only effect
+    // in this initializer is the checked list publication. In particular a
+    // computed receiver, an indirect caller or an earlier failure cannot give
+    // the registry or a later invocation definite execution evidence.
+    fn closed_registry_method_calls(
+        &mut self,
+        file: ScopeId,
+        writer: &Writer<'_>,
+        publication: SymbolId,
+    ) -> Option<Vec<(ScopeId, SymbolId)>> {
+        let provider = self.scopes[writer.scope].file;
+        if !self.closed_registry_files(file, provider)
+            || self.scopes[file].names.values().any(|ids| ids.len() != 1)
+        {
+            return None;
+        }
+        let mut sites = Vec::new();
+        let mut imported = false;
+        for statement in self.scopes[file].body {
+            match &statement.kind {
+                StatementKind::Import(import)
+                    if import.level == 0
+                        && import.module == self.files[provider].module
+                        && !import.local.text.starts_with("__")
+                        && import.member.as_deref()
+                            == Some(self.symbols[writer.target].name.text.as_str()) =>
+                {
+                    imported = true;
+                }
+                StatementKind::Define(definition)
+                    if passive_registry_class(definition)
+                        || !definition.name.text.starts_with("__")
+                            && field_dispatch::plain_method(definition, 0)
+                            && definition.annotations.is_empty() => {}
+                StatementKind::Evaluate(value) if imported => {
+                    if let Some(target) =
+                        self.registry_fresh_method(file, value, statement.at, publication)
+                    {
+                        sites.push((file, target));
+                    } else {
+                        let function = empty_registry_call(value)?;
+                        let ExpressionKind::Name(name) = &function.kind else {
+                            return None;
+                        };
+                        let helper = self.local(file, name, statement.at)?;
+                        let Binding::Definition(helper, helper_scope) =
+                            self.symbols[helper].binding
+                        else {
+                            return None;
+                        };
+                        if !field_dispatch::plain_method(helper, 0)
+                            || !helper.annotations.is_empty()
+                        {
+                            return None;
+                        }
+                        let [
+                            Statement {
+                                kind: StatementKind::Evaluate(value),
+                                at,
+                            },
+                        ] = body_without_docstring(helper)
+                        else {
+                            return None;
+                        };
+                        let target =
+                            self.registry_fresh_method(helper_scope, value, *at, publication)?;
+                        sites.push((helper_scope, target));
+                    }
+                }
+                _ => return None,
+            }
+        }
+        sites
+            .iter()
+            .any(|&(_, target)| target == publication)
+            .then_some(sites)
+    }
+
+    fn registry_fresh_method(
+        &mut self,
+        scope: ScopeId,
+        value: &Expression,
+        at: Location,
+        publication: SymbolId,
+    ) -> Option<SymbolId> {
+        let function = empty_registry_call(value)?;
+        let ExpressionKind::Member(receiver, name) = &function.kind else {
+            return None;
+        };
+        let class = self.plain_provider_constructor(scope, receiver, at)?;
+        let Binding::Definition(definition, body) = self.symbols[class].binding else {
+            return None;
+        };
+        if self.symbols[class].scope != self.scopes[scope].file
+            || !passive_registry_class(definition)
+        {
+            return None;
+        }
+        let target = self.local(body, name, END)?;
+        let Binding::Definition(method, _) = self.symbols[target].binding else {
+            return None;
+        };
+        (field_dispatch::plain_method(method, 1)
+            && (target == publication || registry_inert_method(method)))
+        .then_some(target)
     }
 
     fn imported_registry_writer(
@@ -285,15 +454,7 @@ impl<'a> Graph<'a> {
         class_aliases: bool,
     ) -> bool {
         let provider = self.scopes[writer.scope].file;
-        let Some(project) = self.discovery else {
-            return false;
-        };
-        if provider == scope
-            || !self.files.iter().all(|file| {
-                !super::super::wildcards::cpython_initial_module(&file.module)
-                    && project.root_flat_module_unambiguous(&file.path, &file.module)
-            })
-        {
+        if !self.closed_registry_files(scope, provider) {
             return false;
         }
         prefix.iter().all(|statement| match &statement.kind {
@@ -316,6 +477,17 @@ impl<'a> Graph<'a> {
                                         && self.is_class(invocation.target)))
                 }
                 _ => false,
+            })
+    }
+
+    fn closed_registry_files(&self, scope: ScopeId, provider: ScopeId) -> bool {
+        let Some(project) = self.discovery else {
+            return false;
+        };
+        provider != scope
+            && self.files.iter().all(|file| {
+                !super::super::wildcards::cpython_initial_module(&file.module)
+                    && project.root_flat_module_unambiguous(&file.path, &file.module)
             })
     }
 
@@ -525,6 +697,7 @@ impl<'a> Graph<'a> {
             argument,
             at: *at,
             operation: ListOperation::Append,
+            explicit_export: false,
         })
     }
 
@@ -626,13 +799,21 @@ impl<'a> Graph<'a> {
 
     pub(super) fn report_unproved_registry_writers(&mut self, reach: &Reachability) {
         for (target, (scope, at)) in std::mem::take(&mut self.source_registry_writers) {
+            // Declaring a pure append function in __all__ cannot introduce
+            // a second source call or run methods on its argument. Unknown
+            // actual source calls and missing bounded stores still abstain.
+            let exported_append = self.source_registry_writer(target).is_some_and(|writer| {
+                writer.explicit_export && writer.operation == ListOperation::Append
+            });
             if reach.scopes.contains(&scope)
                 && (!reach.has_evidence(target, STORE)
                     || reach
                         .evidence
                         .range((target, "", "")..)
                         .take_while(|&&(id, _, _)| id == target)
-                        .any(|&(_, kind, _)| kind != STORE))
+                        .any(|&(_, kind, _)| {
+                            kind != STORE && !(exported_append && kind == "public_export")
+                        }))
             {
                 self.scope_issue(
                     scope,
@@ -643,6 +824,24 @@ impl<'a> Graph<'a> {
             }
         }
     }
+}
+
+fn empty_registry_call(value: &Expression) -> Option<&Expression> {
+    let ExpressionKind::Call {
+        function,
+        arguments,
+        keywords,
+    } = &value.kind
+    else {
+        return None;
+    };
+    (arguments.is_empty() && keywords.is_empty()).then_some(function)
+}
+
+fn registry_inert_method(method: &Definition) -> bool {
+    matches!(body_without_docstring(method), [Statement { kind: StatementKind::Return(value), .. }]
+        if value.as_ref().is_none_or(|value| matches!(value.kind,
+            ExpressionKind::None | ExpressionKind::Bool(_) | ExpressionKind::Scalar(_) | ExpressionKind::Text(_))))
 }
 
 fn passive_registry_class(class: &Definition) -> bool {

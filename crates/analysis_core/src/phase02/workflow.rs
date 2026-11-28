@@ -307,6 +307,8 @@ fn parse_rules(tokens: &[String]) -> Result<BTreeSet<String>, ConfigError> {
 pub(super) struct EvidenceSummary {
     symbol_count: usize,
     candidate_decisions: EvidenceCounts,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    classifications: BTreeMap<&'static str, usize>,
 }
 
 #[derive(Serialize, Debug)]
@@ -322,10 +324,12 @@ impl EvidenceSummary {
         rescued: usize,
         findings: &Categories,
         abstentions: &[Issue],
+        classifications: BTreeMap<&'static str, usize>,
     ) -> Self {
         let reported = findings.iter().count();
         Self {
             symbol_count,
+            classifications,
             candidate_decisions: EvidenceCounts {
                 reported,
                 rescued,
