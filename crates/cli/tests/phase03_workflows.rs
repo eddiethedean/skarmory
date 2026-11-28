@@ -89,7 +89,6 @@ fn a_named_initializer_reads_imports_bound_after_its_functions() {
         assert_eq!(
             imports
                 .iter()
-                .filter(|row| row["file"] == "payload.py")
                 .map(|row| row["simple_name"].as_str().unwrap())
                 .collect::<Vec<_>>(),
             ["os"],
@@ -114,6 +113,17 @@ fn a_named_initializer_reads_imports_bound_after_its_functions() {
     .unwrap();
     let report = scan(root.path(), &flags, 2);
     assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+
+    // PyTorch imports torchgen unconditionally and imports dill when its
+    // lookup finds a provider. Either shadow can break initialization.
+    for (provider, launcher) in [
+        ("torchgen.py", "import torchgen\n"),
+        ("dill.py", "import dill\n"),
+    ] {
+        let shadow = project(&[(provider, module), ("launch.py", launcher)]);
+        let report = scan(shadow.path(), &flags, 2);
+        assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+    }
 }
 
 #[test]

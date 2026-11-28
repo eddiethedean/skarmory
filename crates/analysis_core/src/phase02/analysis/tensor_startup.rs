@@ -6,16 +6,26 @@ use super::*;
 // distribution. Standard-library providers must also be free of project
 // shadows. Extensions and environment-specific overrides are outside the
 // bounded initializer below.
-const PROVIDER_ROOTS: &str = "torch filelock fsspec jinja2 markupsafe mpmath networkx numpy \
-    packaging setuptools sitecustomize sympy typing_extensions usercustomize";
+const PROVIDER_ROOTS: &str = "astunparse backports_abc dill filelock fsspec functorch jinja2 \
+    markupsafe monkeytype mpmath networkx numpy org packaging pickle5 pydot pynvml \
+    setuptools sitecustomize sympy torch torchgen tqdm triton typing_extensions usercustomize";
 
 pub(super) struct Startup {
     module: ScopeId,
+    launcher: (ScopeId, Location),
     main_guard: [usize; 2],
     allocations: BTreeSet<[usize; 2]>,
 }
 
 impl Startup {
+    pub(super) fn launcher_import(&self, graph: &Graph<'_>) -> Option<SymbolId> {
+        let (scope, location) = self.launcher;
+        graph
+            .by_location
+            .get(&(scope, location.line, location.column))
+            .copied()
+    }
+
     pub(super) fn is_main_guard(&self, scope: ScopeId, at: Location) -> bool {
         scope == self.module && position(at) == self.main_guard
     }
@@ -31,13 +41,13 @@ impl Graph<'_> {
             return None;
         }
         let project = self.discovery?;
-        let module = (0..self.files.len()).find_map(|launcher| {
+        let (module, launcher) = (0..self.files.len()).find_map(|launcher| {
             let [statement] = self.scopes[launcher].body else {
                 return None;
             };
             let import = ordinary_import(statement)?;
             let &module = self.modules.get(import.module.as_str())?;
-            (module != launcher).then_some(module)
+            (module != launcher).then_some((module, (launcher, import.local.at)))
         })?;
         let statements = self.scopes[module].body;
         let guard_index = statements.iter().position(is_main_guard)?;
@@ -129,6 +139,7 @@ impl Graph<'_> {
         // input objects, callbacks, or module mutations in that initializer.
         Some(Startup {
             module,
+            launcher,
             main_guard: position(guard.at),
             allocations,
         })

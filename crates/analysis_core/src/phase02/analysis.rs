@@ -892,6 +892,15 @@ pub(super) fn analyze_with_verification(
     for (file, source) in files.iter().enumerate() {
         graph.index(file, &source.facts.body);
     }
+    if let Some(binding) = graph
+        .tensor_startup
+        .as_ref()
+        .and_then(|startup| startup.launcher_import(&graph))
+    {
+        // The launcher import is the action that executes the named
+        // initializer. Removing it would discard the proved work.
+        graph.read.insert(binding);
+    }
     if framework.unresolved_project_wildcards {
         // An unresolved star import may add or replace arbitrary bindings.
         // Preserve source declarations without inferring any runtime evidence.
