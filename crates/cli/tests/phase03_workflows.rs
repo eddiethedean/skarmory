@@ -269,6 +269,30 @@ fn literal_module_lookup_rejects_unproved_operands_and_import_initializers() {
 }
 
 #[test]
+fn literal_module_lookup_respects_cpython_loader_precedence() {
+    for package in ["sys", "abc"] {
+        let source =
+            TERMINAL_LITERAL_LOOKUP.replace("data.providers", &format!("{package}.providers"));
+        let root = project(&[
+            (&format!("{package}/__init__.py"), ""),
+            (
+                &format!("{package}/providers.py"),
+                "import math as numbers\nimport os as unused\n",
+            ),
+            ("app.py", &source),
+        ]);
+        let report = scan_with_grep(root.path(), &["--confidence", "0"], 2, true);
+        assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+        assert!(
+            items(&report["coverage"], "issues")
+                .iter()
+                .any(|row| { row["path"] == "app.py" && row["kind"] == "unresolved_call" }),
+            "{report}"
+        );
+    }
+}
+
+#[test]
 fn stdlib_clock_logging_and_mock_patch_keep_only_read_imports() {
     let tests = concat!(
         "import logging\n",

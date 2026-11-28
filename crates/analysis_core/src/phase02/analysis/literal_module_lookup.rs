@@ -85,8 +85,10 @@ impl Graph<'_> {
     ) -> Option<(ScopeId, Vec<ScopeId>)> {
         let project = self.discovery?;
         let (package, module) = name.rsplit_once('.')?;
+        let root = package.split('.').next()?;
         let target = *self.modules.get(name)?;
         if target == caller
+            || super::super::wildcards::cpython_initial_module(root)
             || !project
                 .root_flat_module_unambiguous(&self.files[caller].path, &self.files[caller].module)
             || !project.package_source_unambiguous(package, module, Some(&self.files[target].path))
