@@ -204,6 +204,17 @@ impl<'a> Python<'a> {
                         "a call can change Django dependency configuration",
                     ));
                 }
+                Stmt::LiteralReceiverLoop {
+                    target,
+                    values,
+                    call,
+                } => {
+                    for value in values {
+                        self.expression(value, &bindings);
+                    }
+                    bindings.insert(&target.text, None);
+                    self.expression(call, &bindings);
+                }
                 Stmt::LiteralRouteLoop {
                     path, registration, ..
                 } => {
@@ -692,6 +703,9 @@ fn shadow<'a>(body: &'a [Statement], bindings: &mut Bindings<'a>) {
             }
             Stmt::DeleteName(name) => {
                 bindings.insert(&name.text, None);
+            }
+            Stmt::LiteralReceiverLoop { target, .. } => {
+                bindings.insert(&target.text, None);
             }
             Stmt::LiteralRouteLoop { path, .. } => {
                 bindings.insert(&path.text, None);

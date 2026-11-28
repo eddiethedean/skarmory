@@ -1289,6 +1289,25 @@ fn gate_coverage_is_independent_of_the_verdict_and_display_filters() {
 }
 
 #[test]
+fn literal_receiver_loop_calls_each_member_and_leaves_the_last_target_bound() {
+    let source = concat!(
+        "class First:\n",
+        "    def run(self): return 1\n",
+        "    def later(self): return 2\n",
+        "class Second:\n",
+        "    def run(self): return 3\n",
+        "    def later(self): return 4\n",
+        "for receiver in (First(), Second()):\n",
+        "    receiver.run()\n",
+        "receiver.later()\n",
+    );
+    let root = project(&[("worker.py", source)]);
+    let report = scan(root.path(), &["--json", "--confidence", "0"], 0);
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    assert_eq!(names(&report, "unused_functions"), ["First.later"]);
+}
+
+#[test]
 fn method_cycle_reports_the_decision_for_each_unused_member() {
     let source = "class Worker:\n    def first(self): return self.second()\n    def second(self): return self.first()\n    def idle(self): return 0\nworker = Worker()\n";
     let root = project(&[("worker.py", source)]);
@@ -1296,7 +1315,7 @@ fn method_cycle_reports_the_decision_for_each_unused_member() {
     let dead = scan(root.path(), &["--json"], 0);
     assert_eq!(
         names(&dead, "unused_functions"),
-        ["first", "second", "idle"]
+        ["Worker.first", "Worker.second", "Worker.idle"]
     );
     for method in methods {
         let symbol = items(&dead["dead_code_evidence"], "symbols")
@@ -1329,7 +1348,7 @@ fn method_cycle_reports_the_decision_for_each_unused_member() {
     )
     .unwrap();
     let live = scan(root.path(), &["--json"], 0);
-    assert_eq!(names(&live, "unused_functions"), ["idle"]);
+    assert_eq!(names(&live, "unused_functions"), ["Worker.idle"]);
     for method in methods {
         let symbol = items(&live["dead_code_evidence"], "symbols")
             .iter()

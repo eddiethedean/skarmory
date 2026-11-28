@@ -179,6 +179,11 @@ pub enum StatementKind {
         last: Expression,
         registration: Expression,
     },
+    LiteralReceiverLoop {
+        target: Name,
+        values: Vec<Expression>,
+        call: Expression,
+    },
     WriteAttribute {
         receiver: Expression,
         member: String,
@@ -1933,6 +1938,21 @@ impl Lowering<'_> {
                         annotation: None,
                     }
                 }
+                Stmt::For(node)
+                    if self.4
+                        && self.1 == SyntaxScope::Module
+                        && let Some((target, values, call)) = literal_receiver_loop(node) =>
+                {
+                    let target = self.binding_name(target.id.as_str(), target)?;
+                    let mut locals = self.2.clone();
+                    locals.insert(target.text.clone(), target.at);
+                    let body = Self(self.0, self.1, locals, self.3, self.4, self.5, self.6);
+                    StatementKind::LiteralReceiverLoop {
+                        target,
+                        values: values.iter().map(expression).collect::<Result<_, _>>()?,
+                        call: body.expression(call, next)?,
+                    }
+                }
                 Stmt::For(node) => {
                     let Some((last, registration)) = literal_route_loop(node) else {
                         return Err(self
@@ -2559,6 +2579,38 @@ fn terminating_literal_loop(node: &ruff_python_ast::StmtFor) -> Option<(&Expr, &
         .iter()
         .all(|statement| matches!(statement, Stmt::Expr(_) | Stmt::Pass(_))))
     .then_some((selected, unreachable))
+}
+
+fn literal_receiver_loop(
+    node: &ruff_python_ast::StmtFor,
+) -> Option<(&ruff_python_ast::ExprName, &[Expr], &Expr)> {
+    if node.is_async || !node.orelse.is_empty() {
+        return None;
+    }
+    let Expr::Name(target) = node.target.as_ref() else {
+        return None;
+    };
+    let values = match node.iter.as_ref() {
+        Expr::Tuple(tuple) => &tuple.elts,
+        Expr::List(list) => &list.elts,
+        _ => return None,
+    };
+    let [Stmt::Expr(body)] = node.body.as_slice() else {
+        return None;
+    };
+    let Expr::Call(call) = body.value.as_ref() else {
+        return None;
+    };
+    let Expr::Attribute(method) = call.func.as_ref() else {
+        return None;
+    };
+    (!values.is_empty()
+        && values.len() <= 64
+        && !values.iter().any(|value| matches!(value, Expr::Starred(_)))
+        && call.arguments.args.is_empty()
+        && call.arguments.keywords.is_empty()
+        && matches!(method.value.as_ref(), Expr::Name(receiver) if receiver.id == target.id))
+    .then_some((target, values, &body.value))
 }
 
 fn literal_route_loop(node: &ruff_python_ast::StmtFor) -> Option<(&Expr, &Expr)> {

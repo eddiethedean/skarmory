@@ -1298,6 +1298,13 @@ impl<'a> Graph<'a> {
                 StatementKind::LiteralRouteLoop { path, last, .. } => {
                     self.bind(scope, path, Binding::Variable(Some(last), statement.at));
                 }
+                StatementKind::LiteralReceiverLoop { target, values, .. } => {
+                    self.bind(
+                        scope,
+                        target,
+                        Binding::Variable(values.last(), statement.at),
+                    );
+                }
                 StatementKind::With { items, body } => {
                     for (expression, name) in items {
                         if let Some(name) = name {
@@ -9447,6 +9454,23 @@ impl<'a> Graph<'a> {
                         );
                     }
                 }
+                StatementKind::LiteralReceiverLoop {
+                    target,
+                    values,
+                    call,
+                } => {
+                    // Python evaluates every literal element before the first target assignment.
+                    let mut receivers = Vec::with_capacity(values.len());
+                    for value in values {
+                        self.walk(scope, value, at);
+                        receivers.push(self.identity(scope, value, at, 0));
+                    }
+                    for receiver in receivers {
+                        self.iteration_locals.push((position(target.at), receiver));
+                        self.walk(scope, call, at);
+                        self.iteration_locals.pop();
+                    }
+                }
                 StatementKind::LiteralRouteLoop { registration, .. } => {
                     if !self.phase03 || !self.fastapi_literal_route_loop(scope, registration) {
                         self.scope_issue(
@@ -13528,6 +13552,15 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
                 expressions.push(receiver);
                 expressions.extend(edit.value());
             }
+            StatementKind::LiteralReceiverLoop {
+                target,
+                values,
+                call,
+            } => {
+                assigned.insert(target.text.as_str());
+                expressions.extend(values);
+                expressions.push(call);
+            }
             StatementKind::LiteralRouteLoop {
                 path, registration, ..
             } => {
@@ -13717,6 +13750,7 @@ fn suite_binds_name(body: &[Statement], name: &str) -> bool {
             names.iter().any(|target| target.text == name)
         }
         StatementKind::LiteralRouteLoop { path, .. } => path.text == name,
+        StatementKind::LiteralReceiverLoop { target, .. } => target.text == name,
         StatementKind::If {
             body, otherwise, ..
         } => suite_binds_name(body, name) || suite_binds_name(otherwise, name),
