@@ -5728,16 +5728,26 @@ impl<'a> Graph<'a> {
             (false, _) => (kind, certainty),
         };
         let owner = self.scopes[self.symbols[invocation.target].scope].owner;
+        let specialized = self
+            .fresh_explicit_receiver_methods
+            .contains(&invocation.target);
         let mut deferred_atexit_receiver = None;
         if let Some(class) = invocation.receiver.supplied()
             && self.receiver_parameter(invocation.target).is_some()
-            && !(self
-                .fresh_explicit_receiver_methods
-                .contains(&invocation.target)
+            && !(specialized
                 && matches!(invocation.receiver, Receiver::Explicit(Some(_)))
                 && owner != Some(class))
         {
-            if atexit {
+            if specialized && scope != self.scopes[scope].file && !atexit {
+                // The initializer proof is scoped to module calls. A dormant
+                // nested call must not change the receiver of an active call.
+                self.scope_issue(
+                    scope,
+                    at,
+                    "unresolved_call",
+                    "a method with explicit receiver dispatch also has a call outside module initialization",
+                );
+            } else if atexit {
                 // A shutdown receiver only affects dispatch when its registration runs.
                 deferred_atexit_receiver = Some(class);
             } else {
@@ -8907,7 +8917,8 @@ impl<'a> Graph<'a> {
         (!method.verified
             && self.scopes[self.symbols[method.target].scope].owner == Some(receiver)
             && matches!(self.symbols[method.target].binding, Binding::Definition(method, _)
-                if field_dispatch::plain_method(method, 1)))
+                if field_dispatch::plain_method(method, 1))
+            && self.source_provider_returns_scalar(method.target, &BTreeSet::new(), 0))
         .then_some(receiver)
     }
 
@@ -18825,6 +18836,36 @@ class Second:
 
         let unresolved = format!("{source}item = Second()\nFirst.run(item)\n");
         let report = analyze_phase03(&[module("main.py", "main", &unresolved)], &[]);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == "unresolved_call")
+        );
+
+        let dormant = format!("{source}First.run(Second())\ndef idle(): First().run()\n");
+        let report = analyze_phase03(&[module("main.py", "main", &dormant)], &[]);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.full_name == "main.First.finish")
+        );
+        let reached = format!("{dormant}idle()\n");
+        let report = analyze_phase03(&[module("main.py", "main", &reached)], &[]);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == "unresolved_call")
+        );
+
+        let drops_result = format!(
+            "{}class Result:\n    def __del__(self): print('released')\nFirst.run(Second())\n",
+            source.replace("return 2", "return Result()"),
+        );
+        let report = analyze_phase03(&[module("main.py", "main", &drops_result)], &[]);
         assert!(
             report
                 .issues
