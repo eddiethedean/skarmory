@@ -298,6 +298,14 @@ fn phase03_guarded_import_rejects_mutated_source_members() {
             "def remove(module): delattr(module, 'read')\nremove(core)",
             2,
         ),
+        (
+            "def remove(module): delattr(module, 'read')\nFalse and remove(core)",
+            0,
+        ),
+        (
+            "def remove(module): delattr(module, 'read')\nTrue and remove(core)",
+            2,
+        ),
     ] {
         fs::write(
             root.join("app.py"),

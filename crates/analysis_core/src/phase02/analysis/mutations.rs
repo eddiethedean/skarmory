@@ -169,7 +169,7 @@ impl<'a> Graph<'a> {
         self.read = reads;
     }
 
-    fn index_deferred_proof_writes(&mut self, scope: ScopeId, body: &[Statement]) {
+    fn index_deferred_proof_writes(&mut self, scope: ScopeId, body: &'a [Statement]) {
         for statement in body {
             self.index_statement_proof_expressions(scope, statement);
             match &statement.kind {
@@ -211,15 +211,33 @@ impl<'a> Graph<'a> {
         }
     }
 
-    fn index_statement_proof_expressions(&mut self, scope: ScopeId, statement: &Statement) {
+    fn index_statement_proof_expressions(&mut self, scope: ScopeId, statement: &'a Statement) {
+        self.visit_statement_proof_calls(scope, statement, false, &mut |graph, call| {
+            let reads = std::mem::take(&mut graph.read);
+            graph.index_expression_reflection(scope, statement.at, call);
+            graph.read = reads;
+        });
+    }
+
+    fn visit_statement_proof_calls(
+        &mut self,
+        scope: ScopeId,
+        statement: &'a Statement,
+        include_standalone_calls: bool,
+        visitor: &mut impl FnMut(&mut Self, &'a Expression),
+    ) {
         let before = statement.at;
-        let visit = |graph: &mut Self, value| {
-            graph.index_expression_proof_writes(scope, before, value, true);
+        let mut visit = |graph: &mut Self, value: &'a Expression, include_root| {
+            graph.visit_expression_proof_calls(scope, before, value, &mut |graph, call| {
+                if include_root || !std::ptr::eq(value, call) {
+                    visitor(graph, call);
+                }
+            });
         };
         match &statement.kind {
             StatementKind::Evaluate(value) | StatementKind::Return(Some(value)) => {
                 // The existing mutation pass handles a standalone reflective call.
-                self.index_expression_proof_writes(scope, before, value, false);
+                visit(self, value, include_standalone_calls);
             }
             StatementKind::Define(definition) => {
                 for value in definition
@@ -229,14 +247,14 @@ impl<'a> Graph<'a> {
                     .chain(&definition.bases)
                     .chain(&definition.metaclass)
                 {
-                    visit(self, value);
+                    visit(self, value, true);
                 }
                 if !self.files[self.scopes[scope].file]
                     .facts
                     .postponed_annotations
                 {
                     for value in &definition.annotations {
-                        visit(self, value);
+                        visit(self, value, true);
                     }
                 }
             }
@@ -244,7 +262,7 @@ impl<'a> Graph<'a> {
                 value, annotation, ..
             } => {
                 if let Some(value) = value {
-                    visit(self, value);
+                    visit(self, value, true);
                 }
                 if !self.files[self.scopes[scope].file]
                     .facts
@@ -254,7 +272,7 @@ impl<'a> Graph<'a> {
                         .is_none_or(|owner| self.is_class(owner))
                     && let Some(annotation) = annotation
                 {
-                    visit(self, annotation);
+                    visit(self, annotation, true);
                 }
             }
             StatementKind::If { test: value, .. }
@@ -262,10 +280,10 @@ impl<'a> Graph<'a> {
             | StatementKind::GuardedLazyUnpack { value, .. }
             | StatementKind::Assert(value)
             | StatementKind::Raise(Some(value))
-            | StatementKind::DiscardedComprehension(value) => visit(self, value),
+            | StatementKind::DiscardedComprehension(value) => visit(self, value, true),
             StatementKind::With { items, .. } => {
                 for (value, _) in items {
-                    visit(self, value);
+                    visit(self, value, true);
                 }
             }
             StatementKind::WriteAttribute {
@@ -277,7 +295,7 @@ impl<'a> Graph<'a> {
                 ..
             } => {
                 for value in value.iter().chain(std::iter::once(receiver)) {
-                    visit(self, value);
+                    visit(self, value, true);
                 }
             }
             StatementKind::WriteCeleryConfigEntry {
@@ -286,22 +304,22 @@ impl<'a> Graph<'a> {
                 value,
             } => {
                 for value in value.iter().chain([mapping, key]) {
-                    visit(self, value);
+                    visit(self, value, true);
                 }
             }
             _ => {}
         }
     }
 
-    fn index_expression_proof_writes(
+    fn visit_expression_proof_calls(
         &mut self,
         scope: ScopeId,
         before: Location,
-        expression: &Expression,
-        include_root: bool,
+        expression: &'a Expression,
+        visitor: &mut impl FnMut(&mut Self, &'a Expression),
     ) {
-        let visit = |graph: &mut Self, child| {
-            graph.index_expression_proof_writes(scope, before, child, true);
+        let mut visit = |graph: &mut Self, child| {
+            graph.visit_expression_proof_calls(scope, before, child, visitor);
         };
         match &expression.kind {
             ExpressionKind::Call {
@@ -428,10 +446,8 @@ impl<'a> Graph<'a> {
             }
             _ => {}
         }
-        if include_root && matches!(expression.kind, ExpressionKind::Call { .. }) {
-            let reads = std::mem::take(&mut self.read);
-            self.index_expression_reflection(scope, before, expression);
-            self.read = reads;
+        if matches!(expression.kind, ExpressionKind::Call { .. }) {
+            visitor(self, expression);
         }
     }
 
@@ -691,14 +707,32 @@ impl<'a> Graph<'a> {
         calls: &mut BTreeMap<SymbolId, Vec<CallArguments<'a>>>,
     ) {
         for statement in body {
-            let at = statement.at;
+            let before = statement.at;
+            self.visit_statement_proof_calls(scope, statement, true, &mut |graph, expression| {
+                let ExpressionKind::Call { function, arguments, keywords } = &expression.kind else {
+                    return;
+                };
+                if let Value::Callable(invocation) = graph.probe_identity(scope, function, before)
+                    && matches!(graph.symbols[invocation.target].binding, Binding::Definition(definition, _)
+                        if definition.simple_positional_parameters && !definition.is_generator
+                            && definition.kind == DefinitionKind::Function)
+                {
+                    calls.entry(invocation.target).or_default().push(CallArguments {
+                        scope,
+                        before,
+                        at: expression.at,
+                        positional: arguments,
+                        keywords,
+                    });
+                }
+            });
             match &statement.kind {
                 StatementKind::If {
                     test,
                     body,
                     otherwise,
                 } => {
-                    let known = self.indexed_bool(scope, test, at, 0);
+                    let known = self.indexed_bool(scope, test, before, 0);
                     if known != Some(false) {
                         self.collect_proof_writer_calls(scope, body, calls);
                     }
@@ -716,7 +750,7 @@ impl<'a> Graph<'a> {
                     otherwise,
                 } if self.proven_guarded_project_import(
                     scope,
-                    at,
+                    before,
                     import,
                     *raises_import_error,
                 ) =>
@@ -728,39 +762,7 @@ impl<'a> Graph<'a> {
                     };
                     self.collect_proof_writer_calls(scope, selected, calls);
                 }
-                StatementKind::Evaluate(expression)
-                | StatementKind::Return(Some(expression))
-                | StatementKind::Assign {
-                    value: Some(expression),
-                    ..
-                } => {
-                    if let ExpressionKind::Call {
-                        function,
-                        arguments,
-                        keywords,
-                    } = &expression.kind
-                        && let Value::Callable(invocation) =
-                            self.probe_identity(scope, function, at)
-                        && matches!(self.symbols[invocation.target].binding, Binding::Definition(definition, _)
-                            if definition.simple_positional_parameters && !definition.is_generator
-                                && definition.kind == DefinitionKind::Function)
-                    {
-                        calls
-                            .entry(invocation.target)
-                            .or_default()
-                            .push(CallArguments {
-                                scope,
-                                before: at,
-                                at,
-                                positional: arguments,
-                                keywords,
-                            });
-                    }
-                    if matches!(statement.kind, StatementKind::Return(_)) {
-                        break;
-                    }
-                }
-                StatementKind::Return(None) | StatementKind::Raise(_) => break,
+                StatementKind::Return(_) | StatementKind::Raise(_) => break,
                 _ => {}
             }
         }
@@ -931,7 +933,7 @@ impl<'a> Graph<'a> {
     fn index_module_mutations(
         &mut self,
         file: ScopeId,
-        body: &[Statement],
+        body: &'a [Statement],
         conditional: bool,
         track_framework_escapes: bool,
     ) {
