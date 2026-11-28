@@ -13484,7 +13484,7 @@ impl<'a> Graph<'a> {
             self.remove_proven_django_command_option_diagnostics(&reach);
             self.report_django_middleware_calls(&reach);
             self.report_log_record_calls(&reach);
-            self.retain_literal_global_reads(&reach);
+            self.retain_literal_global_reads(&mut reach);
             self.check_literal_stdlib_wrapper_calls(&reach);
             self.report_stdlib_logging_calls(&reach);
             self.retain_source_class_fields(&mut reach);

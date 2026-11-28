@@ -2,25 +2,7 @@
 
 use super::*;
 
-// CPython 3.11 can supply these built-in, frozen or bootstrap modules
-// before consulting the selected project's filesystem roots.
-const CPYTHON_INITIAL_MODULES: &str = "
-    __hello__ __hello_alias__ __hello_only__ __main__ __phello__ __phello_alias__
-    _abc _ast _asyncio _bisect _blake2 _bz2 _codecs _codecs_cn _codecs_hk _codecs_iso2022
-    _codecs_jp _codecs_kr _codecs_tw _collections _collections_abc _contextvars _csv _ctypes
-    _curses _curses_panel _datetime _decimal _elementtree _frozen_importlib
-    _frozen_importlib_external _functools _hashlib _heapq _imp _io _json _locale _lsprof
-    _lzma _md5 _multibytecodec _multiprocessing _opcode _operator _overlapped _pickle
-    _posixshmem _posixsubprocess _queue _random _scproxy _sha1 _sha256 _sha3 _sha512
-    _signal _sitebuiltins _socket _sqlite3 _sre _ssl _stat _statistics _string _struct
-    _symtable _testinternalcapi _thread _tokenize _tracemalloc _typing _uuid _virtualenv
-    _warnings _weakref _winapi _xxsubinterpreters _xxtestfuzz _zoneinfo abc array atexit
-    audioop binascii builtins cmath codecs collections contextlib encodings enum errno
-    faulthandler fcntl functools gc genericpath grp importlib io itertools keyword marshal
-    math mmap msvcrt nt ntpath operator os posix posixpath pwd pyexpat re readline reprlib
-    resource runpy select site stat sys syslog termios time types unicodedata warnings
-    winreg xxsubtype zipimport zlib
-";
+use super::super::wildcards::cpython_initial_module;
 
 #[derive(Clone, Copy)]
 pub(super) struct Lookup {
@@ -149,10 +131,7 @@ impl Graph<'_> {
         {
             return None;
         }
-        if CPYTHON_INITIAL_MODULES
-            .split_ascii_whitespace()
-            .any(|name| name == module || name == extension_module)
-        {
+        if cpython_initial_module(module) || cpython_initial_module(extension_module) {
             return None;
         }
         // The extension reads a class already published by the base module.

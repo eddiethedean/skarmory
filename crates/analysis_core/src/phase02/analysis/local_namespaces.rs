@@ -2,6 +2,8 @@
 
 use super::*;
 
+pub(super) const GLOBAL_NAMESPACE_REFERENCE: &str = "global_namespace_reference";
+
 pub(super) struct GlobalRead {
     scope: ScopeId,
     owner: SymbolId,
@@ -45,6 +47,10 @@ impl<'a> Graph<'a> {
             || !arguments.is_empty()
             || !keywords.is_empty()
             || self.scopes[file].open_wildcard
+            || self
+                .local(file, "__builtins__", definition.name.at)
+                .is_some()
+            || self.has_module_binding_write(file, "__builtins__")
             || self.has_module_binding_write(file, "globals")
             || self
                 .module_member_write("builtins", "globals", (scope, before))
@@ -77,13 +83,23 @@ impl<'a> Graph<'a> {
         true
     }
 
-    pub(super) fn retain_literal_global_reads(&mut self, reach: &Reachability) {
+    pub(super) fn retain_literal_global_reads(&mut self, reach: &mut Reachability) {
         for read in std::mem::take(&mut self.literal_global_reads) {
             if !reach.scopes.contains(&read.scope) {
                 continue;
             }
             if let Some(bindings) = self.literal_global_bindings(&read, reach) {
-                self.read.extend(bindings);
+                for binding in bindings {
+                    self.read.insert(binding);
+                    if matches!(self.symbols[binding].binding, Binding::Definition(..)) {
+                        // Looking up a declaration needs its binding without
+                        // executing its body or exposing the returned object.
+                        reach.symbols.insert(binding);
+                        reach
+                            .evidence
+                            .insert((binding, GLOBAL_NAMESPACE_REFERENCE, "certain"));
+                    }
+                }
             } else {
                 self.scope_issue(
                     read.scope,
@@ -101,11 +117,9 @@ impl<'a> Graph<'a> {
         reach: &Reachability,
     ) -> Option<Vec<SymbolId>> {
         let file = self.scopes[read.scope].file;
-        if reach
-            .evidence
-            .iter()
-            .any(|&(id, kind, _)| id == read.owner && kind != "direct_call")
-        {
+        if reach.evidence.iter().any(|&(id, kind, _)| {
+            id == read.owner && !matches!(kind, "direct_call" | GLOBAL_NAMESPACE_REFERENCE)
+        }) {
             return None;
         }
         let bindings = self

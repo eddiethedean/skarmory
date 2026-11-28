@@ -2,6 +2,25 @@
 
 use super::*;
 
+// CPython 3.11 import roots reached while initializing json, including its
+// optional C accelerator and the pure-Python encoder and decoder.
+const JSON_IMPORT_NAMES: &str = "
+    _collections _collections_abc _functools _json _operator _sre codecs collections
+    copyreg enum functools itertools json keyword operator re reprlib types
+";
+
+// CookieJar loads HTTP and urllib providers, the default policy, and locking.
+// Include the supported platform alternatives for these stdlib initializers.
+const COOKIEJAR_IMPORT_NAMES: &str = "
+    _bisect _blake2 _bz2 _collections _collections_abc _compression _datetime _functools
+    _hashlib _locale _lzma _operator _random _scproxy _sha512 _socket _sre _ssl _stat
+    _string _struct _thread _weakrefset _winapi array base64 binascii bisect bz2 calendar
+    collections contextlib copy copyreg datetime email enum errno fnmatch functools
+    genericpath hashlib http ipaddress itertools keyword locale lzma math msvcrt
+    ntpath operator os posixpath quopri random re reprlib select selectors shutil socket
+    ssl stat string struct tempfile threading time types urllib warnings weakref winreg zlib
+";
+
 pub(super) const COOKIEJAR_MEMBERS: &[(&str, &[&str])] = &[
     ("http", &["cookiejar"]),
     (
@@ -106,6 +125,7 @@ fn literal_stdlib_wrapper(definition: &Definition) -> Option<(Wrapper, &Expressi
     };
     if import.level != 0
         || import.wildcard_member
+        || import.local.text == parameter.text
         || !keywords.is_empty()
         || !definition.annotations.is_empty()
     {
@@ -151,12 +171,20 @@ impl Graph<'_> {
         // With no supplied policy, CookieJar initializes a DefaultCookiePolicy,
         // an RLock, and an empty dictionary. None receives objects from the caller.
         self.terminal_proofs
-            && self.discovery.is_some_and(|project| {
-                ["http", "threading", "_thread"].iter().all(|module| {
-                    !self.modules.contains_key(*module) && project.top_level_module_absent(module)
-                })
-            })
+            && self.unshadowed_stdlib_imports(COOKIEJAR_IMPORT_NAMES)
             && self.unmodified_stdlib_members(COOKIEJAR_MEMBERS, access)
+    }
+
+    pub(super) fn unshadowed_json_imports(&self) -> bool {
+        self.unshadowed_stdlib_imports(JSON_IMPORT_NAMES)
+    }
+
+    fn unshadowed_stdlib_imports(&self, modules: &str) -> bool {
+        self.discovery.is_some_and(|project| {
+            modules.split_ascii_whitespace().all(|module| {
+                !self.modules.contains_key(module) && project.top_level_module_absent(module)
+            })
+        })
     }
 
     fn unmodified_stdlib_members(
@@ -198,15 +226,12 @@ impl Graph<'_> {
         let unmodified = match wrapper {
             Wrapper::PathJoin => {
                 provider == "os.path.join"
-                    && self.discovery.is_some_and(|project| {
-                        ["os", "posixpath", "ntpath"]
-                            .iter()
-                            .all(|root| project.top_level_module_absent(root))
-                    })
+                    && self.unshadowed_stdlib_imports("os posixpath ntpath")
                     && self.unmodified_stdlib_members(PATH_JOIN_MEMBERS, access)
             }
             Wrapper::JsonKeywords => {
                 provider == "json.dumps"
+                    && self.unshadowed_json_imports()
                     && self.unmodified_json_encoder(access)
                     && self.unmodified_stdlib_members(&[("json", &["dumps"])], access)
             }
@@ -261,10 +286,13 @@ impl Graph<'_> {
                         .peekable();
                     callers.peek().is_some() && callers.all(|(_, proven)| *proven)
                 })
-                && reach
-                    .evidence
-                    .iter()
-                    .all(|&(id, kind, _)| id != target || kind == "direct_call");
+                && reach.evidence.iter().all(|&(id, kind, _)| {
+                    id != target
+                        || matches!(
+                            kind,
+                            "direct_call" | local_namespaces::GLOBAL_NAMESPACE_REFERENCE
+                        )
+                });
             if !exact {
                 self.scope_issue(scope, at, "unresolved_call",
                     "standard-library wrapper requires known literal arguments at each direct module call");
