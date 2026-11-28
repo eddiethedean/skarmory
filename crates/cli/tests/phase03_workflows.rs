@@ -387,6 +387,82 @@ fn configured_class_entrypoints_preserve_the_first_matching_reason() {
 }
 
 #[test]
+fn module_subclass_discovery_retains_only_classes_in_the_scanned_namespace() {
+    let source = r#"import importlib
+import inspect
+from base import Plugin
+def discover():
+    module = importlib.import_module('extensions')
+    found = []
+    for value in module.__dict__.values():
+        if inspect.isclass(value) and issubclass(value, Plugin):
+            found.append(value)
+    return found
+discover()
+"#;
+    let base = "class Plugin: pass\n";
+    let extensions = "from base import Plugin\nclass Extension(Plugin): pass\nclass Other: pass\n";
+    let unloaded = "from base import Plugin\nclass Unloaded(Plugin): pass\n";
+    let root = project(&[
+        ("app.py", source),
+        ("base.py", base),
+        ("extensions.py", extensions),
+        ("unloaded.py", unloaded),
+    ]);
+    for grep in [false, true] {
+        let report = scan_with_grep(root.path(), &["--json", "--confidence", "0"], 0, grep);
+        let unused: Vec<_> = items(&report, "unused_classes")
+            .iter()
+            .map(|item| item["full_name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            unused,
+            ["extensions.Other", "unloaded.Unloaded"],
+            "{report}"
+        );
+        let symbols = report["dead_code_evidence"]["symbols"].as_array().unwrap();
+        assert!(symbols.iter().any(|symbol| {
+            symbol["qualified_name"] == "extensions.Extension"
+                && symbol["evidence"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|edge| edge["kind"] == "subclass_discovery")
+        }));
+    }
+
+    for (file, original, replacement) in [
+        (
+            "app.py",
+            source,
+            source.replace("\ndiscover()", "\nselected = discover()"),
+        ),
+        (
+            "unloaded.py",
+            unloaded,
+            format!("{unloaded}import extensions\nextensions.Extension = Unloaded\n"),
+        ),
+        (
+            "base.py",
+            base,
+            "class Plugin:\n    def __init_subclass__(cls): print('loaded')\n".into(),
+        ),
+    ] {
+        fs::write(root.path().join(file), replacement).unwrap();
+        let report = scan(root.path(), &["--json", "--confidence", "0"], 2);
+        assert_eq!(report["coverage"]["status"], "incomplete");
+        fs::write(root.path().join(file), original).unwrap();
+    }
+    fs::write(
+        root.path().join("inspect.py"),
+        "def isclass(value): return False\n",
+    )
+    .unwrap();
+    let report = scan(root.path(), &["--json", "--confidence", "0"], 2);
+    assert_eq!(report["coverage"]["status"], "incomplete");
+}
+
+#[test]
 fn phase03_dotted_import_respects_a_package_binding_after_indirect_loading() {
     let root = project(&[
         (

@@ -1339,6 +1339,9 @@ impl<'a> Graph<'a> {
                         Binding::Variable(values.last(), statement.at),
                     );
                 }
+                StatementKind::ModuleSubclassLoop { target, .. } => {
+                    self.bind(scope, target, Binding::Variable(None, statement.at));
+                }
                 StatementKind::With { items, body } => {
                     for (expression, name) in items {
                         if let Some(name) = name {
@@ -9442,7 +9445,10 @@ impl<'a> Graph<'a> {
 
     fn suite(&mut self, scope: ScopeId, body: &[Statement]) -> bool {
         let full_phase03_body = self.phase03 && std::ptr::eq(body, self.scopes[scope].body);
-        if full_phase03_body && self.record_caller_frame_read(scope) {
+        if full_phase03_body
+            && (self.record_caller_frame_read(scope)
+                || self.walk_module_subclass_discovery(scope).is_some())
+        {
             return true;
         }
         let warning = full_phase03_body
@@ -9970,6 +9976,12 @@ impl<'a> Graph<'a> {
                         discarded_results,
                     });
                 }
+                StatementKind::ModuleSubclassLoop { .. } => self.scope_issue(
+                    scope,
+                    at,
+                    "unsupported_construct",
+                    "module subclass discovery requires a bounded source namespace and caller",
+                ),
                 StatementKind::LiteralRouteLoop { registration, .. } => {
                     if !self.phase03 || !self.fastapi_literal_route_loop(scope, registration) {
                         self.scope_issue(
@@ -12973,6 +12985,7 @@ impl<'a> Graph<'a> {
                 if matches!(
                     edge.kind,
                     "type_reference"
+                        | "subclass_discovery"
                         | "code_reference"
                         | "metaclass_creation"
                         | "generator_creation"
@@ -14145,6 +14158,17 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
                 expressions.extend(values);
                 expressions.push(call);
             }
+            StatementKind::ModuleSubclassLoop {
+                target,
+                module,
+                class_test,
+                subclass_test,
+                base,
+                result,
+            } => {
+                assigned.insert(target.text.as_str());
+                expressions.extend([module, class_test, subclass_test, base, result]);
+            }
             StatementKind::LiteralRouteLoop {
                 path, registration, ..
             } => {
@@ -14335,6 +14359,7 @@ fn suite_binds_name(body: &[Statement], name: &str) -> bool {
         }
         StatementKind::LiteralRouteLoop { path, .. } => path.text == name,
         StatementKind::LiteralReceiverLoop { target, .. } => target.text == name,
+        StatementKind::ModuleSubclassLoop { target, .. } => target.text == name,
         StatementKind::If {
             body, otherwise, ..
         } => suite_binds_name(body, name) || suite_binds_name(otherwise, name),

@@ -4,6 +4,10 @@ use super::*;
 
 use super::super::wildcards::cpython_initial_module;
 
+const INSPECT_IMPORTS: &str = "abc ast builtins collections contextlib copyreg dis enum functools \
+    genericpath importlib inspect io itertools keyword linecache ntpath opcode operator os \
+    posixpath re reprlib stat token tokenize types warnings";
+
 #[derive(Clone, Copy)]
 pub(super) struct Lookup {
     scope: ScopeId,
@@ -19,6 +23,202 @@ struct Discovery {
 }
 
 impl Graph<'_> {
+    pub(super) fn walk_module_subclass_discovery(&mut self, scope: ScopeId) -> Option<()> {
+        let owner = self.scopes[scope].owner?;
+        let file = self.scopes[scope].file;
+        let Binding::Definition(definition, _) = self.symbols[owner].binding else {
+            return None;
+        };
+        if !self.terminal_proofs
+            || self.symbols[owner].scope != file
+            || self.is_pytest_file(file)
+            || pytest_conftest_prefix(&self.files[file].path).is_some()
+            || definition.name.text.starts_with("__")
+            || !field_dispatch::plain_method(definition, 0)
+            || !definition.annotations.is_empty()
+        {
+            return None;
+        }
+        let [load, initialize, scan, returned] = self.scopes[scope].body else {
+            return None;
+        };
+        let StatementKind::ModuleSubclassLoop {
+            target,
+            module,
+            class_test,
+            subclass_test,
+            base,
+            result,
+        } = &scan.kind
+        else {
+            return None;
+        };
+        let (module_name, load_value) = discovery_assignment(load)?;
+        let (result_name, initial_value) = discovery_assignment(initialize)?;
+        if !named(module, &module_name.text)
+            || !named(result, &result_name.text)
+            || !matches!(&returned.kind, StatementKind::Return(Some(value)) if named(value, &result_name.text))
+            || !matches!(&initial_value.kind, ExpressionKind::Sequence { items, list: true } if items.is_empty())
+            || module_name.text == result_name.text
+            || target.text == module_name.text
+            || target.text == result_name.text
+        {
+            return None;
+        }
+        let ExpressionKind::Call {
+            function: loader,
+            arguments,
+            keywords,
+        } = &load_value.kind
+        else {
+            return None;
+        };
+        let [
+            Expression {
+                kind: ExpressionKind::Text(module_path),
+                ..
+            },
+        ] = arguments.as_slice()
+        else {
+            return None;
+        };
+        let &provider = self.modules.get(module_path.as_str())?;
+        let project = self.discovery?;
+        if provider == file
+            || !keywords.is_empty()
+            || project.files.len() != self.files.len()
+            || project
+                .exclusions
+                .iter()
+                .any(|exclusion| exclusion.reason != "default_exclusion")
+            || !INSPECT_IMPORTS
+                .split_ascii_whitespace()
+                .all(|module| project.top_level_module_absent(module))
+            || !self.files.iter().all(|source| {
+                !source.is_package
+                    && !cpython_initial_module(&source.module)
+                    && project.root_flat_module_unambiguous(&source.path, &source.module)
+            })
+            || !matches!(self.probe_identity(scope, loader, load.at), Value::Provider(name)
+                if name == "importlib.import_module")
+            || !matches!(self.probe_identity(scope, class_test, scan.at), Value::Provider(name)
+                if name == "inspect.isclass")
+            || !named(subclass_test, "issubclass")
+            || !matches!(
+                self.lexical_binding(scope, "issubclass", scan.at, true),
+                LexicalBinding::Missing
+            )
+        {
+            return None;
+        }
+        let Value::Callable(base_class) = self.probe_identity(scope, base, scan.at) else {
+            return None;
+        };
+        let base_class_id = base_class.target;
+        if base_class.verified
+            || !self.plain_subclass_base(base_class_id)
+            || !self.closed_module_discovery_caller(file, definition, base_class_id)
+            || !(0..self.files.len())
+                .filter(|&other| other != file)
+                .all(|other| self.passive_module_discovery_namespace(other, base_class_id))
+        {
+            return None;
+        }
+
+        // The only caller discards the fresh list. Its contents are class
+        // references, with no construction or execution of their methods.
+        let discovered: Vec<_> = self.scopes[provider]
+            .names
+            .values()
+            .filter_map(|bindings| {
+                let &id = bindings.last()?;
+                match self.symbols[id].binding {
+                    Binding::Import(_) => Some(base_class_id),
+                    Binding::Definition(class, _)
+                        if self.is_class(id)
+                            && (id == base_class_id || !class.bases.is_empty()) =>
+                    {
+                        Some(id)
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        for class in discovered {
+            self.edge(scope, class, "subclass_discovery", "possible");
+        }
+        self.scopes[scope].imports.push(provider);
+        self.walk(scope, loader, load.at);
+        self.walk(scope, module, scan.at);
+        self.walk(scope, class_test, scan.at);
+        self.walk(scope, base, scan.at);
+        self.walk(scope, result, returned.at);
+        self.read
+            .insert(self.by_location[&(scope, target.at.line, target.at.column)]);
+        Some(())
+    }
+
+    fn closed_module_discovery_caller(
+        &self,
+        file: ScopeId,
+        definition: &Definition,
+        base: SymbolId,
+    ) -> bool {
+        let [imports @ .., declaration, call] = self.scopes[file].body else {
+            return false;
+        };
+        imports.len() == 3
+            && imports.iter().all(|statement| {
+                matches!(&statement.kind, StatementKind::Import(import)
+                    if import.level == 0 && !import.wildcard_member && !import.declares_export
+                        && (import.member.is_none() && matches!(import.module.as_str(), "importlib" | "inspect")
+                            || self.discovery_base_import(import, base)))
+            })
+            && matches!(&declaration.kind, StatementKind::Define(value) if std::ptr::eq(value, definition))
+            && matches!(&call.kind, StatementKind::Evaluate(Expression {
+                kind: ExpressionKind::Call { function, arguments, keywords }, ..
+            }) if arguments.is_empty() && keywords.is_empty() && named(function, &definition.name.text))
+    }
+
+    fn discovery_base_import(&self, import: &Import, base: SymbolId) -> bool {
+        let symbol = &self.symbols[base];
+        import.level == 0
+            && !import.wildcard_member
+            && !import.declares_export
+            && import.module == self.files[symbol.scope].module
+            && import.member.as_deref() == Some(symbol.name.text.as_str())
+            && !import.local.text.starts_with("__")
+    }
+
+    fn passive_module_discovery_namespace(&mut self, file: ScopeId, base: SymbolId) -> bool {
+        self.scopes[file].body.iter().all(|statement| match &statement.kind {
+            StatementKind::Import(import) => {
+                file != self.symbols[base].scope && self.discovery_base_import(import, base)
+            }
+            StatementKind::Define(class) if class.kind == DefinitionKind::Class && !class.bases.is_empty() => {
+                let [parent] = class.bases.as_slice() else {
+                    return false;
+                };
+                !class.name.text.starts_with("__")
+                    && class.decorators.is_empty()
+                    && !class.has_class_keywords()
+                    && class.body.is_empty()
+                    && matches!(self.probe_identity(file, parent, class.name.at), Value::Callable(invocation)
+                        if !invocation.verified && invocation.target == base)
+            }
+            StatementKind::Define(definition) => {
+                !definition.name.text.starts_with("__")
+                    && closures::passive_definition(definition)
+                    && (definition.kind == DefinitionKind::Class
+                        || module_import_timing::quiet_initializer_return(definition))
+            }
+            StatementKind::Assign { names, value: Some(value), annotation: None } => {
+                names.iter().all(|name| !name.text.starts_with("__")) && closures::inert_default(value)
+            }
+            _ => module_import_timing::passive_module_statement(statement),
+        })
+    }
+
     pub(super) fn initialized_subclass_base_position(
         &self,
         extension: ScopeId,
@@ -462,6 +662,21 @@ impl Graph<'_> {
                 _ => false,
             })
     }
+}
+
+fn discovery_assignment(statement: &Statement) -> Option<(&Name, &Expression)> {
+    let StatementKind::Assign {
+        names,
+        value: Some(value),
+        annotation: None,
+    } = &statement.kind
+    else {
+        return None;
+    };
+    let [name] = names.as_slice() else {
+        return None;
+    };
+    Some((name, value))
 }
 
 fn plain_class_header(definition: &Definition) -> bool {

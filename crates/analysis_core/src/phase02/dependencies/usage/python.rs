@@ -227,6 +227,20 @@ impl<'a> Python<'a> {
                     let last = self.iteration_origin.take().map(|(_, origin)| origin);
                     bindings.insert(&target.text, last);
                 }
+                Stmt::ModuleSubclassLoop {
+                    target,
+                    module,
+                    class_test,
+                    subclass_test,
+                    base,
+                    result,
+                } => {
+                    self.expression(module, &bindings);
+                    bindings.insert(&target.text, None);
+                    for value in [class_test, subclass_test, base, result] {
+                        self.expression(value, &bindings);
+                    }
+                }
                 Stmt::LiteralRouteLoop {
                     path, registration, ..
                 } => {
@@ -731,7 +745,7 @@ fn shadow<'a>(body: &'a [Statement], bindings: &mut Bindings<'a>) {
             Stmt::DeleteName(name) => {
                 bindings.insert(&name.text, None);
             }
-            Stmt::LiteralReceiverLoop { target, .. } => {
+            Stmt::LiteralReceiverLoop { target, .. } | Stmt::ModuleSubclassLoop { target, .. } => {
                 bindings.insert(&target.text, None);
             }
             Stmt::LiteralRouteLoop { path, .. } => {

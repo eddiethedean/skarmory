@@ -193,6 +193,14 @@ pub enum StatementKind {
         values: Vec<Expression>,
         call: Expression,
     },
+    ModuleSubclassLoop {
+        target: Name,
+        module: Expression,
+        class_test: Expression,
+        subclass_test: Expression,
+        base: Expression,
+        result: Expression,
+    },
     WriteAttribute {
         receiver: Expression,
         member: String,
@@ -2103,6 +2111,20 @@ impl Lowering<'_> {
                         call: body.expression(call, next)?,
                     }
                 }
+                Stmt::For(node)
+                    if self.4
+                        && self.1 == SyntaxScope::Function
+                        && let Some(filter) = module_subclass_loop(node) =>
+                {
+                    StatementKind::ModuleSubclassLoop {
+                        target: self.target(&node.target)?,
+                        module: expression(filter.module)?,
+                        class_test: expression(filter.class_test)?,
+                        subclass_test: expression(filter.subclass_test)?,
+                        base: expression(filter.base)?,
+                        result: expression(filter.result)?,
+                    }
+                }
                 Stmt::For(node) => {
                     let Some((last, registration)) = literal_route_loop(node) else {
                         return Err(self
@@ -2762,6 +2784,80 @@ fn literal_receiver_loop(
         && call.arguments.keywords.is_empty()
         && matches!(method.value.as_ref(), Expr::Name(receiver) if receiver.id == target.id))
     .then_some((target, values, &body.value))
+}
+
+struct ModuleSubclassFilter<'a> {
+    module: &'a Expr,
+    class_test: &'a Expr,
+    subclass_test: &'a Expr,
+    base: &'a Expr,
+    result: &'a Expr,
+}
+
+fn module_subclass_loop(node: &ruff_python_ast::StmtFor) -> Option<ModuleSubclassFilter<'_>> {
+    let Expr::Name(target) = node.target.as_ref() else {
+        return None;
+    };
+    let Expr::Call(values) = node.iter.as_ref() else {
+        return None;
+    };
+    let Expr::Attribute(method) = values.func.as_ref() else {
+        return None;
+    };
+    let Expr::Attribute(dictionary) = method.value.as_ref() else {
+        return None;
+    };
+    let [Stmt::If(row)] = node.body.as_slice() else {
+        return None;
+    };
+    let Expr::BoolOp(condition) = row.test.as_ref() else {
+        return None;
+    };
+    let [Expr::Call(class), Expr::Call(subclass)] = condition.values.as_slice() else {
+        return None;
+    };
+    let [Expr::Name(class_arg)] = class.arguments.args.as_ref() else {
+        return None;
+    };
+    let [Expr::Name(subclass_arg), base @ Expr::Name(_)] = subclass.arguments.args.as_ref() else {
+        return None;
+    };
+    let [Stmt::Expr(collect)] = row.body.as_slice() else {
+        return None;
+    };
+    let Expr::Call(append) = collect.value.as_ref() else {
+        return None;
+    };
+    let Expr::Attribute(append_method) = append.func.as_ref() else {
+        return None;
+    };
+    let [Expr::Name(appended)] = append.arguments.args.as_ref() else {
+        return None;
+    };
+    (!node.is_async
+        && node.orelse.is_empty()
+        && row.elif_else_clauses.is_empty()
+        && method.attr.as_str() == "values"
+        && dictionary.attr.as_str() == "__dict__"
+        && matches!(dictionary.value.as_ref(), Expr::Name(_))
+        && values.arguments.args.is_empty()
+        && values.arguments.keywords.is_empty()
+        && condition.op == BoolOp::And
+        && class_arg.id == target.id
+        && subclass_arg.id == target.id
+        && class.arguments.keywords.is_empty()
+        && subclass.arguments.keywords.is_empty()
+        && append_method.attr.as_str() == "append"
+        && matches!(append_method.value.as_ref(), Expr::Name(_))
+        && append.arguments.keywords.is_empty()
+        && appended.id == target.id)
+        .then_some(ModuleSubclassFilter {
+            module: &dictionary.value,
+            class_test: &class.func,
+            subclass_test: &subclass.func,
+            base,
+            result: &append_method.value,
+        })
 }
 
 fn literal_route_loop(node: &ruff_python_ast::StmtFor) -> Option<(&Expr, &Expr)> {
