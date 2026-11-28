@@ -233,7 +233,7 @@ to fresh local names. An overwrite can release an object and run its finalizer.
 
 The inventory accounts for all 80 cases in the pinned
 `test_method_reachability.py` and `test_method_reachability_safety.py` suites.
-All 80 pass on frozen Skylos. The unchanged assertions qualify 64 cases on
+All 80 pass on frozen Skylos. The unchanged assertions qualify 68 cases on
 the installed Skarmory SDK and two on the native CLI in the local macOS
 ARM64 CPython 3.11 replay. CI checks that the frozen pytest IDs match the
 SDK and CLI inventory entries and replays the mapped cases on Linux.
@@ -244,6 +244,13 @@ repeats each source state with the native fact cache and two workers. The
 receipt requires cache misses for changed bytes and cache hits on the
 repeated and restored source. It compares findings, evidence, and coverage
 with the uncached report for each state.
+
+The reviewed receiver-branch fixtures supply the `choose()` provider used in
+the closure suite. Normal CPython reaches the northern receiver, while `-O`
+reaches the southern receiver. Two shutdown fixtures supply the standard
+`atexit.register` through the missing provider module. Normal exit executes
+the registered bound callback. `os._exit(0)` skips it. The analyzer records
+the shutdown method separately from the direct startup call.
 
 For an exported module-level function that directly or conditionally returns
 a statically identified instance, the analyzer keeps that instance's public
@@ -302,7 +309,7 @@ retains an unused function in a selected file, and removes one outside it.
 The changed-file report uses
 the same abstention for unrooted groups as the other partial reports.
 [Projection control issue](https://github.com/eddiethedean/skarmory/issues/172)
-The remaining 14 method cases have diagnostic receipts and block publication.
+The remaining 10 method cases have diagnostic receipts and block publication.
 
 Explicit `bool()` calls and `assert` reuse the native truth-test model.
 The analyzer follows `__bool__` when present and falls back to `__len__`
@@ -313,9 +320,9 @@ model leaves coverage incomplete.
 
 The frozen reference checks all 101 cases in `test_dead_code_local_bindings.py`,
 `test_dead_code_import_evidence.py`, and `test_provider_method_precision.py`.
-The inventory preserves the original assertions, fixture setup and grep modes.
-The installed-wheel replay qualifies 15 local-binding cases, 34 import-evidence
-cases, and 34 provider-method cases. Imports read in bounded quoted type
+The inventory preserves the original assertions and grep modes. The
+installed-wheel replay qualifies 15 local-binding cases, 35 import-evidence
+cases, and 43 provider-method cases. Imports read in bounded quoted type
 annotations count as uses, including imports on each feasible conditional
 path. The analyzer skips `Literal` values and `Annotated` metadata when
 resolving type references. Quoted calls remain unevaluated.
@@ -375,18 +382,21 @@ the selected method. Short-circuited calls and consumers constructed without
 execution supply no execution evidence. Lambda defaults execute when the lambda
 is created. An unconditional break or continue prevents subsequent calls in a
 literal loop body. The dormant proxy cases pair the original report with an
-active unresolved call and a direct call to a known provider. Cases that require
-retaining an unchosen provider remain blocked while the native analysis can prove the
-actual target from a literal.
+active unresolved call and a direct call to a known provider. Four factory
+fixtures use bounded selectors that exercise each provider across normal and
+optimized CPython runs. A single literal selector still retains only the
+method it can reach. The Cog case resolves a literal call in the selected
+reStructuredText file. A plain declaration in a sibling pytest configuration
+does not itself justify treating the hook body as executed.
 
 Diagnostics retain incomplete coverage, failed assertions, and cases where
 the native report cannot establish the evidence required by the assertion.
-The remaining 18 cases carry no release credit.
+The remaining eight cases carry no release credit.
 
 ### Dead-code proof regressions
 
 All 63 frozen cases in `test_dead_code_proof_regressions.py` pass on Skylos.
-The installed Skarmory SDK qualifies 50 public analysis cases with the
+The installed Skarmory SDK qualifies 52 public analysis cases with the
 original assertions. Seven internal lazy-export and two deprecation cases
 qualify against the native engine. The analyzer can match a type-only import to the exact name
 and provider returned by a bounded lazy getter, including a getter that
@@ -417,7 +427,10 @@ discovery evidence. In a bounded import cycle, an extension can import a base
 class published before the cycle. A source classmethod or a passive metaclass
 can override `__subclasses__`. A straight-line direct assignment or genuine
 `setattr` can also replace it with a nullary function returning an empty list.
-These calls provide no builtin discovery evidence. The diagnostics record the four
+These calls provide no builtin discovery evidence. Literal enumeration of a
+selected module namespace can reach a subclass owned by that module. The
+reviewed deprecation fixture supplies the missing `configure()` call before
+the existing warning. The diagnostics record the two
 remaining SDK cases. The workflow checks the complete frozen case list against
 the SDK, CLI, and engine inventory entries.
 

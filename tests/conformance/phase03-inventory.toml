@@ -1,7 +1,7 @@
 # Reviewed seed for the pinned dead-code release gate.
 # The complete case inventory and remaining ports are still required.
 schema_version = 1
-reference_revision = "5ba1c3230ebdd19b2a5cb2b53d6fba54f0ecd1bc"
+reference_revision = "840e43c0c0db1cc2ea97faaea6d990f7ac921eba"
 inventory_complete = false
 
 [[variants]]
@@ -19233,12 +19233,10 @@ languages = ["python"]
 source = "test/test_method_reachability_safety.py"
 assertions = ["test/test_method_reachability_safety.py:18", "test/test_method_reachability_safety.py:20"]
 prerequisites = ["test/test_method_reachability_safety.py:14", "installed-sdk", "runtime-trace-disabled", "grep-verification-disabled"]
-provenance = "The pinned test/test_method_reachability_safety.py:12-20 helper writes the test's inline worker.py and calls the SDK."
+provenance = "The pinned test/test_method_reachability_safety.py:12-20 helper writes the test's inline worker.py and calls the SDK. The derived fixture re-exports genuine atexit.register as the external provider."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-blocker = "The fixture supplies no external.register provider and the callback's receiver dispatch remains unresolved."
 
 [[cases]]
 id = "test/test_method_reachability_safety.py::test_callback_escape_does_not_close_its_argument_types[True]"
@@ -19247,12 +19245,10 @@ languages = ["python"]
 source = "test/test_method_reachability_safety.py"
 assertions = ["test/test_method_reachability_safety.py:18", "test/test_method_reachability_safety.py:20"]
 prerequisites = ["test/test_method_reachability_safety.py:14", "installed-sdk", "runtime-trace-disabled", "grep-verification"]
-provenance = "The pinned test/test_method_reachability_safety.py:12-20 helper writes the test's inline worker.py and calls the SDK."
+provenance = "The pinned test/test_method_reachability_safety.py:12-20 helper writes the test's inline worker.py and calls the SDK. The derived fixture re-exports genuine atexit.register as the external provider."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-blocker = "The fixture supplies no external.register provider and the callback's receiver dispatch remains unresolved."
 
 [[cases]]
 id = "test/test_method_reachability_safety.py::test_unpacked_argument_is_not_removed_from_receiver_candidates[dispatch(*(Remote(),))-False]"
@@ -19899,12 +19895,10 @@ languages = ["python"]
 source = "test/test_method_reachability.py"
 assertions = ["test/test_method_reachability.py:194"]
 prerequisites = ["test/test_method_reachability.py:19", "installed-sdk", "runtime-trace-disabled", "grep-verification"]
-provenance = "The pinned test/test_method_reachability.py:16-24 helpers write the test's inline project and call the SDK."
+provenance = "The pinned test/test_method_reachability.py:16-24 helpers write the test's inline project and call the SDK. The derived fixture supplies the reviewed debug-mode external chooser."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-blocker = "The fixture supplies no external.choose provider for the receiver branch."
 
 [[cases]]
 id = "test/test_method_reachability.py::test_multiple_possible_receivers_preserve_live_methods[conditional-expression]"
@@ -19913,12 +19907,10 @@ languages = ["python"]
 source = "test/test_method_reachability.py"
 assertions = ["test/test_method_reachability.py:194"]
 prerequisites = ["test/test_method_reachability.py:19", "installed-sdk", "runtime-trace-disabled", "grep-verification"]
-provenance = "The pinned test/test_method_reachability.py:16-24 helpers write the test's inline project and call the SDK."
+provenance = "The pinned test/test_method_reachability.py:16-24 helpers write the test's inline project and call the SDK. The derived fixture supplies the reviewed debug-mode external chooser."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-blocker = "The fixture supplies no external.choose provider for the conditional receiver expression."
 
 [[cases]]
 id = "test/test_method_reachability.py::test_dynamic_class_boundaries_preserve_possible_entry_methods[inheritance]"
@@ -20391,10 +20383,8 @@ assertions = ["test/test_dead_code_import_evidence.py:296"]
 prerequisites = ["test/test_dead_code_import_evidence.py:14", "test/test_dead_code_import_evidence.py:187", "installed-sdk", "grep-verification"]
 provenance = "Original pinned pytest case and inline project written by test/test_dead_code_import_evidence.py:13-14 using test/fixture_paths.py::write_fixture."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-blocker = "A complete scan fails the exact unused-function set, including the pytest plugin and Cog entry points."
 
 [[cases]]
 id = "test/test_dead_code_import_evidence.py::test_string_inside_an_annotation_is_a_forward_reference"
@@ -20939,12 +20929,10 @@ languages = ["python"]
 source = "test/test_provider_method_precision.py"
 assertions = ["test/test_provider_method_precision.py:19", "test/test_provider_method_precision.py:237", "test/test_provider_method_precision.py:238", "test/test_provider_method_precision.py:239", "test/test_provider_method_precision.py:240", "test/test_provider_method_precision.py:241", "test/test_provider_method_precision.py:244"]
 prerequisites = ["test/test_provider_method_precision.py:15", "installed-sdk", "grep-verification-disabled", "native-provider-method-evidence"]
-provenance = "Pinned inline Python provider-method fixtures written by the original _scan helper."
+provenance = "Pinned inline Python provider-method fixtures written by the original _scan helper. The derived fixture selects either original provider through interpreter mode."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "The raw SDK lacks the pinned native provider-method rescue or classification evidence; an empty rescue list cannot prove this assertion."
 
 [[cases]]
 id = "test/test_provider_method_precision.py::test_factory_choices_consume_only_their_possible_provider_methods[False-80]"
@@ -20953,12 +20941,10 @@ languages = ["python"]
 source = "test/test_provider_method_precision.py"
 assertions = ["test/test_provider_method_precision.py:19", "test/test_provider_method_precision.py:237", "test/test_provider_method_precision.py:238", "test/test_provider_method_precision.py:239", "test/test_provider_method_precision.py:240", "test/test_provider_method_precision.py:241", "test/test_provider_method_precision.py:244"]
 prerequisites = ["test/test_provider_method_precision.py:15", "installed-sdk", "grep-verification-disabled", "native-provider-method-evidence"]
-provenance = "Pinned inline Python provider-method fixtures written by the original _scan helper."
+provenance = "Pinned inline Python provider-method fixtures written by the original _scan helper. The derived fixture selects either original provider through interpreter mode."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "The raw SDK lacks the pinned native provider-method rescue or classification evidence; an empty rescue list cannot prove this assertion."
 
 [[cases]]
 id = "test/test_provider_method_precision.py::test_factory_choices_consume_only_their_possible_provider_methods[True-0]"
@@ -20967,12 +20953,10 @@ languages = ["python"]
 source = "test/test_provider_method_precision.py"
 assertions = ["test/test_provider_method_precision.py:19", "test/test_provider_method_precision.py:237", "test/test_provider_method_precision.py:238", "test/test_provider_method_precision.py:239", "test/test_provider_method_precision.py:240", "test/test_provider_method_precision.py:241"]
 prerequisites = ["test/test_provider_method_precision.py:15", "installed-sdk", "grep-verification", "native-provider-method-evidence"]
-provenance = "Pinned inline Python provider-method fixtures written by the original _scan helper."
+provenance = "Pinned inline Python provider-method fixtures written by the original _scan helper. The derived fixture selects either original provider through interpreter mode."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "The raw SDK lacks the pinned native provider-method rescue or classification evidence; an empty rescue list cannot prove this assertion."
 
 [[cases]]
 id = "test/test_provider_method_precision.py::test_factory_choices_consume_only_their_possible_provider_methods[True-80]"
@@ -20981,12 +20965,10 @@ languages = ["python"]
 source = "test/test_provider_method_precision.py"
 assertions = ["test/test_provider_method_precision.py:19", "test/test_provider_method_precision.py:237", "test/test_provider_method_precision.py:238", "test/test_provider_method_precision.py:239", "test/test_provider_method_precision.py:240", "test/test_provider_method_precision.py:241"]
 prerequisites = ["test/test_provider_method_precision.py:15", "installed-sdk", "grep-verification", "native-provider-method-evidence"]
-provenance = "Pinned inline Python provider-method fixtures written by the original _scan helper."
+provenance = "Pinned inline Python provider-method fixtures written by the original _scan helper. The derived fixture selects either original provider through interpreter mode."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "The raw SDK lacks the pinned native provider-method rescue or classification evidence; an empty rescue list cannot prove this assertion."
 
 [[cases]]
 id = "test/test_provider_method_precision.py::test_chained_cross_module_factory_receiver_is_live[False-0]"
@@ -20995,12 +20977,10 @@ languages = ["python"]
 source = "test/test_provider_method_precision.py"
 assertions = ["test/test_provider_method_precision.py:19", "test/test_provider_method_precision.py:283", "test/test_provider_method_precision.py:284"]
 prerequisites = ["test/test_provider_method_precision.py:15", "installed-sdk", "grep-verification-disabled"]
-provenance = "Pinned inline Python provider-method fixtures written by the original _scan helper."
+provenance = "Pinned inline Python provider-method fixtures written by the original _scan helper. The derived fixture selects either original provider through interpreter mode."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "Installed SDK coverage is incomplete (unresolved_call) in app.py."
 
 [[cases]]
 id = "test/test_provider_method_precision.py::test_chained_cross_module_factory_receiver_is_live[False-80]"
@@ -21009,12 +20989,10 @@ languages = ["python"]
 source = "test/test_provider_method_precision.py"
 assertions = ["test/test_provider_method_precision.py:19", "test/test_provider_method_precision.py:283", "test/test_provider_method_precision.py:284"]
 prerequisites = ["test/test_provider_method_precision.py:15", "installed-sdk", "grep-verification-disabled"]
-provenance = "Pinned inline Python provider-method fixtures written by the original _scan helper."
+provenance = "Pinned inline Python provider-method fixtures written by the original _scan helper. The derived fixture selects either original provider through interpreter mode."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "Installed SDK coverage is incomplete (unresolved_call) in app.py."
 
 [[cases]]
 id = "test/test_provider_method_precision.py::test_chained_cross_module_factory_receiver_is_live[True-0]"
@@ -21023,12 +21001,10 @@ languages = ["python"]
 source = "test/test_provider_method_precision.py"
 assertions = ["test/test_provider_method_precision.py:19", "test/test_provider_method_precision.py:283", "test/test_provider_method_precision.py:284"]
 prerequisites = ["test/test_provider_method_precision.py:15", "installed-sdk", "grep-verification"]
-provenance = "Pinned inline Python provider-method fixtures written by the original _scan helper."
+provenance = "Pinned inline Python provider-method fixtures written by the original _scan helper. The derived fixture selects either original provider through interpreter mode."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "Installed SDK coverage is incomplete (unresolved_call) in app.py."
 
 [[cases]]
 id = "test/test_provider_method_precision.py::test_chained_cross_module_factory_receiver_is_live[True-80]"
@@ -21037,12 +21013,10 @@ languages = ["python"]
 source = "test/test_provider_method_precision.py"
 assertions = ["test/test_provider_method_precision.py:19", "test/test_provider_method_precision.py:283", "test/test_provider_method_precision.py:284"]
 prerequisites = ["test/test_provider_method_precision.py:15", "installed-sdk", "grep-verification"]
-provenance = "Pinned inline Python provider-method fixtures written by the original _scan helper."
+provenance = "Pinned inline Python provider-method fixtures written by the original _scan helper. The derived fixture selects either original provider through interpreter mode."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "Installed SDK coverage is incomplete (unresolved_call) in app.py."
 
 [[cases]]
 id = "test/test_provider_method_precision.py::test_legacy_proxy_call_requires_an_executing_owner[False-0]"
@@ -21171,12 +21145,10 @@ languages = ["python"]
 source = "test/test_provider_method_precision.py"
 assertions = ["test/test_provider_method_precision.py:19", "test/test_provider_method_precision.py:406"]
 prerequisites = ["test/test_provider_method_precision.py:15", "installed-sdk", "grep-verification-disabled", "native-provider-method-evidence"]
-provenance = "Pinned inline Python provider-method fixtures written by the original _scan helper."
+provenance = "Pinned inline Python provider-method fixtures written by the original _scan helper. The derived fixture supplies the reviewed debug-mode chooser for the unbound call."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "Installed SDK coverage is incomplete (unresolved_call) in app.py."
 
 [[cases]]
 id = "test/test_provider_method_precision.py::test_expression_bodies_keep_eager_provider_calls_without_inventing_dead_arms[lambda value=make_provider().inspect_payload(): value-True]"
@@ -21611,10 +21583,8 @@ assertions = ["test/test_dead_code_proof_regressions.py:174"]
 prerequisites = ["test/test_dead_code_proof_regressions.py:20", "test/test_dead_code_proof_regressions.py:22", "installed-sdk", "grep-verification-disabled"]
 provenance = "Pinned inline Python project written by the original _scan helper at lines 18–23."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "The installed SDK reports incomplete coverage (unresolved_call) at app.py:2, app.py:3."
 
 [[cases]]
 id = "test/test_dead_code_proof_regressions.py::test_retired_compatibility_entry_needs_explicit_retirement[Old function for backwards compatibility; do not use this, use register_command.-True]"
@@ -21867,10 +21837,8 @@ assertions = ["test/test_dead_code_proof_regressions.py:419", "test/test_dead_co
 prerequisites = ["test/test_dead_code_proof_regressions.py:20", "test/test_dead_code_proof_regressions.py:22", "installed-sdk", "grep-verification-disabled"]
 provenance = "Pinned inline Python project written by the original _scan helper at lines 18–23."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "The installed SDK reports incomplete coverage (unsupported_construct) at app.py:7."
 
 [[cases]]
 id = "test/test_dead_code_proof_regressions.py::test_lazy_getattr_and_unrelated_word_do_not_keep_import[False]"

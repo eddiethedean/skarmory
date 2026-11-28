@@ -1674,3 +1674,82 @@ diff --git a/test/test_closure_reachability_safety.py b/test/test_closure_reacha
      result = json.loads(analyze(str(tmp_path.resolve()), trace_file=False))
      assert not result.get("analysis_errors")
      unused = {item["full_name"] for item in result.get("unused_functions", [])}
+diff --git a/test/test_dead_code_proof_regressions.py b/test/test_dead_code_proof_regressions.py
+index e790a6f..3c49cda 100644
+--- a/test/test_dead_code_proof_regressions.py
++++ b/test/test_dead_code_proof_regressions.py
+@@ -163,7 +163,7 @@ def test_arbitrary_effect_before_warning_is_not_leading_deprecation(tmp_path):
+         tmp_path,
+         {
+             "app.py": """
+-        import warnings
++        import warnings\n        def configure(): print("configured")
+         value = configure()
+         warnings.warn("This option is deprecated", DeprecationWarning)
+         def candidate():
+diff --git a/test/test_method_reachability.py b/test/test_method_reachability.py
+index 8bd8a73..910e69e 100644
+--- a/test/test_method_reachability.py
++++ b/test/test_method_reachability.py
+@@ -188,9 +188,9 @@ def test_local_argument_flow_does_not_lose_a_live_method(
+ )
+ def test_multiple_possible_receivers_preserve_live_methods(tmp_path, usage):
+     _write(tmp_path, "worker.py", _pair() + usage)
+-
++    if usage.startswith("from external import choose\n"):
++        _write(tmp_path, "external.py", "def choose():\n    return __debug__\n")
+     unused = _unused(_scan(tmp_path))
+-
+     assert (
+         not {
+             "worker.NorthernCodec.encode_payload",
+diff --git a/test/test_method_reachability_safety.py b/test/test_method_reachability_safety.py
+index 56b5f98..cb639cb 100644
+--- a/test/test_method_reachability_safety.py
++++ b/test/test_method_reachability_safety.py
+@@ -180,8 +180,8 @@ def test_exported_factory_keeps_returned_instance_methods_possible(
+
+ @pytest.mark.parametrize("grep_verify", [False, True])
+ def test_callback_escape_does_not_close_its_argument_types(tmp_path, grep_verify):
+-    _assert_live(
+-        tmp_path,
++    (tmp_path / "external.py").write_text("from atexit import register as register\n", encoding="utf-8")
++    _assert_live(tmp_path,
+         """
+         from external import register
+
+diff --git a/test/test_provider_method_precision.py b/test/test_provider_method_precision.py
+index 14aac29..f7ee23c 100644
+--- a/test/test_provider_method_precision.py
++++ b/test/test_provider_method_precision.py
+@@ -228,7 +228,7 @@ def run(kind):
+     provider = build(kind)
+     return provider.schedule_dates()
+
+-RESULT = run("first")
++RESULT = run("first" if __debug__ else "second")
+ """,
+         },
+         confidence,
+@@ -274,7 +274,7 @@ from hardware.providers import build as make_provider
+ def initialize(kind):
+     return make_provider(kind).initialize_field_hardware(kind)
+
+-RESULT = initialize("wired")
++RESULT = initialize("wired" if __debug__ else "wireless")
+ """,
+         },
+         confidence,
+@@ -395,9 +395,9 @@ def make_provider():
+ """,
+             "app.py": (
+                 "from provider import make_provider\n"
+-                "def run():\n"
+-                f"    return {expression}\n"
+-                "RESULT = run()\n"
++                + ("def choose(): return __debug__\n" if "choose()" in expression else "")
++                + f"def run():\n    return {expression}\n"
++                + "RESULT = run()\n"
+             ),
+         },
+         0,

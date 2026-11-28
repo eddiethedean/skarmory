@@ -52,9 +52,9 @@ disabled = "Block the optional skylos_fast import before importing Skylos."
 enabled = "Load the source-built skylos_fast module and require successful native discovery."
 
 [phase03_reference]
-git_revision = "5ba1c3230ebdd19b2a5cb2b53d6fba54f0ecd1bc"
+git_revision = "840e43c0c0db1cc2ea97faaea6d990f7ac921eba"
 patch = "skylos-5.7.0-phase03-fixtures.patch"
-patch_sha256 = "bc979356f5287ae900f0a46a48f859a7c6f4fe631925d5198475c0804fb90574"
+patch_sha256 = "f5278f019e042fdf18be7b8c9954a4f6fd934c4136b6985338d0752ee2b990d1"
 fixture_license = "skylos-5.7.0-LICENSE.txt"
 
 [[phase03_reference.inline_corrections]]
@@ -85,6 +85,26 @@ runtime = "CPython 3.11 exercises atexit registration, live list and dictionary 
 path = "test/test_closure_reachability_safety.py"
 lines = [11, 327]
 runtime = "CPython 3.11 imports the local external provider. Normal and optimized runs exercise dispatch with and without invoking the callback, and both choose branches."
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_method_reachability.py"
+lines = [191, 192, 193]
+runtime = "CPython 3.11 imports the same chooser used by the closure safety fixtures. Normal and optimized interpreter runs exercise NorthernCodec and SouthernCodec for each original branch expression."
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_method_reachability_safety.py"
+lines = [183, 184]
+runtime = "CPython 3.11 invokes Local.accept during module initialization and Remote.accept through the supplied atexit.register re-export at normal shutdown. A forced exit skips the registered callback."
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_provider_method_precision.py"
+lines = [231, 277, 398, 399, 400]
+runtime = "CPython 3.11 preserves the original factory targets on a normal run. An optimized run executes the second factory target and the static wireless method. The supplied chooser also exercises the opposite arms of the original conditional call across normal and optimized runs."
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_dead_code_proof_regressions.py"
+lines = [166]
+runtime = "CPython 3.11 runs an observable configuration effect before the warning and defines the original candidate afterwards. The frozen fixture raises NameError before the warning."
 
 [[phase03_reference.fixture_setup_corrections]]
 path = "test/test_fastapi_nested_projects.py"
