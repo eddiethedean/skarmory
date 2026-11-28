@@ -1323,6 +1323,29 @@ fn a_protocol_base_does_not_call_implementation_methods_when_the_class_is_refere
             .any(|issue| issue["kind"] == "unresolved_subclass_hook"),
         "{report}"
     );
+
+    let missing = source.replacen("payload: str", "payload: Request", 1);
+    let path = root.path().join("service.py");
+    fs::write(&path, &missing).unwrap();
+    let report = scan(root.path(), &["--json", "--confidence", "0"], 2);
+    assert!(
+        items(&report["coverage"], "issues")
+            .iter()
+            .any(|issue| issue["kind"] == "unresolved_subclass_hook"),
+        "{report}"
+    );
+
+    for proven in [
+        format!("from __future__ import annotations\n{missing}"),
+        format!("class Request: pass\n{missing}"),
+    ] {
+        fs::write(&path, proven).unwrap();
+        let report = scan(root.path(), &["--json", "--confidence", "0"], 0);
+        assert!(
+            names(&report, "unused_functions").contains(&"LegacyHandler.handle"),
+            "{report}"
+        );
+    }
 }
 
 #[test]
@@ -1857,6 +1880,26 @@ fn source_subclass_lookup_allows_a_cycle_with_a_published_base() {
         ),
     ] {
         fs::write(root.path().join("base.py"), source).unwrap();
+        let report = scan(root.path(), &["--json", "--confidence", "0"], 2);
+        assert!(
+            items(&report["coverage"], "issues")
+                .iter()
+                .any(|issue| issue["kind"] == "cyclic_imports"),
+            "{report}"
+        );
+    }
+
+    for (base, extension) in [("abc", "extension"), ("base", "abc")] {
+        let root = project(&[
+            (
+                &format!("{base}.py"),
+                &format!("{custom_method}import {extension}\nPlugin.__subclasses__()\n"),
+            ),
+            (
+                &format!("{extension}.py"),
+                &format!("from {base} import Plugin\nclass Extension(Plugin): pass\n"),
+            ),
+        ]);
         let report = scan(root.path(), &["--json", "--confidence", "0"], 2);
         assert!(
             items(&report["coverage"], "issues")

@@ -15941,3 +15941,45 @@ fn module_binding_timing_preserves_possible_early_reads() {
         );
     }
 }
+
+#[test]
+fn module_binding_timing_rejects_a_deferred_external_write() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fs::write(root.join("source.py"), "def original(x): return x\n").unwrap();
+    fs::write(
+        root.join("mod.py"),
+        "from source import original as work\ndef work(x): return x * 2\ndef use(): return work(1)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("main.py"),
+        "import mod\ndef replacement(value): return value\ndef configure(): setattr(mod, 'work', replacement)\nconfigure()\nmod.use()\n",
+    )
+    .unwrap();
+    let report = scan_with_exit(root, None, None, 2);
+    assert!(
+        report["coverage"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| { issue["kind"] == "ambiguous_binding" && issue["path"] == "mod.py" }),
+        "{report}"
+    );
+    assert!(
+        evidence_certainties(&report, "mod.work", "direct_call").is_empty(),
+        "{report}"
+    );
+    assert!(
+        !findings(&report, "unused_functions").contains(&"main.replacement"),
+        "{report}"
+    );
+
+    let cache = tempfile::tempdir().unwrap();
+    for hits in [0, 3] {
+        let mut cached = scan_with_exit(root, None, Some(cache.path()), 2);
+        assert_eq!(cached["cache"]["hits"], hits);
+        cached.as_object_mut().unwrap().remove("cache");
+        assert_eq!(cached, report);
+    }
+}

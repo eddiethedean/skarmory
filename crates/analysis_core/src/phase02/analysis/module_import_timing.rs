@@ -160,6 +160,9 @@ impl<'a> Graph<'a> {
         if *bindings.last()? != replacement
             || self.scopes[file].open_wildcard
             || self.has_module_binding_write(file, name)
+            || self
+                .module_member_write(&self.files[file].module, name, (scope, expression.at))
+                .is_some()
         {
             return None;
         }

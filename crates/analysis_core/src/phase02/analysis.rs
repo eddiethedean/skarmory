@@ -4137,6 +4137,15 @@ impl<'a> Graph<'a> {
         access: Option<(ScopeId, Location)>,
     ) -> bool {
         let site = access.unwrap_or((scope, definition.name.at));
+        let Some(&class) =
+            self.by_location
+                .get(&(scope, definition.name.at.line, definition.name.at.column))
+        else {
+            return false;
+        };
+        let Binding::Definition(_, class_scope) = self.symbols[class].binding else {
+            return false;
+        };
         // A simple protocol's subclass hook only installs typing metadata.
         // Calls or ordinary members inherited from Protocol remain unresolved.
         !definition.has_class_keywords()
@@ -4160,7 +4169,7 @@ impl<'a> Graph<'a> {
                     && method.decorators.is_empty()
                     && method.defaults.is_empty()
                     && method.annotations.iter().all(|annotation| {
-                        matches!(annotation.kind, ExpressionKind::Name(_) | ExpressionKind::Text(_))
+                        self.bound_protocol_annotation(class_scope, statement.at, annotation)
                     })
                     && !method.is_generator
                     && body_without_docstring(method).iter().all(|entry| {
@@ -4169,6 +4178,58 @@ impl<'a> Graph<'a> {
                         }))
                     }))
             })
+    }
+
+    fn bound_protocol_annotation(
+        &self,
+        scope: ScopeId,
+        before: Location,
+        annotation: &Expression,
+    ) -> bool {
+        let file = self.scopes[scope].file;
+        let ExpressionKind::Name(name) = &annotation.kind else {
+            return matches!(annotation.kind, ExpressionKind::Text(_));
+        };
+        if self.files[file].facts.postponed_annotations {
+            return true;
+        }
+        if self.scopes[file].open_wildcard
+            || self.has_module_binding_write(file, name)
+            || self
+                .module_member_write(&self.files[file].module, name, (scope, before))
+                .is_some()
+        {
+            return false;
+        }
+        match self.lexical_binding(scope, name, before, true) {
+            LexicalBinding::Found(id) => {
+                !self.binding_depends_on_branch(id, before)
+                    && matches!(
+                        self.symbols[id].binding,
+                        Binding::Definition(..)
+                            | Binding::Import(_)
+                            | Binding::Variable(Some(_), _)
+                    )
+            }
+            LexicalBinding::Missing => {
+                matches!(
+                    name.as_str(),
+                    "str"
+                        | "int"
+                        | "bool"
+                        | "float"
+                        | "bytes"
+                        | "list"
+                        | "tuple"
+                        | "dict"
+                        | "set"
+                        | "object"
+                ) && self
+                    .module_member_write("builtins", name, (scope, before))
+                    .is_none()
+            }
+            LexicalBinding::UnboundLocal => false,
+        }
     }
 
     fn class_member_at(
