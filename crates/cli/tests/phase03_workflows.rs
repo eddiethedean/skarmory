@@ -151,6 +151,60 @@ fn pytest_declarations_and_cog_calls_keep_their_own_evidence() {
 }
 
 #[test]
+fn cog_does_not_resolve_prior_import_providers_to_siblings() {
+    for module in [
+        "sys",
+        "io",
+        "cog",
+        "cogapp",
+        "argparse",
+        "traceback",
+        "pathlib",
+    ] {
+        let document = COG_DOCUMENT.replace("snippets_doc", module);
+        let helper = format!("docs/{module}.py");
+        let root = project(&[("docs/index.rst", &document), (&helper, COG_RENDERER)]);
+        let report = scan_with_grep(root.path(), &["--confidence", "0"], 2, true);
+        assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+        assert!(
+            items(&report["coverage"], "issues").iter().any(|row| {
+                row["path"] == "docs/index.rst" && row["kind"] == "unresolved_cog_call"
+            }),
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn an_excluded_pytest_shadow_does_not_retain_plugin_hooks() {
+    let root = project(&[
+        ("pytest.py", "local = True\n"),
+        (
+            "plugin.py",
+            "import pytest\ndef _install(): return 1\ndef pytest_configure(config): _install()\n",
+        ),
+    ]);
+    let report = scan(
+        root.path(),
+        &["--confidence", "0", "--exclude", "pytest.py"],
+        0,
+    );
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    assert_eq!(
+        names(&report, "unused_functions"),
+        ["pytest_configure"],
+        "{report}"
+    );
+    assert_eq!(names(&report, "unused_imports"), ["pytest"], "{report}");
+    assert!(
+        items(&report, "dead_code_abstentions").iter().any(|row| {
+            row["name"] == "_install" && row["kind"] == "partial_scope_function_reachability"
+        }),
+        "{report}"
+    );
+}
+
+#[test]
 fn cog_coverage_distinguishes_source_calls_and_module_shadows() {
     let root = project(&[
         ("docs/__init__.py", ""),

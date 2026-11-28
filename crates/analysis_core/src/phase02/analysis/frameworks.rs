@@ -1187,6 +1187,7 @@ impl Graph<'_> {
 
     fn imports_pytest(&self, file: ScopeId) -> bool {
         !self.modules.contains_key("pytest")
+            && self.discovery.is_none_or(|project| project.top_level_module_absent("pytest"))
             && self.scopes[file].names.values().any(|bindings| {
                 let &[id] = self.effective_bindings(bindings) else {
                     return false;
