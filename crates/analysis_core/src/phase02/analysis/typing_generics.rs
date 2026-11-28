@@ -6,6 +6,7 @@ pub(super) const TYPE_VAR: &str = "typing.TypeVar";
 
 impl Graph<'_> {
     pub(super) fn bounded_type_variable(&self, call: CallArguments<'_>) -> bool {
+        let access = (call.scope, call.before);
         self.phase03
             && call.keywords.is_empty()
             && matches!(
@@ -15,7 +16,12 @@ impl Graph<'_> {
                     ..
                 }]
             )
-            && self.unchanged_typing_generic_providers((call.scope, call.before))
+            && self.unchanged_typing_generic_providers(access)
+            // CPython's TypeVar records the caller's module through typing._caller.
+            && self.module_member_write("typing", "_caller", access).is_none()
+            && self.module_member_write("typing", "sys", access).is_none()
+            && self.imported_module_write("sys", access).is_none()
+            && self.module_member_write("sys", "_getframe", access).is_none()
     }
 
     pub(super) fn bounded_generic_alias(
@@ -34,6 +40,7 @@ impl Graph<'_> {
         &mut self,
         invocation: Invocation,
         access: (ScopeId, Location),
+        eager_argument: Option<&Expression>,
     ) -> bool {
         let source = &self.symbols[invocation.target];
         let Binding::Definition(definition, _) = source.binding else {
@@ -59,11 +66,28 @@ impl Graph<'_> {
                 .class_discovery_writes(invocation.target, access.0)
                 .is_empty()
         {
+            if eager_argument.is_some() {
+                self.scope_issue(
+                    access.0,
+                    access.1,
+                    "unresolved_subscript",
+                    "generic annotation can depend on a changed class subscript",
+                );
+            }
+            return false;
+        }
+        // This declaration has exactly one TypeVar. A quoted argument reaches
+        // typing's cache as a builtin string and compiles as a forward reference.
+        if let Some(argument) = eager_argument
+            && !matches!(&argument.kind, ExpressionKind::Text(source)
+                if source == source.trim() && !source.contains('\0')
+                    && skarmory_python::phase02::quoted_annotation(source, argument.at).is_some())
+        {
             self.scope_issue(
                 access.0,
-                access.1,
+                argument.at,
                 "unresolved_subscript",
-                "generic annotation can depend on a changed class subscript",
+                "generic annotation requires one supported quoted type argument",
             );
             return false;
         }

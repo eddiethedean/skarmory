@@ -102,6 +102,8 @@ fn proof_provider_members() -> impl Iterator<Item = (&'static str, &'static [&'s
                 "cast",
                 "Any",
                 "TypeVar",
+                "_caller",
+                "sys",
                 "Generic",
                 "_GenericAlias",
                 "_collect_parameters",

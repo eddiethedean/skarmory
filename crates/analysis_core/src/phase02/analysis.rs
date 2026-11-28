@@ -9191,7 +9191,7 @@ impl<'a> Graph<'a> {
                 let name = match self.probe_identity(scope, value, before) {
                     Value::Provider(name) => name,
                     Value::Callable(invocation)
-                        if self.bounded_generic_annotation(invocation, (scope, before)) =>
+                        if self.bounded_generic_annotation(invocation, (scope, before), None) =>
                     {
                         self.quoted_annotation_reads(scope, index, before, quoted, next);
                         return;
@@ -9290,6 +9290,11 @@ impl<'a> Graph<'a> {
                 .postponed_annotations;
         match &expr.kind {
             ExpressionKind::Subscript { value, index } if self.phase03 => {
+                if evaluated
+                    && let Value::Callable(invocation) = self.probe_identity(scope, value, before)
+                {
+                    self.bounded_generic_annotation(invocation, (scope, before), Some(index));
+                }
                 self.walk_annotation(scope, value, before, evaluated);
                 self.walk_annotation(scope, index, before, evaluated);
             }
@@ -19472,6 +19477,52 @@ def use(value: Literal["Parameter"] = None):
                 && issue.message == "generic annotation can depend on a changed class subscript"
         }));
 
+        let with_hash_hook = source.replace(
+            "def use",
+            "def announce(): print('annotation hash ran')\n\
+             class Tag:\n    def __hash__(self):\n        announce()\n        return 1\n\
+             def use",
+        );
+        for argument in [
+            "Literal['First', 'Second']",
+            "Literal['Missing[']",
+            "Literal[' Parameter']",
+            "Literal['Parameter\\0']",
+            "Literal[Tag()]",
+            "Annotated[str, Literal[Tag()]]",
+        ] {
+            let invalid = with_hash_hook
+                .replace(
+                    "from typing import Generic, TypeVar",
+                    "from typing import Annotated, Generic, TypeVar",
+                )
+                .replace("Literal[\"Parameter\"]", argument);
+            let report = run(&invalid);
+            assert!(
+                report.issues.iter().any(|issue| {
+                    issue.kind == "unresolved_subscript"
+                        && issue.message
+                            == "generic annotation requires one supported quoted type argument"
+                }),
+                "{argument}: {:?}",
+                report.issues
+            );
+        }
+
+        let computed = with_hash_hook.replace("Literal[\"Parameter\"]", "Literal[Tag()]");
+        let postponed = format!("from __future__ import annotations\n{computed}");
+        let quoted = computed.replace("Literal[Tag()]", "\"Literal[Tag()]\"");
+        for deferred in [postponed, quoted] {
+            let report = run(&deferred);
+            assert!(report.issues.is_empty(), "{:?}", report.issues);
+            assert!(!report.evidence.iter().any(|edge| {
+                matches!(
+                    edge.full_name.as_str(),
+                    "pkg.mod.announce" | "pkg.mod.Tag.__hash__"
+                )
+            }));
+        }
+
         for invalid in [
             source.replace("Generic[T]", "Generic[str]"),
             source.replace("Generic[T]", "Generic"),
@@ -19485,6 +19536,50 @@ def use(value: Literal["Parameter"] = None):
                     "unresolved_subscript" | "unresolved_subclass_hook"
                 )
             }));
+        }
+    }
+
+    #[test]
+    fn phase03_type_variable_rejects_changed_frame_lookup() {
+        let run = |source: &str| {
+            let file = AnalyzedFile {
+                facts: skarmory_python::phase02::extract_with_project_wildcards(source).unwrap(),
+                ..module("app.py", "app", "")
+            };
+            analyze_phase03(&[file], &[])
+        };
+        let passive = "from typing import TypeVar\nT = TypeVar('T')\n";
+        assert!(run(passive).issues.is_empty());
+
+        for instrumented in [
+            concat!(
+                "import sys\nfrom typing import TypeVar\n",
+                "class CapturedFrame:\n    f_globals = {'__name__': 'app'}\n",
+                "def capture(depth):\n    print('instrumented frame')\n    return CapturedFrame()\n",
+                "original = sys._getframe\nsetattr(sys, '_getframe', capture)\n",
+                "T = TypeVar('T')\nsetattr(sys, '_getframe', original)\n",
+            ),
+            concat!(
+                "import typing\n",
+                "def capture():\n    print('instrumented caller')\n    return 'app'\n",
+                "setattr(typing, '_caller', capture)\nT = typing.TypeVar('T')\n",
+            ),
+        ] {
+            let report = run(instrumented);
+            let declaration_line = instrumented
+                .lines()
+                .position(|line| line.starts_with("T = "))
+                .unwrap()
+                + 1;
+            assert!(
+                report
+                    .issues
+                    .iter()
+                    .any(|issue| issue.kind == "unresolved_call"
+                        && issue.line == Some(declaration_line)),
+                "{:?}",
+                report.issues
+            );
         }
     }
 
