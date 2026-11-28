@@ -78,6 +78,45 @@ fn names<'a>(report: &'a Value, section: &str) -> Vec<&'a str> {
 }
 
 #[test]
+fn a_named_initializer_reads_imports_bound_after_its_functions() {
+    let module = "def tensor():\n    return arrays.zeros(1)\n\ndef encode():\n    return json.dumps(1)\n\nif __name__ == '__main__':\n    pass\nelse:\n    import torch as arrays\n\nimport json\nimport os\n\ntensor()\nencode()\n";
+    let root = project(&[("payload.py", module), ("launch.py", "import payload\n")]);
+    let flags = ["--confidence", "0", "--no-trace", "--no-coverage"];
+    for grep in [false, true] {
+        let report = scan_with_grep(root.path(), &flags, 0, grep);
+        assert_eq!(report["coverage"]["status"], "complete", "{report}");
+        let imports = items(&report, "unused_imports");
+        assert_eq!(
+            imports
+                .iter()
+                .filter(|row| row["file"] == "payload.py")
+                .map(|row| row["simple_name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["os"],
+            "{report}"
+        );
+    }
+
+    let launch = root.path().join("launch.py");
+    for source in [
+        "pass\n",
+        "import torch\ntorch.set_default_device('meta')\nimport payload\n",
+    ] {
+        fs::write(&launch, source).unwrap();
+        let report = scan(root.path(), &flags, 2);
+        assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+    }
+    fs::write(&launch, "import payload\n").unwrap();
+    fs::write(
+        root.path().join("torch.py"),
+        "def zeros(size): return size\n",
+    )
+    .unwrap();
+    let report = scan(root.path(), &flags, 2);
+    assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+}
+
+#[test]
 fn a_metaclass_can_store_the_original_namespace_before_class_allocation() {
     let worker = r"
 from external import register

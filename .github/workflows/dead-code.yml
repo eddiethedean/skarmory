@@ -74,12 +74,17 @@ jobs:
           python -m pip install 'uv==0.11.3'
           uv sync --directory phase03-skylos --python "$(command -v python)" \
             --frozen --extra test --no-install-project
+          uv venv --python "$(command -v python)" "$RUNNER_TEMP/phase03-providers"
+          provider_python="$RUNNER_TEMP/phase03-providers/bin/python"
+          uv pip install --python "$provider_python" --only-binary=:all: --require-hashes \
+            --requirement tests/conformance/baselines/skylos-5.7.0-provider-runtime.txt
           mkdir -p phase03-evidence
           phase03-skylos/.venv/bin/python tests/conformance/run_phase03_seed.py \
             --upstream phase03-skylos \
             --inventory tests/conformance/phase03-inventory.toml \
             --variant "$DEAD_CODE_SDK_VARIANT" \
             --sdk-python "$sdk_python" \
+            --provider-runtime-python "$provider_python" \
             --native-cli target/release/skarmory \
             --artifact "${wheels[0]}" \
             --candidate-revision "$(git rev-parse HEAD)" \
@@ -301,5 +306,6 @@ jobs:
             tests/conformance/baselines/skylos-5.7.0.toml
             tests/conformance/baselines/skylos-5.7.0-phase03-fixtures.patch
             tests/conformance/baselines/skylos-5.7.0-fastapi-runtime.txt
+            tests/conformance/baselines/skylos-5.7.0-provider-runtime.txt
             phase03-evidence/
           if-no-files-found: error

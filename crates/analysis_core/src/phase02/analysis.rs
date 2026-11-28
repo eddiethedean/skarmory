@@ -74,6 +74,7 @@ mod source_provider_calls;
 mod source_registry;
 mod starlette;
 mod subclass_discovery;
+mod tensor_startup;
 mod terminal;
 mod traitlets;
 mod typing_generics;
@@ -811,6 +812,7 @@ pub(super) fn analyze_with_verification(
         full_phase03_sources: phase03 && !framework.partial_sources,
         logging_calls: logging_calls::Calls::default(),
         guarded_import_members: BTreeMap::new(),
+        tensor_startup: None,
         terminal_proofs: entrypoints.is_empty()
             && package_entrypoints.is_none_or(|snapshot| snapshot.entries.is_empty())
             && runtime.is_none_or(|snapshot| snapshot.observations.is_empty()),
@@ -883,6 +885,7 @@ pub(super) fn analyze_with_verification(
             );
         }
     }
+    graph.tensor_startup = graph.closed_tensor_startup();
     for (file, source) in files.iter().enumerate() {
         graph.index(file, &source.facts.body);
     }
@@ -1099,6 +1102,7 @@ struct Graph<'a> {
     grep_import_declarations: BTreeMap<SymbolId, SymbolId>,
     phase03: bool,
     full_phase03_sources: bool,
+    tensor_startup: Option<tensor_startup::Startup>,
     logging_calls: logging_calls::Calls,
     guarded_import_members: BTreeMap<String, BTreeSet<String>>,
     terminal_proofs: bool,
@@ -1442,7 +1446,7 @@ impl<'a> Graph<'a> {
         depth: usize,
     ) -> Option<bool> {
         if depth == 0
-            && let Some(value) = self.wildcard_guard(scope, before)
+            && let Some(value) = self.module_guard(scope, before)
         {
             return Some(value);
         }
@@ -1476,6 +1480,15 @@ impl<'a> Graph<'a> {
             .and_then(|()| self.wildcard_guards?.get(&self.files[scope].path))?
             .get(&position(at))
             .copied()
+    }
+
+    fn module_guard(&self, scope: ScopeId, at: Location) -> Option<bool> {
+        self.wildcard_guard(scope, at).or_else(|| {
+            self.tensor_startup
+                .as_ref()
+                .is_some_and(|startup| startup.is_main_guard(scope, at))
+                .then_some(false)
+        })
     }
 
     fn index_dormant(&mut self, scope: ScopeId, body: &'a [Statement]) {
@@ -7885,6 +7898,10 @@ impl<'a> Graph<'a> {
                         && let [value] = arguments.as_slice() && keywords.is_empty()
                         && literal_json_value(value, 0)
                         && self.unmodified_json_encoder((scope, before)) => {}
+                    Value::Provider(name) if name == "torch.zeros"
+                        && self.tensor_startup.as_ref().is_some_and(|startup| {
+                            startup.is_allocation(self.scopes[scope].file, expr.at)
+                        }) => {}
                     Value::Provider(name) if self.phase03 && name == "json.dumps"
                         && arguments.len() == 1 && keywords.is_empty()
                         && self.defer_log_record_json(scope, &arguments[0], before, expr.at) => {}
@@ -10062,7 +10079,7 @@ impl<'a> Graph<'a> {
                     otherwise,
                 } => {
                     let test_value = self.walk_if_test(scope, test, at);
-                    let stop = match self.wildcard_guard(scope, at).or(test_value) {
+                    let stop = match self.module_guard(scope, at).or(test_value) {
                         Some(true) => {
                             self.scopes[scope]
                                 .namespace_exclusions

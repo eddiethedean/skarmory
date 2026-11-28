@@ -50,6 +50,10 @@ from phase03_factory import METHOD_CASES as FACTORY_METHOD_CASES
 from phase03_factory import PREREQUISITE as FACTORY_METHOD_EXECUTION
 from phase03_factory import verify_bounded_factory, verify_dormant_proxy, verify_factory_method, verify_receiver_escape
 from phase03_framework import framework_report, patch_framework_analysis
+from phase03_provider_runtime import (
+    PREREQUISITES as PROVIDER_RUNTIME_PREREQUISITES,
+    SQLITE_CASE, provider_prerequisite, verify_provider_runtime,
+)
 from phase03_fastapi import CASES as FASTAPI_CASES
 from phase03_fastapi import (
     IMPORT_SCOPE_CASE,
@@ -299,6 +303,12 @@ def port_cases(args):
     for key, case in cases.items():
         if (SDK_CLI_PARITY in case["prerequisites"]) != (key == SDK_CLI_PARITY_CASE):
             raise ValueError("missing native CLI adapter for a mapped SDK parity case")
+        runtime_proof = provider_prerequisite(key)
+        required_runtime = PROVIDER_RUNTIME_PREREQUISITES & set(case["prerequisites"])
+        if required_runtime != ({runtime_proof} if runtime_proof and not args.diagnostics else set()):
+            raise ValueError(f"{key}: missing or unexpected provider runtime prerequisite")
+        if required_runtime and getattr(args, "provider_runtime_python", None) is None:
+            raise ValueError(f"{key}: --provider-runtime-python is required")
         provider_control = (
             key.startswith(JSON_PROVIDER_CASE) or key in PROXY_CASES
             or key in BOUNDED_FACTORY_CASES or key in RECEIVER_ESCAPE_CASES
@@ -664,6 +674,7 @@ def pytest_worker(args):
             self.config_recoveries = set()
             self.sdk_cli_parity = set()
             self.provider_method_proofs = set()
+            self.provider_runtime_proofs = set()
             self.import_scope_prerequisites = {}
             self.runtime_results = {}
 
@@ -680,6 +691,13 @@ def pytest_worker(args):
             parity_cli = None
 
             def analyze(path, **options):
+                runtime = provider_prerequisite(key)
+                dependency_root = None
+                if runtime in case["prerequisites"]:
+                    dependency_root = verify_provider_runtime(
+                        args.provider_runtime_python, path, runtime, environment(),
+                    )
+                    self.provider_runtime_proofs.add(key)
                 if key == CONFIG_RECOVERY_CASE:
                     options = config_recovery_options(path, options)
                 if fact_cache is not None:
@@ -706,6 +724,8 @@ def pytest_worker(args):
                     if not dependency_paths:
                         pytest.fail("the original fixture supplied no dependency path")
                     scanned = scan_candidate(args.sdk_python, path, options, dependency_paths)
+                elif key == SQLITE_CASE and dependency_root is not None:
+                    scanned = scan_candidate(args.sdk_python, path, options, (dependency_root,))
                 else:
                     scanned = scan_candidate(args.sdk_python, path, options)
                 report = json.loads(scanned)
@@ -1017,6 +1037,8 @@ def pytest_worker(args):
                 proven = key in capture.sdk_cli_parity
             elif required in {PROVIDER_METHOD_EVIDENCE, FACTORY_METHOD_EXECUTION}:
                 proven = key in capture.provider_method_proofs
+            elif required in PROVIDER_RUNTIME_PREREQUISITES:
+                proven = key in capture.provider_runtime_proofs
             elif required == "runtime-trace-rejected":
                 proven = key in capture.trace_rejections
             prerequisites[required] = "passed" if proven else "blocked"
@@ -1088,6 +1110,8 @@ def write_receipt(args):
         ]
         if args.sdk_python is not None:
             common.extend(("--sdk-python", str(args.sdk_python)))
+        if getattr(args, "provider_runtime_python", None) is not None:
+            common.extend(("--provider-runtime-python", str(args.provider_runtime_python)))
         if args.fastapi_wheels is not None:
             common.extend(("--fastapi-wheels", str(args.fastapi_wheels)))
         if native_cli is not None:
@@ -1216,6 +1240,7 @@ def main():
     parser.add_argument("--inventory", required=True, type=Path)
     parser.add_argument("--variant", required=True)
     parser.add_argument("--sdk-python", type=Path)
+    parser.add_argument("--provider-runtime-python", type=Path)
     parser.add_argument("--native-cli", type=Path)
     parser.add_argument("--fastapi-wheels", type=Path)
     parser.add_argument("--artifact", required=True, type=Path)
@@ -1225,7 +1250,7 @@ def main():
     parser.add_argument("--mode", choices=("reference", "candidate"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     args.upstream = args.upstream.resolve()
-    for name in ("inventory", "sdk_python", "native_cli", "fastapi_wheels", "output", "artifact"):
+    for name in ("inventory", "sdk_python", "provider_runtime_python", "native_cli", "fastapi_wheels", "output", "artifact"):
         path = getattr(args, name)
         if path is not None:
             # Preserve the venv interpreter symlink and its sys.prefix.

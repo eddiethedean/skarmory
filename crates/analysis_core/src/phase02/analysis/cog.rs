@@ -7,7 +7,7 @@ pub(super) const OUTPUT: &str = "grep_cog_output";
 // Pinned CPython 3.11's sys.stdlib_module_names. Cog appends a document's
 // directory to sys.path, so a standard-library provider can resolve first
 // even when the module has not yet been imported.
-const CPYTHON_3_11_STDLIB: &str = "
+pub(super) const CPYTHON_3_11_STDLIB: &str = "
     __future__ _abc _aix_support _ast _asyncio _bisect _blake2 _bootsubprocess _bz2
     _codecs _codecs_cn _codecs_hk _codecs_iso2022 _codecs_jp _codecs_kr _codecs_tw
     _collections _collections_abc _compat_pickle _compression _contextvars _crypt _csv
