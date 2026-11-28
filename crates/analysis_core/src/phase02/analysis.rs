@@ -24,6 +24,7 @@ use crate::Issue;
 use crate::grep_verification::{self, Evidence as VerificationEvidence};
 
 mod aiohttp;
+mod callback_registries;
 mod celery;
 mod celery_routes;
 mod class_fields;
@@ -747,6 +748,7 @@ pub(super) fn analyze_with_verification(
         read: BTreeSet::new(),
         namespace_exports: BTreeMap::new(),
         source_registry_writers: BTreeMap::new(),
+        callback_registries: callback_registries::Model::default(),
         factory_returns: BTreeMap::new(),
         direct: BTreeSet::new(),
         conditional: BTreeMap::new(),
@@ -934,6 +936,7 @@ pub(super) fn analyze_with_verification(
         graph.index_failed_flask_provider_initializers();
         graph.index_failed_django_view_initializers();
         graph.index_flask_context();
+        graph.index_callback_registries();
     }
     for scope in 0..graph.scopes.len() {
         let body = graph.scopes[scope].body;
@@ -1039,6 +1042,7 @@ struct Graph<'a> {
     read: BTreeSet<SymbolId>,
     namespace_exports: BTreeMap<ScopeId, Vec<Export>>,
     source_registry_writers: BTreeMap<SymbolId, (ScopeId, Location)>,
+    callback_registries: callback_registries::Model,
     factory_returns: BTreeMap<SymbolId, FactoryReturns>,
     direct: BTreeSet<SymbolId>,
     conditional: BTreeMap<SymbolId, Vec<RangeInclusive<[usize; 2]>>>,
@@ -1357,6 +1361,9 @@ impl<'a> Graph<'a> {
                     );
                 }
                 StatementKind::ModuleSubclassLoop { target, .. } => {
+                    self.bind(scope, target, Binding::Variable(None, statement.at));
+                }
+                StatementKind::CallbackRegistryLoop { target, .. } => {
                     self.bind(scope, target, Binding::Variable(None, statement.at));
                 }
                 StatementKind::With { items, body } => {
@@ -2799,6 +2806,9 @@ impl<'a> Graph<'a> {
     fn binding_value(&mut self, id: SymbolId, depth: usize) -> Value {
         if self.rejected_django_callbacks.contains(&id) {
             return Value::Unknown;
+        }
+        if let Some(replacement) = self.callback_registry_replacement(id) {
+            return replacement;
         }
         let symbol = &self.symbols[id];
         let scope = symbol.scope;
@@ -9699,7 +9709,9 @@ impl<'a> Graph<'a> {
                     annotation,
                 } => {
                     if let Some(value) = value {
-                        self.walk(scope, value, at);
+                        if !self.walk_callback_registry_constructor(scope, value, at) {
+                            self.walk(scope, value, at);
+                        }
                         self.record_evaluated_module_boolean(scope, names, value, at);
                         if annotation.is_none() {
                             self.record_django_global_initializer(scope, names, value, at);
@@ -10073,6 +10085,13 @@ impl<'a> Graph<'a> {
                     "unsupported_construct",
                     "module subclass discovery requires a bounded source namespace and caller",
                 ),
+                StatementKind::CallbackRegistryLoop {
+                    target,
+                    registry,
+                    call,
+                } => {
+                    self.walk_callback_registry_loop(scope, target, registry, call, at);
+                }
                 StatementKind::LiteralRouteLoop { registration, .. } => {
                     if !self.phase03 || !self.fastapi_literal_route_loop(scope, registration) {
                         self.scope_issue(
@@ -10304,6 +10323,9 @@ impl<'a> Graph<'a> {
         target: SymbolId,
         before: Location,
     ) -> bool {
+        if self.apply_callback_registry_decorator(scope, decorator, target, before) {
+            return true;
+        }
         if self.phase03
             && let ExpressionKind::Boolean { and: true, values } = &decorator.kind
             && let [guard, function] = values.as_slice()
@@ -13084,6 +13106,7 @@ impl<'a> Graph<'a> {
                         | cog::OUTPUT
                         | "metaclass_creation"
                         | "generator_creation"
+                        | callback_registries::DECLARATION
                         | "flask_factory_failed_call"
                         | "flask_initializer_failed_call"
                         | "django_settings_failed_initializer_call"
@@ -14272,6 +14295,14 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
                 expressions.extend(values);
                 expressions.push(call);
             }
+            StatementKind::CallbackRegistryLoop {
+                target,
+                registry,
+                call,
+            } => {
+                assigned.insert(target.text.as_str());
+                expressions.extend([registry, call]);
+            }
             StatementKind::ModuleSubclassLoop {
                 target,
                 module,
@@ -14474,6 +14505,7 @@ fn suite_binds_name(body: &[Statement], name: &str) -> bool {
         StatementKind::LiteralRouteLoop { path, .. } => path.text == name,
         StatementKind::LiteralReceiverLoop { target, .. } => target.text == name,
         StatementKind::ModuleSubclassLoop { target, .. } => target.text == name,
+        StatementKind::CallbackRegistryLoop { target, .. } => target.text == name,
         StatementKind::If {
             body, otherwise, ..
         } => suite_binds_name(body, name) || suite_binds_name(otherwise, name),

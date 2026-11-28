@@ -193,6 +193,11 @@ pub enum StatementKind {
         values: Vec<Expression>,
         call: Expression,
     },
+    CallbackRegistryLoop {
+        target: Name,
+        registry: Expression,
+        call: Expression,
+    },
     ModuleSubclassLoop {
         target: Name,
         module: Expression,
@@ -2125,6 +2130,23 @@ impl Lowering<'_> {
                         result: expression(filter.result)?,
                     }
                 }
+                Stmt::For(node)
+                    if self.4
+                        && self.1 == SyntaxScope::Function
+                        && let Some((target, call)) = callback_registry_loop(node) =>
+                {
+                    let target = self.binding_name(target.id.as_str(), target)?;
+                    let mut locals = self.2.clone();
+                    locals.insert(target.text.clone(), target.at);
+                    let body = Self(
+                        self.0, self.1, locals, self.3, self.4, self.5, self.6, self.7,
+                    );
+                    StatementKind::CallbackRegistryLoop {
+                        target,
+                        registry: expression(&node.iter)?,
+                        call: body.expression(call, next)?,
+                    }
+                }
                 Stmt::For(node) => {
                     let Some((last, registration)) = literal_route_loop(node) else {
                         return Err(self
@@ -2784,6 +2806,31 @@ fn literal_receiver_loop(
         && call.arguments.keywords.is_empty()
         && matches!(method.value.as_ref(), Expr::Name(receiver) if receiver.id == target.id))
     .then_some((target, values, &body.value))
+}
+
+fn callback_registry_loop(
+    node: &ruff_python_ast::StmtFor,
+) -> Option<(&ruff_python_ast::ExprName, &Expr)> {
+    if node.is_async || !node.orelse.is_empty() || !matches!(node.iter.as_ref(), Expr::Name(_)) {
+        return None;
+    }
+    let Expr::Name(target) = node.target.as_ref() else {
+        return None;
+    };
+    let [Stmt::Expr(body)] = node.body.as_slice() else {
+        return None;
+    };
+    let Expr::Call(call) = body.value.as_ref() else {
+        return None;
+    };
+    (matches!(call.func.as_ref(), Expr::Name(callee) if callee.id == target.id)
+        && call.arguments.keywords.is_empty()
+        && !call
+            .arguments
+            .args
+            .iter()
+            .any(|arg| matches!(arg, Expr::Starred(_))))
+    .then_some((target, &body.value))
 }
 
 struct ModuleSubclassFilter<'a> {

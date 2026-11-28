@@ -305,3 +305,151 @@ fn a_receiver_published_by_a_method_can_have_separate_execution_evidence() {
         );
     }
 }
+
+const CALLBACKS: &str = r#"from sqlite_utils import Migrations as MigrationGroup
+from utility import remember
+pending = []
+register = pending.append
+listeners = set()
+listen = listeners.add
+schema = MigrationGroup("metadata")
+
+@register
+def initialize(db):
+    return db
+
+@listen
+def open_ui():
+    return 1
+
+@schema()
+def create_schema(db):
+    return db
+
+@remember
+def memoized():
+    return 2
+
+def dormant():
+    return 3
+
+def upgrade(db):
+    for callback in pending:
+        callback(db)
+
+@pending.append
+def refresh(db):
+    return db
+"#;
+
+fn callback_project(plugins: &str, consumer: Option<&str>) -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("pkg")).unwrap();
+    fs::write(root.path().join("pkg/__init__.py"), "").unwrap();
+    fs::write(root.path().join("pkg/plugins.py"), plugins).unwrap();
+    fs::write(
+        root.path().join("utility.py"),
+        "from functools import cache as remember\n",
+    )
+    .unwrap();
+    if let Some(consumer) = consumer {
+        fs::write(root.path().join("pkg/start.py"), consumer).unwrap();
+    }
+    root
+}
+
+fn callback_registry_event(report: &Value, symbol: &str, event: &str) -> bool {
+    report["dead_code_evidence"]["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| {
+            row["qualified_name"] == symbol
+                && row["evidence"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|edge| edge["kind"] == event && edge["certainty"] == "certain")
+        })
+}
+
+#[test]
+fn registration_and_invocation_are_separate_for_bound_registry_decorators() {
+    let launch = "from pkg.plugins import upgrade as run\nrun(None)\n";
+    for (consumer, invoked) in [(Some(launch), true), (None, false)] {
+        let project = callback_project(CALLBACKS, consumer);
+        let (code, report) = scan_project(project.path(), true, &["--workers", "1"]);
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(report["coverage"]["status"], "complete");
+        for name in ["initialize", "refresh", "open_ui", "create_schema"] {
+            let full_name = format!("pkg.plugins.{name}");
+            assert!(
+                callback_registry_event(&report, &full_name, "callback_registry_declaration"),
+                "{report}"
+            );
+            assert_eq!(
+                callback_registry_event(&report, &full_name, "callback_registry_call"),
+                invoked && matches!(name, "initialize" | "refresh"),
+                "{report}"
+            );
+        }
+        let unused: Vec<_> = report["unused_functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["full_name"].as_str())
+            .collect();
+        assert!(unused.contains(&"pkg.plugins.memoized"), "{report}");
+        assert!(unused.contains(&"pkg.plugins.dormant"), "{report}");
+        assert!(!unused.contains(&"pkg.plugins.open_ui"), "{report}");
+        assert!(!unused.contains(&"pkg.plugins.create_schema"), "{report}");
+
+        let cache = tempfile::tempdir().unwrap();
+        let cache_path = cache.path().to_str().unwrap();
+        for warm in [false, true] {
+            let (code, mut cached) = scan_project(
+                project.path(),
+                true,
+                &["--workers", "4", "--cache-dir", cache_path],
+            );
+            assert_eq!(code, 0, "{cached}");
+            let stats = cached.as_object_mut().unwrap().remove("cache").unwrap();
+            if warm {
+                assert_eq!(stats["hits"], report["coverage"]["selected_files"]);
+            } else {
+                assert_eq!(stats["misses"], report["coverage"]["selected_files"]);
+            }
+            assert_eq!(cached, report);
+        }
+    }
+}
+
+#[test]
+fn registry_proof_rejects_mutation_shadowing_and_incompatible_signatures() {
+    let launch = "from pkg.plugins import upgrade\nupgrade(None)\n";
+    for plugins in [
+        format!("{CALLBACKS}\npending.clear()\n"),
+        CALLBACKS.replace("def refresh(db)", "def refresh(db, extra)"),
+        CALLBACKS.replace("@pending.append", "@pending()"),
+        CALLBACKS.replace("    return db\n\n@listen", "    pending.clear()\n\n@listen"),
+    ] {
+        let project = callback_project(&plugins, Some(launch));
+        let (code, report) = scan_project(project.path(), true, &[]);
+        assert_eq!(code, 2, "{report}");
+        assert_eq!(report["coverage"]["status"], "incomplete");
+    }
+
+    let project = callback_project(CALLBACKS, Some(launch));
+    fs::write(
+        project.path().join("sqlite_utils.py"),
+        "class Migrations: pass\n",
+    )
+    .unwrap();
+    let (code, report) = scan_project(project.path(), true, &[]);
+    assert_eq!(code, 2, "{report}");
+    assert!(!callback_registry_event(
+        &report,
+        "pkg.plugins.create_schema",
+        "callback_registry_declaration"
+    ));
+}
