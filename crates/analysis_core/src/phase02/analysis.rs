@@ -101,6 +101,7 @@ enum Value {
     CommandNamespaceGet(ScopeId),
     FrameworkCode(SymbolId),
     Provider(String),
+    WarningPrintReplacement,
     StdlibLogger,
     StdlibLoggerInfo,
     Object(Object, ObjectKind),
@@ -5035,6 +5036,17 @@ impl<'a> Graph<'a> {
                 {
                     Value::Range
                 }
+                Value::WarningPrintReplacement
+                    if self.bounded_warning_print(CallArguments {
+                        scope,
+                        before,
+                        at: expression.at,
+                        positional: arguments,
+                        keywords,
+                    }) =>
+                {
+                    Value::None
+                }
                 Value::Provider(name)
                     if keywords.is_empty()
                         && matches!(
@@ -6522,6 +6534,23 @@ impl<'a> Graph<'a> {
                     return;
                 }
                 let callee = self.call_target_identity(scope, function, before, 0);
+                if matches!(callee, Value::WarningPrintReplacement) {
+                    if !self.bounded_warning_print(CallArguments {
+                        scope,
+                        before,
+                        at: expr.at,
+                        positional: arguments,
+                        keywords,
+                    }) {
+                        self.scope_issue(
+                            scope,
+                            expr.at,
+                            "unresolved_call",
+                            "replacing warnings.warn with print can invoke custom formatting or output",
+                        );
+                    }
+                    return;
+                }
                 if self.record_logging_call(
                     &callee,
                     CallArguments {

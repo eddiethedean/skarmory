@@ -6,6 +6,20 @@ pub(super) const WARNING_CATEGORIES: &[&str] = &[
     "FutureWarning",
 ];
 
+pub(super) const WARNING_DISPATCH_MEMBERS: &[&str] = &[
+    "warn",
+    "WarningMessage",
+    "showwarning",
+    "_showwarning_orig",
+    "_showwarnmsg",
+    "_showwarnmsg_impl",
+    "formatwarning",
+    "_formatwarning_orig",
+    "_formatwarnmsg",
+    "_formatwarnmsg_impl",
+    "sys",
+];
+
 impl Graph<'_> {
     fn deprecation_import(&self, scope: ScopeId, name: &str, at: Location) -> Option<&Import> {
         let LexicalBinding::Found(id) = self.lexical_binding(scope, name, at, true) else {
@@ -108,17 +122,57 @@ impl Graph<'_> {
         else {
             return false;
         };
+        let access = (scope, expression.at);
         if !matches!(message.kind, ExpressionKind::Text(_))
             || stacklevel.is_some_and(
                 |value| !matches!(value.kind, ExpressionKind::Scalar(Some(level)) if level > 0),
             )
             || !self.deprecation_provider(scope, function, at, "warnings", "warn")
-            || self
-                .module_member_write("warnings", "showwarning", (scope, at))
-                .is_some()
+            || WARNING_DISPATCH_MEMBERS.iter().any(|member| {
+                self.module_member_write("warnings", member, access)
+                    .is_some()
+            })
+            || [
+                ("sys", "stderr"),
+                ("sys.stderr", "write"),
+                ("linecache", "getline"),
+            ]
+            .into_iter()
+            .any(|(module, member)| self.module_member_write(module, member, access).is_some())
+            || self.modules.contains_key("linecache")
         {
             return false;
         }
+        self.builtin_warning_category(scope, category, at)
+    }
+
+    pub(super) fn bounded_warning_print(&self, call: CallArguments<'_>) -> bool {
+        // The original warning is replaced by print. Custom streams and
+        // objects can invoke user code even when the replacement is genuine.
+        call.keywords.is_empty()
+            && self
+                .module_member_write("sys", "stdout", (call.scope, call.at))
+                .is_none()
+            && self
+                .module_member_write("sys.stdout", "write", (call.scope, call.at))
+                .is_none()
+            && call.positional.iter().all(|argument| {
+                matches!(
+                    argument.kind,
+                    ExpressionKind::None
+                        | ExpressionKind::Bool(_)
+                        | ExpressionKind::Scalar(_)
+                        | ExpressionKind::Text(_)
+                ) || self.builtin_warning_category(call.scope, argument, call.before)
+            })
+    }
+
+    fn builtin_warning_category(
+        &self,
+        scope: ScopeId,
+        category: &Expression,
+        at: Location,
+    ) -> bool {
         let file = self.scopes[scope].file;
         WARNING_CATEGORIES.iter().any(|name| {
             (matches!(&category.kind, ExpressionKind::Name(spelling) if spelling == name)

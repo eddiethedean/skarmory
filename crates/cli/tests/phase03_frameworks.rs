@@ -674,6 +674,119 @@ fn deprecation_provider_mutations_require_coverage_diagnostics() {
     );
 }
 
+#[test]
+fn warning_dispatch_requires_unmodified_output_hooks() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let app = root.join("app.py");
+    let source = concat!(
+        "import warnings\n",
+        "def emit(*args): return 'warning delivered'\n",
+        "# sink\n",
+        "warnings.warn('message', FutureWarning)\n",
+    );
+    fs::write(
+        &app,
+        source.replace("# sink", "setattr(warnings, 'unrelated', emit)"),
+    )
+    .unwrap();
+    let report = scan(root);
+    assert_eq!(findings(&report, "unused_functions"), ["app.emit"]);
+    assert_provider_cache_equivalence(root, cache.path(), &report, 0);
+
+    for sink in ["_showwarnmsg", "_showwarnmsg_impl", "formatwarning"] {
+        fs::write(
+            &app,
+            source.replace("# sink", &format!("setattr(warnings, '{sink}', emit)")),
+        )
+        .unwrap();
+        assert_unresolved_provider_mutation(root, cache.path(), &["app.emit"], "unresolved_call");
+    }
+
+    fs::write(
+        &app,
+        concat!(
+            "import sys\nimport warnings\n",
+            "class Sink:\n",
+            "    def write(self, message): return None\n",
+            "    def flush(self): return None\n",
+            "setattr(sys, 'stderr', Sink())\n",
+            "warnings.warn('message', FutureWarning)\n",
+        ),
+    )
+    .unwrap();
+    assert_unresolved_provider_mutation(root, cache.path(), &["app.Sink.write"], "unresolved_call");
+
+    for (provider, member) in [("sys.stderr", "write"), ("linecache", "getline")] {
+        fs::write(
+            &app,
+            format!(
+                "import sys\nimport linecache\n{}",
+                source.replace("# sink", &format!("setattr({provider}, '{member}', emit)")),
+            ),
+        )
+        .unwrap();
+        assert_unresolved_provider_mutation(root, cache.path(), &["app.emit"], "unresolved_call");
+    }
+
+    fs::write(root.join("linecache.py"), "def getline(*args): return ''\n").unwrap();
+    fs::write(&app, source).unwrap();
+    assert_unresolved_provider_mutation(
+        root,
+        cache.path(),
+        &["linecache.getline"],
+        "unresolved_call",
+    );
+}
+
+#[test]
+fn warning_print_replacement_requires_bounded_arguments_and_output() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let app = root.join("app.py");
+    let replacement =
+        "import warnings\nwarnings.warn = print\nfrom warnings import warn as output\n";
+    fs::write(
+        &app,
+        format!("{replacement}def current(): output('message', FutureWarning)\ncurrent()\n"),
+    )
+    .unwrap();
+    let report = scan(root);
+    assert!(findings(&report, "unused_functions").is_empty(), "{report}");
+    assert_provider_cache_equivalence(root, cache.path(), &report, 0);
+
+    let stream = "class Sink:\n    def write(self, message): return None\n    def flush(self): return None\n";
+    for (source, target) in [
+        (
+            format!("{replacement}{stream}output('message', file=Sink())\n"),
+            "app.Sink.write",
+        ),
+        (
+            format!(
+                "{replacement}class Message:\n    def __str__(self): return format_message()\ndef format_message(): return 'message'\noutput(Message())\n"
+            ),
+            "app.format_message",
+        ),
+        (
+            format!(
+                "{replacement}import sys\n{stream}setattr(sys, 'stdout', Sink())\noutput('message')\n"
+            ),
+            "app.Sink.write",
+        ),
+        (
+            format!(
+                "{replacement}import sys\ndef emit(value): return None\nsetattr(sys.stdout, 'write', emit)\noutput('message')\n"
+            ),
+            "app.emit",
+        ),
+    ] {
+        fs::write(&app, source).unwrap();
+        assert_unresolved_provider_mutation(root, cache.path(), &[target], "unresolved_call");
+    }
+}
+
 fn assert_unresolved_provider_mutation(
     root: &Path,
     cache: &Path,

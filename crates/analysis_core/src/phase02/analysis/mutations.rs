@@ -84,10 +84,13 @@ pub(super) const JSON_ENCODER_GLOBALS: &[&str] = &[
 fn proof_provider_members() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
     const MODULE_MEMBERS: &[(&str, &[&str])] = &[
         ("typing", &["cast", "Any"]),
-        ("sys", &["platform"]),
-        ("builtins", &["open", "str"]),
+        ("sys", &["platform", "stdout", "stderr"]),
+        ("sys.stdout", &["write"]),
+        ("sys.stderr", &["write"]),
+        ("linecache", &["getline"]),
+        ("builtins", &["open", "str", "print"]),
         ("builtins", deprecation::WARNING_CATEGORIES),
-        ("warnings", &["warn", "showwarning"]),
+        ("warnings", deprecation::WARNING_DISPATCH_MEMBERS),
         ("typing_extensions", &["deprecated"]),
         (
             "json",
@@ -1387,8 +1390,11 @@ impl<'a> Graph<'a> {
                 if module == "warnings" && member == "warn" && !conditional =>
             {
                 let replacement = self.probe_identity(file, value, at);
-                matches!(&replacement, Value::Provider(name) if name == "builtins.print")
-                    .then_some(replacement)
+                (matches!(replacement, Value::Provider(name) if name == "builtins.print")
+                    && self
+                        .module_member_write("builtins", "print", (file, at))
+                        .is_none())
+                .then_some(Value::WarningPrintReplacement)
             }
             _ => None,
         };
