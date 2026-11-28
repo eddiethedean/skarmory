@@ -21,7 +21,9 @@ impl Graph<'_> {
             && self.module_member_write("typing", "_caller", access).is_none()
             && self.module_member_write("typing", "sys", access).is_none()
             && self.imported_module_write("sys", access).is_none()
-            && self.module_member_write("sys", "_getframe", access).is_none()
+            && ["sys", "typing.sys"].into_iter().all(|module| {
+                self.module_member_write(module, "_getframe", access).is_none()
+            })
     }
 
     pub(super) fn bounded_generic_alias(

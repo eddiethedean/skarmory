@@ -19564,6 +19564,13 @@ def use(value: Literal["Parameter"] = None):
                 "def capture():\n    print('instrumented caller')\n    return 'app'\n",
                 "setattr(typing, '_caller', capture)\nT = typing.TypeVar('T')\n",
             ),
+            concat!(
+                "import typing\n",
+                "class CapturedFrame:\n    f_globals = {'__name__': 'app'}\n",
+                "def capture(depth):\n    print('instrumented frame')\n    return CapturedFrame()\n",
+                "original = typing.sys._getframe\nsetattr(typing.sys, '_getframe', capture)\n",
+                "T = typing.TypeVar('T')\nsetattr(typing.sys, '_getframe', original)\n",
+            ),
         ] {
             let report = run(instrumented);
             let declaration_line = instrumented

@@ -117,6 +117,7 @@ fn proof_provider_members() -> impl Iterator<Item = (&'static str, &'static [&'s
             "typing.Generic",
             &["__class_getitem__", "__init_subclass__"],
         ),
+        ("typing.sys", &["_getframe"]),
         ("typing.Protocol", &["__init_subclass__"]),
         ("time", &["time"]),
         ("time", mock_import_patch::MODULE_LOOKUP_MEMBERS),
