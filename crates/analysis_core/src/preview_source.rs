@@ -45,6 +45,7 @@ pub(super) struct Project {
     ambiguous: BTreeSet<usize>,
     include_javascript: bool,
     selected_package: bool,
+    package_reference_roots: Vec<PathBuf>,
 }
 
 pub(super) struct SourceFile {
@@ -161,6 +162,7 @@ pub(super) fn discover_sources(
         ambiguous: BTreeSet::new(),
         include_javascript,
         selected_package: false,
+        package_reference_roots: Vec::new(),
     };
     let path = normalized(path);
     let (input, metadata) = match checked_path(&path) {
@@ -320,9 +322,9 @@ pub(super) fn discover_sources(
 
 impl Project {
     fn infer_python_source_roots(&mut self) {
-        // Keep the established src layout. Infer other conventional roots
-        // only when they contain a selected package and do not alias a
-        // module or package that an earlier root already supplies.
+        // Keep the established src layout. A conventional lib or python
+        // directory can supply package references within its own boundary,
+        // while its files keep their existing project-qualified identities.
         let mut roots = Vec::new();
         for name in CONVENTIONAL_PYTHON_ROOTS {
             let directory = self.base.join(name);
@@ -352,7 +354,10 @@ impl Project {
             {
                 continue;
             }
-            roots.push(directory);
+            if *name == "src" {
+                roots.push(directory.clone());
+            }
+            self.package_reference_roots.push(PathBuf::from(name));
         }
         roots.append(&mut self.search);
         self.import_roots = roots.iter().map(|root| self.label(root)).collect();
@@ -361,10 +366,18 @@ impl Project {
 
     pub(super) fn package_reference_boundary(&self, path: &str) -> bool {
         self.selected_package
-            || self.import_roots.iter().any(|root| {
-                CONVENTIONAL_PYTHON_ROOTS.contains(&root.as_str())
-                    && Path::new(path).starts_with(root)
-            })
+            || self
+                .package_reference_roots
+                .iter()
+                .any(|root| Path::new(path).starts_with(root))
+    }
+
+    pub(super) fn selected_package_prefix(&self) -> Option<&str> {
+        if self.selected_package {
+            self.base.file_name()?.to_str()
+        } else {
+            None
+        }
     }
 
     fn entry_path(&mut self, input: Option<&PathBuf>, entry: FileEntry<'_>) -> Option<PathBuf> {

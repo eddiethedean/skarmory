@@ -347,20 +347,22 @@ fn phase03_selected_packages_resolve_bounded_sibling_calls() {
             .map(|item| item["full_name"].as_str().unwrap())
             .collect();
         unused.sort_unstable();
-        if container.is_empty() {
-            assert_eq!(
-                unused,
-                ["pkg.consumer.run", "pkg.payload.unused"],
-                "{report}"
-            );
-        } else {
-            assert_eq!(
-                unused,
-                ["outside.outside", "pkg.consumer.run", "pkg.payload.unused"],
-                "{report}"
-            );
+        let prefix = match container {
+            "lib/" => "lib.pkg",
+            "python/" => "python.pkg",
+            _ => "pkg",
+        };
+        let mut expected = vec![
+            format!("{prefix}.consumer.run"),
+            format!("{prefix}.payload.unused"),
+        ];
+        if !container.is_empty() {
+            expected.push("outside.outside".into());
         }
-        for name in ["pkg.api.action", "pkg.payload.action", "pkg.payload.side"] {
+        expected.sort_unstable();
+        assert_eq!(unused, expected, "{report}");
+        for member in ["api.action", "payload.action", "payload.side"] {
+            let name = format!("{prefix}.{member}");
             assert!(
                 report["dead_code_evidence"]["symbols"]
                     .as_array()
@@ -435,11 +437,7 @@ fn phase03_inferred_source_roots_preserve_unrelated_and_competing_packages() {
             "{report}"
         );
         if let Some(sibling) = sibling {
-            let expected = if sibling == "pkg" {
-                "lib.pkg.member.member"
-            } else {
-                "unrelated.member.member"
-            };
+            let expected = format!("lib.{sibling}.member.member");
             assert!(
                 items(&report, "unused_functions")
                     .iter()
@@ -447,6 +445,127 @@ fn phase03_inferred_source_roots_preserve_unrelated_and_competing_packages() {
                 "{report}"
             );
         }
+    }
+}
+
+#[test]
+fn phase03_preserves_existing_import_and_entrypoint_names_in_package_layouts() {
+    for directory in ["lib", "python"] {
+        let root = project(&[
+            (&format!("{directory}/pkg/__init__.py"), ""),
+            (
+                &format!("{directory}/pkg/worker.py"),
+                "def work(): return 1\ndef callback(): return 2\ndef stale(): return 3\n",
+            ),
+            (
+                "app.py",
+                &format!("from {directory}.pkg.worker import work\nprint(work())\n"),
+            ),
+            (
+                "pyproject.toml",
+                &format!(
+                    "[[tool.skylos.dead_code.entrypoints]]\nfull_name = '{directory}.pkg.worker.callback'\n"
+                ),
+            ),
+        ]);
+        let report = scan(root.path(), &["--json", "--confidence", "0"], 0);
+        assert_eq!(names(&report, "unused_functions"), ["stale"], "{report}");
+        for (function, kind) in [
+            ("work", "direct_call"),
+            ("callback", "configured_entrypoint"),
+        ] {
+            let full_name = format!("{directory}.pkg.worker.{function}");
+            assert!(
+                items(&report["dead_code_evidence"], "symbols")
+                    .iter()
+                    .any(|row| {
+                        row["qualified_name"] == full_name
+                            && items(row, "evidence")
+                                .iter()
+                                .any(|edge| edge["kind"] == kind)
+                    }),
+                "{report}"
+            );
+        }
+    }
+
+    let root = project(&[
+        ("pkg/__init__.py", ""),
+        (
+            "pkg/worker.py",
+            "def work(): return 1\ndef callback(): return 2\ndef stale(): return 3\n",
+        ),
+        ("pkg/app.py", "from worker import work\nprint(work())\n"),
+        (
+            "pyproject.toml",
+            "[[tool.skylos.dead_code.entrypoints]]\nmodule = 'worker'\nfull_name = 'worker.callback'\n",
+        ),
+    ]);
+    let report = scan(
+        &root.path().join("pkg"),
+        &["--json", "--confidence", "0"],
+        0,
+    );
+    assert_eq!(names(&report, "unused_functions"), ["stale"], "{report}");
+}
+
+#[test]
+fn phase03_package_call_references_require_a_caller_outside_a_dormant_cycle() {
+    let root = project(&[
+        ("pkg/__init__.py", ""),
+        (
+            "pkg/a.py",
+            "def alpha():\n    from .b import beta\n    return beta()\n",
+        ),
+        (
+            "pkg/b.py",
+            "def beta():\n    from .a import alpha\n    return alpha()\n",
+        ),
+        ("pkg/consumer.py", "def stale(): return 3\n"),
+    ]);
+    let package = root.path().join("pkg");
+    let flags = ["--json", "--confidence", "0"];
+    let closed = scan(&package, &flags, 0);
+    assert_eq!(
+        names(&closed, "unused_functions"),
+        ["alpha", "beta", "stale"],
+        "{closed}"
+    );
+    assert!(
+        !items(&closed["dead_code_evidence"], "symbols")
+            .iter()
+            .any(|row| {
+                items(row, "evidence")
+                    .iter()
+                    .any(|edge| edge["kind"] == "package_call_reference")
+            }),
+        "{closed}"
+    );
+
+    fs::write(
+        package.join("consumer.py"),
+        "from .a import alpha\ndef use(): return alpha()\n",
+    )
+    .unwrap();
+    let referenced = scan(&package, &flags, 0);
+    assert_eq!(
+        names(&referenced, "unused_functions"),
+        ["use"],
+        "{referenced}"
+    );
+    for target in ["pkg.a.alpha", "pkg.b.beta"] {
+        assert!(
+            items(&referenced["dead_code_evidence"], "symbols")
+                .iter()
+                .any(|row| {
+                    row["qualified_name"] == target
+                        && items(row, "evidence").iter().any(|edge| {
+                            edge["kind"] == "package_call_reference"
+                                && edge["certainty"] == "possible"
+                        })
+                }),
+            "{referenced}"
+        );
     }
 }
 

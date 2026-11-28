@@ -1735,17 +1735,33 @@ impl<'a> Graph<'a> {
     ) -> Cow<'b, str> {
         if import.exposes_top_level {
             let top = import.module.split('.').next().unwrap_or(&import.module);
-            self.nested_packages.resolve(file, top)
+            self.absolute_import_module(file, top)
         } else {
             Cow::Borrowed(module)
         }
     }
 
+    fn absolute_import_module<'b>(&self, file: ScopeId, module: &'b str) -> Cow<'b, str> {
+        let resolved = self.nested_packages.resolve(file, module);
+        if self.modules.contains_key(resolved.as_ref()) {
+            return resolved;
+        }
+        if let Some(package) = self
+            .discovery
+            .and_then(|project| project.selected_package_prefix())
+        {
+            let qualified = format!("{package}.{module}");
+            if self.modules.contains_key(qualified.as_str()) {
+                return Cow::Owned(qualified);
+            }
+        }
+        resolved
+    }
+
     fn import_module(&self, file: usize, import: &Import) -> Option<String> {
         if import.level == 0 {
             return Some(
-                self.nested_packages
-                    .resolve(file, &import.module)
+                self.absolute_import_module(file, &import.module)
                     .into_owned(),
             );
         }
@@ -11718,7 +11734,7 @@ impl<'a> Graph<'a> {
             let method = self.phase03
                 && !self.is_class(id)
                 && parent.is_some_and(|parent| self.is_class(parent));
-            let mut qualifiers = vec![(
+            let mut qualifiers: Vec<(String, String)> = vec![(
                 "type".into(),
                 if self.is_class(id) {
                     "class"
@@ -11781,6 +11797,40 @@ impl<'a> Graph<'a> {
                     }
                 }
             }
+            let legacy_module = self
+                .discovery
+                .and_then(|project| project.selected_package_prefix())
+                .and_then(|package| {
+                    let suffix = file.module.strip_prefix(package)?;
+                    if suffix.is_empty() {
+                        Some("__init__")
+                    } else {
+                        suffix.strip_prefix('.')
+                    }
+                });
+            let legacy_qualifiers = legacy_module.map(|module| {
+                let names = |value: &str| {
+                    value
+                        .strip_prefix(file.module.as_str())
+                        .map(|suffix| format!("{module}{suffix}"))
+                };
+                let qualifiers = qualifiers
+                    .iter()
+                    .map(|(key, value)| {
+                        let alias = match key.as_str() {
+                            "parent_module" => Some(module.to_owned()),
+                            "parent_full_name" => names(value),
+                            _ => None,
+                        };
+                        (key.clone(), alias.unwrap_or_else(|| value.clone()))
+                    })
+                    .collect::<Vec<_>>();
+                (
+                    module,
+                    names(&full_name).expect("definition is qualified by its module"),
+                    qualifiers,
+                )
+            });
             if entrypoints.iter().any(|selector| {
                 selector.matches(
                     &file.path,
@@ -11789,7 +11839,18 @@ impl<'a> Graph<'a> {
                     &full_name,
                     &qualifiers,
                     self.phase03,
-                )
+                ) || legacy_qualifiers
+                    .as_ref()
+                    .is_some_and(|(module, full_name, qualifiers)| {
+                        selector.matches(
+                            &file.path,
+                            module,
+                            &definition.name.text,
+                            full_name,
+                            qualifiers,
+                            self.phase03,
+                        )
+                    })
             }) {
                 roots.push(Edge {
                     target: id,
@@ -12431,51 +12492,74 @@ impl<'a> Graph<'a> {
         let Some(discovery) = self.discovery.filter(|_| self.phase03) else {
             return BTreeSet::new();
         };
-        let mut retained = BTreeSet::new();
+        let packages: Vec<_> = self
+            .files
+            .iter()
+            .map(|file| {
+                if !discovery.package_reference_boundary(&file.path) {
+                    return None;
+                }
+                file.module.match_indices('.').find_map(|(end, _)| {
+                    self.modules
+                        .get(&file.module[..end])
+                        .copied()
+                        .filter(|&root| self.files[root].is_package)
+                })
+            })
+            .collect();
+        let mut calls: BTreeMap<SymbolId, Vec<SymbolId>> = BTreeMap::new();
         for (scope, row) in self.scopes.iter().enumerate() {
             if reach.scopes.contains(&scope) || row.parent != Some(row.file) {
                 continue;
             }
-            let file = &self.files[row.file];
-            let Some((package, _)) = file.module.split_once('.') else {
+            let Some(package) = packages[row.file] else {
                 continue;
             };
-            if !discovery.package_reference_boundary(&file.path)
-                || !self
-                    .modules
-                    .get(package)
-                    .is_some_and(|&root| self.files[root].is_package)
-            {
+            let Some(caller) = row.owner.filter(|&id| self.plain_package_function(id)) else {
                 continue;
-            }
-            if !row.owner.is_some_and(|id| {
-                matches!(self.symbols[id].binding, Binding::Definition(def, _)
-                    if def.kind == DefinitionKind::Function && def.decorators.is_empty())
-            }) {
-                continue;
-            }
-            retained.extend(row.edges.iter().filter_map(|edge| {
-                if edge.kind != "direct_call"
-                    || edge.certainty != "certain"
-                    || reach.symbols.contains(&edge.target)
-                {
-                    return None;
-                }
+            };
+            for edge in &row.edges {
                 let target = &self.symbols[edge.target];
-                let destination = &self.files[self.scopes[target.scope].file];
-                (target.scope < self.files.len()
-                    && target.scope != row.file
-                    && destination
-                        .module
-                        .split_once('.')
-                        .is_some_and(|(root, _)| root == package)
-                    && discovery.package_reference_boundary(&destination.path)
-                    && matches!(target.binding, Binding::Definition(def, _)
-                        if def.kind == DefinitionKind::Function && def.decorators.is_empty()))
-                .then_some(edge.target)
-            }));
+                if edge.kind == "direct_call"
+                    && edge.certainty == "certain"
+                    && !reach.symbols.contains(&edge.target)
+                    && target.scope < self.files.len()
+                    && packages[target.scope] == Some(package)
+                    && self.plain_package_function(edge.target)
+                {
+                    calls.entry(caller).or_default().push(edge.target);
+                }
+            }
+        }
+
+        // A closed cycle of dormant callers has no independent reference.
+        // Follow chains from callers outside such cycles. Same-file edges
+        // participate in the traversal, but only sibling calls retain a declaration.
+        let called: BTreeSet<_> = calls.values().flatten().copied().collect();
+        let mut pending: Vec<_> = calls
+            .keys()
+            .copied()
+            .filter(|caller| !called.contains(caller))
+            .collect();
+        let mut visited = BTreeSet::new();
+        let mut retained = BTreeSet::new();
+        while let Some(caller) = pending.pop() {
+            if !visited.insert(caller) {
+                continue;
+            }
+            for &target in calls.get(&caller).into_iter().flatten() {
+                if self.symbols[caller].scope != self.symbols[target].scope {
+                    retained.insert(target);
+                }
+                pending.push(target);
+            }
         }
         retained
+    }
+
+    fn plain_package_function(&self, id: SymbolId) -> bool {
+        matches!(self.symbols[id].binding, Binding::Definition(def, _)
+            if def.kind == DefinitionKind::Function && def.decorators.is_empty())
     }
 
     fn finish(

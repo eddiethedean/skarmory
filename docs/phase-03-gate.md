@@ -426,8 +426,10 @@ unusable legacy fields in a discovered `pyproject.toml` and still reports
 the unused function. Its independent danger-rule assertion stays outside
 Phase 0.3. Selected package directories preserve their package-qualified module
 names. Bounded sibling calls supply reference evidence when the package is
-scanned directly or under a conventional Python source root. Inferred roots
-preserve existing module identities when the same name occurs elsewhere.
+scanned directly or under a conventional Python source directory. A closed
+cycle of dormant callers supplies no independent reference. Conventional
+`lib` and `python` directories keep their project-qualified names and resolve
+short package imports within their own source boundary.
 
 The frontend folds consecutive literal additions to a fresh `__all__` list
 into the declared export list. This covers list `+=` with a literal list or
