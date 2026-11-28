@@ -52,9 +52,9 @@ disabled = "Block the optional skylos_fast import before importing Skylos."
 enabled = "Load the source-built skylos_fast module and require successful native discovery."
 
 [phase03_reference]
-git_revision = "fc454fd537b83ccb5ceedbdc1a0fba86552e0729"
+git_revision = "14696c5f2b1db292b3531e48963448cfd99a64c1"
 patch = "skylos-5.7.0-phase03-fixtures.patch"
-patch_sha256 = "b8da35ec9f198b31ec1b99a73a322dd02703d8f95e863877a7c76669ce110fc6"
+patch_sha256 = "143c6df3e08b66e288d0690a093c0b8be34e30e5d53eeb456abb79bab49a1fd4"
 fixture_license = "skylos-5.7.0-LICENSE.txt"
 
 [[phase03_reference.inline_corrections]]
@@ -89,12 +89,12 @@ runtime = "CPython 3.11 imports the local external provider. Normal and optimize
 [[phase03_reference.fixture_setup_corrections]]
 path = "test/test_method_reachability.py"
 lines = [191, 192, 193, 252, 253, 254, 255]
-runtime = "CPython 3.11 imports the same chooser used by the closure safety fixtures. Normal and optimized interpreter runs exercise NorthernCodec and SouthernCodec for each original branch expression. CPython publishes the exact PacketWorker instance or bound method to the source-owned public registry."
+runtime = "CPython 3.11 imports the same chooser used by the closure safety fixtures. Normal and optimized interpreter runs exercise NorthernCodec and SouthernCodec for each original branch expression. CPython publishes the exact PacketWorker instance or bound method to the source-owned public registry. The metaclass records the actual class namespace before delegating to type.__new__. CPython retains the exact functions in the public list and constructs the class instance."
 
 [[phase03_reference.fixture_setup_corrections]]
 path = "test/test_method_reachability_safety.py"
 lines = [183, 184, 370, 371, 372, 373, 374, 375, 376, 398, 399, 400, 467, 468]
-runtime = "CPython 3.11 invokes Local.accept during module initialization and Remote.accept through the supplied atexit.register re-export at normal shutdown. A forced exit skips the registered callback. CPython publishes the exact Worker values or class to the public registry, including eager consumption of the generator. Normal and optimized runs select opposite arms of the conditional argument. A source-backed function installed on the class receives the original instance as its descriptor receiver and publishes that instance."
+runtime = "CPython 3.11 invokes Local.accept during module initialization and Remote.accept through the supplied atexit.register re-export at normal shutdown. A forced exit skips the registered callback. CPython publishes the exact Worker values or class to the public registry, including eager consumption of the generator. Normal and optimized runs select opposite arms of the conditional argument. A source-backed function installed on the class receives the original instance as its descriptor receiver and publishes that instance. A real functools.partial returned by the source descriptor captures the original instance and publishes it through the provider list."
 
 [[phase03_reference.fixture_setup_corrections]]
 path = "test/test_provider_method_precision.py"

@@ -1,7 +1,7 @@
 # Reviewed seed for the pinned dead-code release gate.
 # The complete case inventory and remaining ports are still required.
 schema_version = 1
-reference_revision = "fc454fd537b83ccb5ceedbdc1a0fba86552e0729"
+reference_revision = "14696c5f2b1db292b3531e48963448cfd99a64c1"
 inventory_complete = false
 
 [[variants]]
@@ -19443,12 +19443,10 @@ languages = ["python"]
 source = "test/test_method_reachability_safety.py"
 assertions = ["test/test_method_reachability_safety.py:18", "test/test_method_reachability_safety.py:20"]
 prerequisites = ["test/test_method_reachability_safety.py:14", "installed-sdk", "runtime-trace-disabled", "grep-verification"]
-provenance = "The pinned test/test_method_reachability_safety.py:12-20 helper writes the test's inline worker.py and calls the SDK."
+provenance = "CPython exercises the source-backed descriptor on the original receiver and a genuine functools.partial publishes the exact instance."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-blocker = "The fixture supplies no external.Descriptor provider; creation, class mutation, and dispatch remain unresolved."
 
 [[cases]]
 id = "test/test_method_reachability_safety.py::test_explicit_mangled_method_name_reaches_private_group"
@@ -19925,12 +19923,10 @@ languages = ["python"]
 source = "test/test_method_reachability.py"
 assertions = ["test/test_method_reachability.py:256"]
 prerequisites = ["test/test_method_reachability.py:19", "installed-sdk", "runtime-trace-disabled", "grep-verification"]
-provenance = "The pinned test/test_method_reachability.py:16-24 helpers write the test's inline project and call the SDK."
+provenance = "CPython exercises the source-backed metaclass and registry, which retains the original method identities in the exact class namespace."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-blocker = "The fixture supplies no external.register provider and class construction reports unresolved_metaclass."
 
 [[cases]]
 id = "test/test_method_reachability.py::test_dynamic_class_boundaries_preserve_possible_entry_methods[monkeypatch]"

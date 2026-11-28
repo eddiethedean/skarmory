@@ -1792,12 +1792,12 @@ index 1568224..76f259e 100644
 -
  @pytest.mark.parametrize("confidence", [0, 80])
 diff --git a/test/test_method_reachability.py b/test/test_method_reachability.py
-index 910e69e..19f2e34 100644
+index 910e69e..b63aa5b 100644
 --- a/test/test_method_reachability.py
 +++ b/test/test_method_reachability.py
 @@ -251,6 +251,6 @@ def test_dynamic_class_boundaries_preserve_possible_entry_methods(
  ):
-+    if source.endswith(("register(worker)\n", "register(worker.advance_phase)\n")):
++    if source.endswith(("register(worker)\n", "register(worker.advance_phase)\n")) or "register(namespace)\n" in source:
 +        _write(tmp_path, "external.py", "records = []\ndef register(value): records.append(value)\n")
      _write(tmp_path, "worker.py", source)
 -
@@ -1805,7 +1805,7 @@ index 910e69e..19f2e34 100644
 -
      assert not {f"worker.{name}" for name in protected} & unused
 diff --git a/test/test_method_reachability_safety.py b/test/test_method_reachability_safety.py
-index cb639cb..900514d 100644
+index cb639cb..e5d5189 100644
 --- a/test/test_method_reachability_safety.py
 +++ b/test/test_method_reachability_safety.py
 @@ -369,9 +369,9 @@ def test_receiver_escapes_through_compound_expressions(tmp_path, escape):
@@ -1830,8 +1830,8 @@ index cb639cb..900514d 100644
 -    _assert_live(
 -        tmp_path,
 -        textwrap.dedent(source) + extension,
-+    if extension.startswith("from external import invoke\n"):
-+        write_text_no_symlink(tmp_path / "external.py", "records = []\ndef invoke(receiver): records.append(receiver)\n")
++    provider = "records = []\ndef invoke(receiver): records.append(receiver)\n" if extension.startswith("from external import invoke\n") else "records = []\nfrom functools import partial\nclass Descriptor:\n    def __get__(self, receiver, owner):\n        return partial(records.append, receiver)\n"
++    write_text_no_symlink(tmp_path / "external.py", provider)
 +    _assert_live(tmp_path, textwrap.dedent(source) + extension,
          "Worker.start",
 @@ -466,4 +466,4 @@ def test_mangled_namespace_collision_keeps_actual_method_live(tmp_path, source,
