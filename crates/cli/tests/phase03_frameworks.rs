@@ -14908,6 +14908,64 @@ fn assert_provider_cache_equivalence(root: &Path, cache: &Path, report: &Value, 
 }
 
 #[test]
+fn identity_lambda_uses_the_implicit_receiver_on_instance_access() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fs::write(
+        root.join("fallback.py"),
+        "class Fallback:\n    def run(self): return 'fallback'\n",
+    )
+    .unwrap();
+    let source = concat!(
+        "from fallback import Fallback\n",
+        "class Handler:\n",
+        "    choose = lambda value=Fallback(): value\n",
+        "    def run(self): return 'handler'\n",
+    );
+    let handler = "app.Handler.run";
+    let fallback = "fallback.Fallback.run";
+    for (call, target, other) in [
+        ("Handler().choose().run()", handler, fallback),
+        (
+            "choose = Handler().choose\nchoose().run()",
+            handler,
+            fallback,
+        ),
+        ("Handler.choose().run()", fallback, handler),
+        ("Handler.choose(Handler()).run()", handler, fallback),
+    ] {
+        fs::write(root.join("app.py"), format!("{source}{call}\n")).unwrap();
+        let report = scan(root);
+        assert!(
+            provider_call(&report, target, "certain"),
+            "{call}: {report}"
+        );
+        assert!(
+            !provider_call(&report, other, "certain"),
+            "{call}: {report}"
+        );
+        assert_eq!(findings(&report, "unused_functions"), [other], "{call}");
+        assert_provider_cache_equivalence(root, cache.path(), &report, 0);
+    }
+
+    for call in [
+        "Handler().choose(Fallback()).run()",
+        concat!(
+            "def replacement(): return Fallback()\n",
+            "handler = Handler()\n",
+            "setattr(handler, 'choose', replacement)\n",
+            "handler.choose().run()",
+        ),
+    ] {
+        fs::write(root.join("app.py"), format!("{source}{call}\n")).unwrap();
+        let report = scan_with_exit(root, None, None, 2);
+        assert!(!provider_call(&report, handler, "certain"), "{report}");
+        assert!(!provider_call(&report, fallback, "certain"), "{report}");
+    }
+}
+
+#[test]
 fn fresh_source_factory_keeps_proven_calls_separate_from_dormant_ones() {
     let project = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();

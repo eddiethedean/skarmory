@@ -159,6 +159,7 @@ enum Value {
     NullaryConstantFunction,
     IdentityFunction,
     IdentityDefaultFunction(Box<Value>),
+    BoundIdentityFunction(SymbolId),
     IdentityDecoratorFactory,
     EmptyFlaskContextEntry,
     FlaskConfig,
@@ -3533,11 +3534,24 @@ impl<'a> Graph<'a> {
         access: (ScopeId, Location),
         depth: usize,
     ) -> Value {
+        self.member_with_receiver(base, name, access, depth, None)
+    }
+
+    fn member_with_receiver(
+        &mut self,
+        base: Value,
+        name: &str,
+        access: (ScopeId, Location),
+        depth: usize,
+        receiver: Option<&Expression>,
+    ) -> Value {
         match base {
             Value::Alternatives(values) => Value::alternatives(
                 values
                     .into_iter()
-                    .map(|value| self.member(value, name, access, depth + 1))
+                    .map(|value| {
+                        self.member_with_receiver(value, name, access, depth + 1, receiver)
+                    })
                     .collect(),
             ),
             Value::ReceiverParameter(parameter) => {
@@ -3665,6 +3679,25 @@ impl<'a> Graph<'a> {
                         access.1,
                         "unresolved_descriptor",
                         "property access requires a bounded fresh receiver and immediate call",
+                    );
+                    return Value::Unknown;
+                }
+                if matches!(base, Value::Instance(_))
+                    && matches!(member, Value::IdentityDefaultFunction(_))
+                {
+                    // A fresh instance fills the lambda's single parameter.
+                    // An existing instance may shadow the class descriptor.
+                    if receiver.is_some_and(|receiver| {
+                        self.plain_provider_constructor(access.0, receiver, access.1) == Some(class)
+                    }) && self.plain_default_provider(class, access, &BTreeSet::new())
+                    {
+                        return Value::BoundIdentityFunction(class);
+                    }
+                    self.scope_issue(
+                        access.0,
+                        access.1,
+                        "unresolved_descriptor",
+                        "identity lambda binding requires a fresh instance with ordinary attribute lookup",
                     );
                     return Value::Unknown;
                 }
@@ -4669,8 +4702,8 @@ impl<'a> Graph<'a> {
                 }
                 Value::Unknown
             }
-            ExpressionKind::Member(base, name) => {
-                let base = recurse(self, base);
+            ExpressionKind::Member(receiver, name) => {
+                let base = recurse(self, receiver);
                 if let ValueEvaluation::Lazy {
                     execution_scope, ..
                 } = evaluation
@@ -4683,7 +4716,7 @@ impl<'a> Graph<'a> {
                         execution_scope,
                     );
                 }
-                self.member(base, name, (scope, before), depth + 1)
+                self.member_with_receiver(base, name, (scope, before), depth + 1, Some(receiver))
             }
             ExpressionKind::Call {
                 function,
@@ -4861,6 +4894,11 @@ impl<'a> Graph<'a> {
                         && self.bounded_logger_name(scope, before, arguments, keywords) =>
                 {
                     Value::StdlibLogger
+                }
+                Value::BoundIdentityFunction(class)
+                    if arguments.is_empty() && keywords.is_empty() =>
+                {
+                    Value::Instance(class)
                 }
                 Value::IdentityDefaultFunction(default) if keywords.is_empty() => {
                     match arguments.as_slice() {
@@ -6580,6 +6618,8 @@ impl<'a> Graph<'a> {
                         self.report_unmodeled_deferred_value(scope, expr.at, &callee)
                     }
                     Value::IdentityFunction if arguments.len() == 1 && keywords.is_empty() => {}
+                    Value::BoundIdentityFunction(_)
+                        if arguments.is_empty() && keywords.is_empty() => {}
                     Value::IdentityDefaultFunction(_)
                         if arguments.len() <= 1 && keywords.is_empty() => {}
                     Value::DjangoFormValidation(Some(class)) => self.record_django_form_validation(
@@ -7648,9 +7688,9 @@ impl<'a> Graph<'a> {
                     self.activate_callback(scope, target, "awaited_coroutine", expr.at);
                 }
             }
-            ExpressionKind::Member(base, name) => {
-                self.walk(scope, base, before);
-                let base = self.identity(scope, base, before, 1);
+            ExpressionKind::Member(receiver, name) => {
+                self.walk(scope, receiver, before);
+                let base = self.identity(scope, receiver, before, 1);
                 let value = if let Value::Module(file) = base
                     && self
                         .module_member_write(&self.files[file].module, name, (scope, before))
@@ -7665,7 +7705,7 @@ impl<'a> Graph<'a> {
                     self.read.insert(hook);
                     self.execute_lazy_branch(scope, &branch)
                 } else {
-                    self.member(base, name, (scope, before), 1)
+                    self.member_with_receiver(base, name, (scope, before), 1, Some(receiver))
                 };
                 if let Value::CeleryBackend(object) = value {
                     self.record_celery_backend_read(object, scope, expr.at);
