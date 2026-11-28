@@ -487,6 +487,7 @@ struct DirectArguments {
     caller: ScopeId,
     at: Location,
     implicit_receiver: bool,
+    bound_class: Option<SymbolId>,
     values: BTreeMap<String, Value>,
     forwarded: BTreeMap<String, SymbolId>,
     fresh_provider: Option<source_provider_calls::FreshProviderArgument>,
@@ -8332,6 +8333,11 @@ impl<'a> Graph<'a> {
                     at,
                     implicit_receiver: invocation.implicit_descriptor_receiver
                         || matches!(invocation.receiver, Receiver::Bound(_)),
+                    bound_class: if let Receiver::Bound(class) = invocation.receiver {
+                        Some(class)
+                    } else {
+                        None
+                    },
                     values,
                     forwarded,
                     fresh_provider,
@@ -8509,6 +8515,7 @@ impl<'a> Graph<'a> {
                     caller: scope,
                     at,
                     implicit_receiver: false,
+                    bound_class: None,
                     values,
                     forwarded: BTreeMap::new(),
                     fresh_provider: None,

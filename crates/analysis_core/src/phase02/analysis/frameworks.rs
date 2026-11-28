@@ -2048,6 +2048,7 @@ impl Graph<'_> {
                 caller: call.scope,
                 at: call.at,
                 implicit_receiver: false,
+                bound_class: None,
                 values,
                 forwarded: BTreeMap::new(),
                 fresh_provider: None,

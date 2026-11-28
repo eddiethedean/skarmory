@@ -466,6 +466,7 @@ impl<'a> Graph<'a> {
                         call.at,
                         call.conditional,
                         receiver.filter(|_| bound),
+                        call.bound_class,
                     )
                 })
                 .collect();
@@ -478,32 +479,43 @@ impl<'a> Graph<'a> {
                 .range((owner, "", "")..)
                 .take_while(|&&(target, _, _)| target == owner)
                 .any(|&(_, kind, _)| !matches!(kind, "direct_call" | "type_reference"));
-            for (caller, at, conditional, input) in calls {
-                if site.bound_wrapper {
-                    let class = self.scopes[self.symbols[owner].scope]
-                        .owner
-                        .expect("bound source provider wrapper is a method");
-                    if !self.plain_default_provider(class, (caller, at), &invalidated) {
-                        complete = false;
-                        continue;
-                    }
+            for (caller, at, conditional, input, bound_class) in calls {
+                let access = (caller, at);
+                if site.bound_wrapper
+                    && !bound_class.is_some_and(|class| {
+                        self.plain_default_provider(class, access, &invalidated)
+                            && self
+                                .class_member_at(class, "__del__", 0, Some(access))
+                                .is_none()
+                    })
+                {
+                    complete = false;
+                    continue;
                 }
                 let Some((target, class)) = input.and_then(|input| {
-                    self.source_provider_target(site, input, (caller, at), &invalidated)
+                    self.source_provider_target(site, input, access, &invalidated)
                 }) else {
                     complete = false;
                     continue;
                 };
-                if self
+                let literal_text_dispatch = site.literal_text_argument
+                    && matches!(self.symbols[target].binding, Binding::Definition(method, _)
+                        if literal_text_method_parameter(method).is_some());
+                let unpacked = self
                     .unpacked_source_provider_calls
-                    .contains(&(caller, position(at)))
+                    .contains(&(caller, position(at)));
+                if (unpacked || site.bound_wrapper && !literal_text_dispatch)
                     && !self.source_provider_returns_scalar(target, &invalidated, 0)
                 {
                     self.scope_issue(
                         caller,
                         at,
                         "unresolved_finalizer",
-                        "the unpacked provider call may return a value with an unmodeled finalizer",
+                        if unpacked {
+                            "the unpacked provider call may return a value with an unmodeled finalizer"
+                        } else {
+                            "the bound provider call may return a value with an unmodeled finalizer"
+                        },
                     );
                 }
                 self.direct.insert(target);
@@ -517,10 +529,7 @@ impl<'a> Graph<'a> {
                     .entry(target)
                     .or_default()
                     .insert(class);
-                let kind = if site.literal_text_argument
-                    && matches!(self.symbols[target].binding, Binding::Definition(method, _)
-                        if literal_text_method_parameter(method).is_some())
-                {
+                let kind = if literal_text_dispatch {
                     LITERAL_TEXT_CALL
                 } else {
                     "direct_call"

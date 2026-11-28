@@ -1408,6 +1408,29 @@ fn bound_source_dispatch_uses_only_receivers_from_live_calls() {
             .any(|issue| issue["kind"] == "unresolved_call"),
         "{report}"
     );
+
+    for (suffix, kind) in [
+        (
+            "class Result:\n    def __del__(self): print('released')\n\
+             class ResultProvider:\n    def handle(self, payload): return Result()\n\
+             processor.dispatch(ResultProvider())\n",
+            "unresolved_finalizer",
+        ),
+        (
+            "class DisposableProcessor(Processor):\n    def __del__(self): print('released')\n\
+             DisposableProcessor().dispatch(Live())\n",
+            "unresolved_call",
+        ),
+    ] {
+        let root = project(&[("service.py", &format!("{source}{suffix}"))]);
+        let report = scan(root.path(), &["--json", "--confidence", "0"], 2);
+        assert!(
+            items(&report["coverage"], "issues")
+                .iter()
+                .any(|issue| issue["kind"] == kind),
+            "{report}"
+        );
+    }
 }
 
 #[test]
