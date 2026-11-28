@@ -614,6 +614,7 @@ def run_framework_corpus_cases(args, cases):
 
 def pytest_worker(args):
     from check_dead_code_gate import matches_reviewed_failure
+    from phase03_replacement import replacement_evidence, sdk_observations
     from phase03_review_assertions import observe_review
 
     _, _, variant, cases = port_cases(args)
@@ -679,6 +680,7 @@ def pytest_worker(args):
             self.provider_runtime_proofs = set()
             self.import_scope_prerequisites = {}
             self.runtime_results = {}
+            self.replacements = {}
 
         @pytest.hookimpl(wrapper=True)
         def pytest_runtest_call(self, item):
@@ -731,7 +733,15 @@ def pytest_worker(args):
                 else:
                     scanned = scan_candidate(args.sdk_python, path, options)
                 report = json.loads(scanned)
-                if review:
+                if "reviewed_replacement" in case:
+                    if key in self.replacements:
+                        pytest.fail("a replacement requires exactly one original candidate scan")
+                    self.replacements[key] = sdk_observations(
+                        key, path, options, report,
+                        lambda project, settings: json.loads(scan_candidate(args.sdk_python, project, settings)),
+                        args.sdk_python,
+                    )
+                elif review:
                     def scan_scope(scope):
                         return json.loads(scan_candidate(args.sdk_python, scope, options))
 
@@ -1074,6 +1084,18 @@ def pytest_worker(args):
             "failed_assertion": capture.failed_assertions.get(key),
             "prerequisites": prerequisites,
         }
+        if args.mode == "candidate" and "reviewed_replacement" in case:
+            row = report[key]
+            row["original_candidate_status"] = outcome
+            row["original_candidate_assertions"] = reached
+            row["candidate_failed_assertion"] = row["failed_assertion"]
+            row["replacement_evidence"] = capture.replacements.get(key)
+            row["assertions"] = replacement_evidence(key, row)
+            row["status"] = "passed" if (
+                key in capture.scans
+                and all(result == "passed" for result in prerequisites.values())
+                and row["assertions"] == case["reviewed_replacement"]["assertions"]
+            ) else "blocked"
         if key == CLICK_CASE and args.mode == "reference" and CLICK_OMITTED in lines:
             report[key]["completed_combined_assertion"] = CLICK_OMITTED
         if key in capture.diagnostic_failures:
@@ -1198,6 +1220,12 @@ def write_receipt(args):
             result["reviewed_runtime"] = candidate["reviewed_runtime"]
             if candidate.get("failed_assertion"):
                 result["candidate_failed_assertion"] = candidate["failed_assertion"]
+        if "reviewed_replacement" in case:
+            for field in (
+                "replacement_evidence", "original_candidate_status",
+                "original_candidate_assertions", "candidate_failed_assertion",
+            ):
+                result[field] = candidate.get(field)
         if case_id == BENCHMARK_CASE:
             result["benchmark"] = {
                 "reference": reference.get("benchmark"),

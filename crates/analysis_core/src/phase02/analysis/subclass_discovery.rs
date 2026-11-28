@@ -439,6 +439,44 @@ impl Graph<'_> {
                     )
                     .at(lookup.at),
                 );
+                self.record_unresolved_subclass_candidates(lookup.base, reach);
+            }
+        }
+    }
+
+    fn record_unresolved_subclass_candidates(&mut self, base: SymbolId, reach: &Reachability) {
+        // An unresolved load cannot prove that a source subclass exists at
+        // the lookup. Record only declarations with a known direct base.
+        let mut retained = 0;
+        for id in 0..self.symbols.len() {
+            let symbol = &self.symbols[id];
+            let Binding::Definition(definition, _) = symbol.binding else {
+                continue;
+            };
+            let scope = symbol.scope;
+            if scope != self.scopes[scope].file
+                || definition.kind != DefinitionKind::Class
+                || reach.symbols.contains(&id)
+                || !definition.bases.iter().any(|expression| {
+                    matches!(self.probe_identity(scope, expression, definition.name.at),
+                        Value::Callable(invocation)
+                            if !invocation.verified && invocation.target == base)
+                })
+            {
+                continue;
+            }
+            self.uncertainties.push(
+                Issue::new(
+                    "unresolved_subclass_candidate",
+                    &self.files[scope].path,
+                    "unresolved module initialization may expose this subclass",
+                )
+                .at(definition.name.at)
+                .with_symbol(definition.name.text.clone(), self.full_name(id)),
+            );
+            retained += 1;
+            if retained == MAX_BINDING_CHAIN {
+                break;
             }
         }
     }

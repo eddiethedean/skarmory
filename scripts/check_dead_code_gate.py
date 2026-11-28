@@ -11,6 +11,13 @@ from collections import Counter
 from pathlib import Path, PurePosixPath
 
 from phase03_reference import BASELINE, phase03_revisions
+from phase03_replacement import (
+    APPROVAL as REPLACEMENT_APPROVAL,
+    TRACKING_ISSUE as REPLACEMENT_TRACKING_ISSUE,
+    contract as replacement_contract,
+    original_prerequisites as replacement_prerequisites,
+    replacement_evidence,
+)
 from phase03_review_assertions import SCOPED_ASSERTIONS, parse_assertion
 
 SCHEMA_VERSION = 1
@@ -258,6 +265,32 @@ def read_inventory(path):
             raise ValueError(f"{case_id}: reference_xfail must name a mapped assertion")
         string_list(case, "prerequisites", unique=True)
         string_list(case, "omitted_assertions", unique=True)
+        replacement_layer = None
+        if "reviewed_replacement" in case:
+            replacement = case["reviewed_replacement"]
+            contract = replacement_contract(case_id)
+            if (
+                contract is None or not isinstance(replacement, dict)
+                or replacement.keys() != {"reason", "approval", "tracking_issue", "assertions"}
+                or milestone != MILESTONE or case["port"] != REVIEW_PORT
+                or {
+                    "blocker", "diagnostic_port", "reference_xfail", "reviewed_exception",
+                    "runtime_review",
+                } & case.keys()
+            ):
+                raise ValueError(f"{case_id}: invalid reviewed replacement contract")
+            replacement_layer, source, frozen, candidate = contract
+            require_string(replacement, "reason")
+            if (
+                case["source"] != source
+                or case["assertions"] != frozen
+                or case["omitted_assertions"]
+                or case["prerequisites"] != replacement_prerequisites(case_id)
+                or replacement["assertions"] != candidate
+                or replacement["approval"] != REPLACEMENT_APPROVAL
+                or replacement["tracking_issue"] != REPLACEMENT_TRACKING_ISSUE
+            ):
+                raise ValueError(f"{case_id}: replacement must preserve frozen assertions and approved controls")
         if case_id == CLICK_CASE and "reviewed_exception" not in case and (
             case["source"] != CLICK_SOURCE or assertions != CLICK_DEAD_CODE_ASSERTIONS
             or case["omitted_assertions"] != [CLICK_COMBINED_ASSERTION]
@@ -280,6 +313,8 @@ def read_inventory(path):
                 raise ValueError(f"{case_id}: unknown variant {variant!r}")
             if "runtime_review" in case and variants[variant]["layer"] != "sdk":
                 raise ValueError(f"{case_id}: reviewed runtime controls require the installed SDK")
+            if replacement_layer is not None and variants[variant]["layer"] != replacement_layer:
+                raise ValueError(f"{case_id}: the reviewed replacement requires the {replacement_layer} layer")
             if (case_id in APPROVED_EXCEPTION_TESTS and "reviewed_exception" in case
                     and variants[variant]["layer"] != "engine"):
                 raise ValueError(f"{case_id}: the approved native control requires an engine artifact")
@@ -346,6 +381,20 @@ def verify_preview_result(result, case):
     reference_assertions = string_list(result, "reference_assertions", unique=True)
     if reference_assertions != required_reference:
         reasons.append("completed reference assertions do not match the inventory")
+    if "reviewed_replacement" in case:
+        original_prerequisites = result.get("prerequisites")
+        if original_prerequisites != dict.fromkeys(case["prerequisites"], "passed"):
+            reasons.append("reviewed replacement did not verify the original prerequisites")
+        expected = case["reviewed_replacement"]["assertions"]
+        if (
+            status != "passed"
+            or string_list(result, "assertions", unique=True) != expected
+            or replacement_evidence(case["id"], result) != expected
+        ):
+            reasons.append("reviewed replacement did not pass the exact assertions and controls")
+        return reasons
+    if "replacement_evidence" in result:
+        reasons.append("unexpected evidence for an unapproved replacement")
     is_exception = "reviewed_exception" in case
     if is_exception and case["id"] in APPROVED_EXCEPTION_TESTS:
         reasons.extend(verify_exception_control(result, case))
@@ -717,6 +766,14 @@ def evaluate(
                 decision["runtime_review"] = case["runtime_review"]
                 decision["original_candidate_status"] = candidate_status
                 decision["original_candidate_failed_assertion"] = result.get("candidate_failed_assertion")
+            if "reviewed_replacement" in case:
+                decision["reviewed_replacement"] = case["reviewed_replacement"]
+                decision["original_reference_status"] = result.get("reference_status")
+                decision["original_reference_assertions"] = result.get("reference_assertions", [])
+                decision["original_candidate_status"] = result.get("original_candidate_status")
+                decision["original_candidate_assertions"] = result.get("original_candidate_assertions", [])
+                decision["original_candidate_failed_assertion"] = result.get("candidate_failed_assertion")
+                decision["replacement_assertions"] = result.get("assertions", [])
             report["cases"].append(decision)
 
     counts = Counter(case["status"] for case in report["cases"] + report["reviewed_exceptions"])

@@ -713,7 +713,7 @@ def replay_click_dead_code(source, fixture, argv, env, trace):
     }
 
 
-def replay_exception_control(key, source, fixture, argv, env):
+def replay_exception_control(key, source, fixture, argv, env, reviewed_replacement=False):
     import pytest
     from skylos.deadcode import fastapi_liveness
 
@@ -749,7 +749,21 @@ def replay_exception_control(key, source, fixture, argv, env):
     outcome = subprocess.run(argv, env={**env, **fixture_env}, capture_output=True,
                              text=True, timeout=60, check=False)
     observations = json.loads(report_path.read_text(encoding="utf-8")) if report_path.is_file() else None
-    return outcome, fixtures, {"exception_control": observations}
+    details = {"exception_control": observations}
+    if reviewed_replacement:
+        report_path.unlink(missing_ok=True)
+        sufficient = subprocess.run(
+            argv, env={**env, **fixture_env, "SKARMORY_PHASE03_FASTAPI_CALL_LIMIT": "100000"},
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        if not passed_exact_test(sufficient, BUDGET_TEST) or not report_path.is_file():
+            raise ValueError("the same fixture did not pass the sufficient-budget native control")
+        details["sufficient_control"] = {
+            "returncode": sufficient.returncode,
+            "stdout": sufficient.stdout,
+            "observation": json.loads(report_path.read_bytes()),
+        }
+    return outcome, fixtures, details
 
 
 def replay_configured_entrypoint(source, fixture, argv, env, trace):
@@ -913,7 +927,9 @@ def engine_case(args, key, case, env, trace=None):
         elif key == ENTRYPOINT_CASE:
             outcome, fixtures, details = replay_configured_entrypoint(source, fixture, argv, env, trace)
         elif key in EXCEPTION_CONTROLS:
-            outcome, fixtures, details = replay_exception_control(key, source, fixture, argv, env)
+            outcome, fixtures, details = replay_exception_control(
+                key, source, fixture, argv, env, "reviewed_replacement" in case,
+            )
         elif key == CASE:
             # Keep the source inputs and the real pytest command from the
             # upstream fixture. Rust generates its own cleanup findings.
@@ -943,7 +959,7 @@ def engine_case(args, key, case, env, trace=None):
     status = "passed" if passed else "failed"
     if key in EXCEPTION_CONTROLS:
         status = "blocked"
-    return {
+    result = {
         "status": status,
         "assertions": assertions if passed and key not in EXCEPTION_CONTROLS else [],
         "prerequisites": {
@@ -960,6 +976,24 @@ def engine_case(args, key, case, env, trace=None):
             "stderr": outcome.stderr,
         },
     }
+    if "reviewed_replacement" in case:
+        from phase03_replacement import replacement_evidence
+
+        native = result["native_test"]
+        result.update(
+            original_candidate_status="blocked",
+            original_candidate_assertions=[],
+            candidate_failed_assertion=None,
+            replacement_evidence={
+                "capped": native["exception_control"],
+                "sufficient": native["sufficient_control"]["observation"],
+            },
+        )
+        result["assertions"] = replacement_evidence(key, result)
+        result["status"] = "passed" if (
+            passed and result["assertions"] == case["reviewed_replacement"]["assertions"]
+        ) else "blocked"
+    return result
 
 
 def main():

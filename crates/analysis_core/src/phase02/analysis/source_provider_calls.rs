@@ -986,6 +986,35 @@ impl<'a> Graph<'a> {
                     )
                     .at(site.at),
                 );
+                if !site.bound_wrapper
+                    && matches!(site.receiver, ProviderReceiver::Argument)
+                    && reach.has_evidence(owner, "public_export")
+                {
+                    // A public caller can supply a module as the receiver. Name
+                    // matches explain an abstention without creating call edges.
+                    let candidates: Vec<_> = (0..self.files.len())
+                        .filter_map(|file| {
+                            let target = self.local(file, site.member, END)?;
+                            (!reach.symbols.contains(&target)
+                                && matches!(self.symbols[target].binding, Binding::Definition(definition, _)
+                                    if matches!(definition.kind, DefinitionKind::Function | DefinitionKind::Coroutine)))
+                            .then_some((file, target))
+                        })
+                        .take(MAX_PROVIDER_CALLS)
+                        .collect();
+                    for (file, target) in candidates {
+                        let symbol = &self.symbols[target];
+                        self.uncertainties.push(
+                            Issue::new(
+                                "unresolved_receiver_candidate",
+                                &self.files[file].path,
+                                "an unresolved public receiver can dispatch to this module member",
+                            )
+                            .at(symbol.name.at)
+                            .with_symbol(symbol.name.text.clone(), self.full_name(target)),
+                        );
+                    }
+                }
             }
         }
     }

@@ -15502,6 +15502,14 @@ mod tests {
             .filter(|row| row.kind == "fastapi_registration" && row.certainty == "certain")
             .map(|row| (&row.file, row.line))
             .collect();
+        let registrations = |kind| {
+            report
+                .evidence
+                .iter()
+                .filter(move |row| row.kind == kind)
+                .map(|row| (&row.full_name, row.certainty))
+                .collect::<BTreeSet<_>>()
+        };
         let result = serde_json::json!({
             "complete": report.issues.is_empty(),
             "incomplete_reason": evidence.limited.then_some("call_event_budget"),
@@ -15510,6 +15518,8 @@ mod tests {
             "roots": roots,
             "callback_parameters": evidence.callback_parameters,
             "injected_parameters": evidence.injected_parameters,
+            "fastapi_registrations": registrations("fastapi_registration"),
+            "flask_registrations": registrations("flask_registration"),
         });
         std::fs::write(output, serde_json::to_vec(&result).unwrap()).unwrap();
     }
