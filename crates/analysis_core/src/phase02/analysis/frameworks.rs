@@ -2077,6 +2077,7 @@ impl Graph<'_> {
                 values,
                 forwarded: BTreeMap::new(),
                 fresh_provider: None,
+                fresh_scalar_receiver: None,
                 verified: false,
                 conditional: certainty != "certain" || self.branch_depth != 0,
                 arguments_bound,

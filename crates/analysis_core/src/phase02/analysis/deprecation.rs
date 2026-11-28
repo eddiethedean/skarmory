@@ -21,7 +21,7 @@ pub(super) const WARNING_DISPATCH_MEMBERS: &[&str] = &[
 ];
 
 impl Graph<'_> {
-    fn deprecation_import(&self, scope: ScopeId, name: &str, at: Location) -> Option<&Import> {
+    fn stable_provider_import(&self, scope: ScopeId, name: &str, at: Location) -> Option<&Import> {
         let LexicalBinding::Found(id) = self.lexical_binding(scope, name, at, true) else {
             return None;
         };
@@ -51,7 +51,7 @@ impl Graph<'_> {
         Some(import)
     }
 
-    fn deprecation_provider(
+    fn stable_imported_member(
         &self,
         scope: ScopeId,
         expression: &Expression,
@@ -72,18 +72,64 @@ impl Graph<'_> {
             return false;
         }
         let (import, from_member) = match &expression.kind {
-            ExpressionKind::Name(name) => (self.deprecation_import(scope, name, at), Some(member)),
+            ExpressionKind::Name(name) => {
+                (self.stable_provider_import(scope, name, at), Some(member))
+            }
             ExpressionKind::Member(base, name) if name == member => {
                 let ExpressionKind::Name(name) = &base.kind else {
                     return false;
                 };
-                (self.deprecation_import(scope, name, at), None)
+                (self.stable_provider_import(scope, name, at), None)
             }
             _ => return false,
         };
         import.is_some_and(|import| {
             import.module == module && import.member.as_deref() == from_member
         })
+    }
+
+    pub(super) fn record_typed_override(
+        &mut self,
+        scope: ScopeId,
+        target: SymbolId,
+        decorator: &Expression,
+        at: Location,
+    ) -> bool {
+        let module = "typing_extensions";
+        let Binding::Definition(method, _) = self.symbols[target].binding else {
+            return false;
+        };
+        if method.kind != DefinitionKind::Function
+            || !matches!(method.decorators.as_slice(), [only] if std::ptr::eq(only, decorator))
+            || !self.stable_imported_member(scope, decorator, at, module, "override")
+            || self
+                .discovery
+                .is_some_and(|project| !project.top_level_module_absent(module))
+            || self.imported_module_write(module, (scope, at)).is_some()
+        {
+            return false;
+        }
+
+        // The 3.11 backport attaches metadata to the function it returns.
+        // Preserve the callable identity, and tie parameter suppression to a
+        // resolved inherited method without adding an execution edge.
+        if let Some(class) = self.scopes[scope].owner
+            && let Binding::Definition(owner, _) = self.symbols[class].binding
+            && owner.kind == DefinitionKind::Class
+            && owner.decorators.is_empty()
+            && !owner.has_class_keywords()
+            && let [base] = owner.bases.as_slice()
+            && let Value::Callable(base) =
+                self.class_base(self.symbols[class].scope, base, owner.name.at, 0)
+            && self.is_class(base.target)
+            && let Some(Value::Callable(inherited)) =
+                self.class_member_at(base.target, &method.name.text, 0, Some((scope, at)))
+            && matches!(self.symbols[inherited.target].binding, Binding::Definition(definition, _)
+                if definition.kind == DefinitionKind::Function)
+        {
+            self.typed_override_methods.insert(target);
+        }
+        true
     }
 
     pub(super) fn deprecation_decorator(
@@ -100,7 +146,7 @@ impl Graph<'_> {
             && matches!(definition.decorators.as_slice(), [only] if std::ptr::eq(only, decorator))
             && matches!(&decorator.kind, ExpressionKind::Call { function, arguments, keywords }
             if keywords.is_empty() && matches!(arguments.as_slice(), [Expression { kind: ExpressionKind::Text(_), .. }])
-                && self.deprecation_provider(scope, function, at, "typing_extensions", "deprecated"))
+                && self.stable_imported_member(scope, function, at, "typing_extensions", "deprecated"))
     }
 
     pub(super) fn deprecation_warning(
@@ -127,7 +173,7 @@ impl Graph<'_> {
             || stacklevel.is_some_and(
                 |value| !matches!(value.kind, ExpressionKind::Scalar(Some(level)) if level > 0),
             )
-            || !self.deprecation_provider(scope, function, at, "warnings", "warn")
+            || !self.stable_imported_member(scope, function, at, "warnings", "warn")
             || WARNING_DISPATCH_MEMBERS.iter().any(|member| {
                 self.module_member_write("warnings", member, access)
                     .is_some()
@@ -184,7 +230,7 @@ impl Graph<'_> {
                 && self
                     .module_member_write("builtins", name, (scope, at))
                     .is_none())
-                || self.deprecation_provider(scope, category, at, "builtins", name)
+                || self.stable_imported_member(scope, category, at, "builtins", name)
         })
     }
 

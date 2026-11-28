@@ -142,7 +142,7 @@ fn proof_provider_members() -> impl Iterator<Item = (&'static str, &'static [&'s
         ),
         ("builtins", deprecation::WARNING_CATEGORIES),
         ("warnings", deprecation::WARNING_DISPATCH_MEMBERS),
-        ("typing_extensions", &["deprecated"]),
+        ("typing_extensions", &["deprecated", "override"]),
         (
             "json",
             &["dump", "dumps", "_default_encoder", "JSONEncoder"],

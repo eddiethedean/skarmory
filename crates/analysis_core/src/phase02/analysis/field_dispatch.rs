@@ -667,8 +667,9 @@ impl<'a> Graph<'a> {
             };
             if member.starts_with("__")
                 || !matches!(&target.kind, ExpressionKind::Name(name) if name == &receiver.text)
-                || !matches!(&value.kind, ExpressionKind::Name(name)
-                    if parameters.iter().any(|parameter| name == &parameter.text))
+                || !(closures::inert_default(value)
+                    || matches!(&value.kind, ExpressionKind::Name(name)
+                    if parameters.iter().any(|parameter| name == &parameter.text)))
                 || !fields.insert(member.as_str())
             {
                 return false;

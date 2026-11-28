@@ -77,6 +77,97 @@ fn names<'a>(report: &'a Value, section: &str) -> Vec<&'a str> {
         .collect()
 }
 
+#[test]
+fn typing_override_keeps_inherited_parameters_without_rooting_the_method() {
+    let program = concat!(
+        "from typing_extensions import override as local_override\n",
+        "import typing_extensions as hints\n",
+        "class Base:\n    def render(self, value, context): return value + context\n",
+        "class Child(Base):\n    @local_override\n",
+        "    def render(self, value, declared): return value\n",
+        "class OtherChild(Base):\n    @hints.override\n",
+        "    def render(self, value, qualified): return value\n",
+        "class PlainChild(Base):\n    def render(self, value, plain): return value\n",
+        "@local_override\ndef unrelated(value, extra): return value\n",
+    );
+    let root = project(&[("app.py", program)]);
+    let report = scan(root.path(), &["--confidence", "0"], 0);
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    let mut unused = names(&report, "unused_parameters");
+    unused.sort_unstable();
+    assert_eq!(unused, ["extra", "plain"], "{report}");
+    assert!(
+        items(&report, "suppressed").iter().any(|item| {
+            item["full_name"] == "app.Child.render"
+                && item["reason"] == "covered by the unused class finding"
+        }),
+        "{report}"
+    );
+
+    fs::write(
+        root.path().join("app.py"),
+        program.replace("@hints.override", "@hints.override()"),
+    )
+    .unwrap();
+    let report = scan(root.path(), &["--confidence", "0"], 2);
+    assert!(
+        items(&report["coverage"], "issues")
+            .iter()
+            .any(|item| { item["kind"] == "unresolved_decorator" }),
+        "{report}"
+    );
+}
+
+#[test]
+fn scalar_instance_fields_and_terminal_arguments_keep_bindings_separate() {
+    let client = concat!(
+        "from app.settings import TIMEOUT\n",
+        "class Policy:\n    def __init__(self): self.RETRIES = 5\n",
+        "    def limit(self): return self.RETRIES\n",
+        "def run(policy): return policy.RETRIES + TIMEOUT + policy.limit()\n",
+        "print(run(Policy()))\n",
+    );
+    let application = concat!(
+        "from app import env\n",
+        "def speed(value): return value.SPEED\n",
+        "def later(): return 1\n",
+        "print(env.DEBUG_MODE, speed(object()), later())\n",
+    );
+    let root = project(&[
+        ("app/__init__.py", ""),
+        ("app/settings.py", "RETRIES = 3\nTIMEOUT = 10\n"),
+        ("app/env.py", "DEBUG_MODE = True\n"),
+        ("app/client.py", client),
+        ("app/application.py", application),
+    ]);
+    let report = scan(root.path(), &["--confidence", "0"], 0);
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    assert_eq!(names(&report, "unused_variables"), ["RETRIES"], "{report}");
+    assert_eq!(names(&report, "unused_functions"), ["later"], "{report}");
+    assert!(
+        items(&report["dead_code_evidence"], "symbols")
+            .iter()
+            .any(|item| {
+                item["qualified_name"] == "app.client.Policy.limit"
+                    && items(item, "evidence")
+                        .iter()
+                        .any(|edge| edge["kind"] == "direct_call")
+            }),
+        "{report}"
+    );
+
+    fs::write(
+        root.path().join("app/client.py"),
+        client.replace(
+            "    def limit",
+            "    def __getattribute__(self, name): return 0\n    def limit",
+        ),
+    )
+    .unwrap();
+    let report = scan(root.path(), &["--confidence", "0"], 2);
+    assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+}
+
 const COG_DOCUMENT: &str = concat!(
     "Settings\n========\n\n",
     ".. [[[cog\n",

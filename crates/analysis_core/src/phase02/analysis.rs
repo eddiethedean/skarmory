@@ -512,6 +512,7 @@ struct DirectArguments {
     values: BTreeMap<String, Value>,
     forwarded: BTreeMap<String, SymbolId>,
     fresh_provider: Option<source_provider_calls::FreshProviderArgument>,
+    fresh_scalar_receiver: Option<SymbolId>,
     verified: bool,
     conditional: bool,
     arguments_bound: bool,
@@ -822,6 +823,7 @@ pub(super) fn analyze_with_verification(
         framework_declaration_whitelists: BTreeMap::new(),
         framework_roots: Vec::new(),
         framework_fields: BTreeSet::new(),
+        typed_override_methods: BTreeSet::new(),
         pydantic_serialization: pydantic::Serialization::default(),
         mcp_registrations: BTreeMap::new(),
         gin_registrations: BTreeMap::new(),
@@ -1108,6 +1110,7 @@ struct Graph<'a> {
     framework_declaration_whitelists: BTreeMap<SymbolId, &'static str>,
     framework_roots: Vec<Edge>,
     framework_fields: BTreeSet<SymbolId>,
+    typed_override_methods: BTreeSet<SymbolId>,
     pydantic_serialization: pydantic::Serialization,
     mcp_registrations: BTreeMap<(Object, String), Vec<mcp_tools::Registration>>,
     gin_registrations: BTreeMap<String, Vec<gin::Registration>>,
@@ -8567,6 +8570,29 @@ impl<'a> Graph<'a> {
             let fresh_provider = (self.phase03 && arguments_bound && !invocation.verified)
                 .then(|| self.fresh_provider_argument(definition, call, &values, offset))
                 .flatten();
+            let fresh_scalar_receiver = if self.phase03
+                && arguments_bound
+                && !invocation.verified
+                && !invocation.implicit_descriptor_receiver
+                && matches!(invocation.receiver, Receiver::Ordinary)
+                && field_dispatch::plain_method(definition, 1)
+                && matches!(
+                    body_without_docstring(definition),
+                    [Statement {
+                        kind: StatementKind::Return(Some(Expression {
+                            kind: ExpressionKind::Addition(_),
+                            ..
+                        })),
+                        ..
+                    }]
+                )
+                && let [argument] = call.positional
+                && call.keywords.is_empty()
+            {
+                self.plain_provider_constructor(caller, argument, before)
+            } else {
+                None
+            };
             self.direct_arguments
                 .entry(callee)
                 .or_default()
@@ -8583,6 +8609,7 @@ impl<'a> Graph<'a> {
                     values,
                     forwarded,
                     fresh_provider,
+                    fresh_scalar_receiver,
                     verified: invocation.verified,
                     conditional,
                     arguments_bound,
@@ -8773,6 +8800,7 @@ impl<'a> Graph<'a> {
                     values,
                     forwarded: BTreeMap::new(),
                     fresh_provider: None,
+                    fresh_scalar_receiver: None,
                     verified: false,
                     conditional: true,
                     arguments_bound: false,
@@ -10298,6 +10326,9 @@ impl<'a> Graph<'a> {
             && let Binding::Definition(definition, _) = self.symbols[target].binding
             && self.deprecation_decorator(scope, definition, decorator, before)
         {
+            return true;
+        }
+        if self.phase03 && self.record_typed_override(scope, target, decorator, before) {
             return true;
         }
         if self.phase03 && self.record_fastapi_parameter_route(scope, decorator, target, before) {
@@ -13884,6 +13915,7 @@ impl<'a> Graph<'a> {
                                     && !registered_callback_contracts.contains(&owner)
                                     && !fastapi_route_contracts.contains(&owner)
                                 || django_callback_contracts.contains(&owner)
+                                || self.typed_override_methods.contains(&owner)
                         }) =>
                 {
                     (
