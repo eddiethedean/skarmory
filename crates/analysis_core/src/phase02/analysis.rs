@@ -4404,6 +4404,23 @@ impl<'a> Graph<'a> {
         {
             return code;
         }
+        if matches!(value, Value::WarningPrintReplacement)
+            && let ExpressionKind::Member(receiver, member) = &expression.kind
+            && member == "warn"
+            && matches!(self.identity(scope, receiver, before, depth + 1),
+                Value::Provider(module) if module == "warnings")
+        {
+            // The slot may have changed in an earlier operand of this
+            // statement. A captured alias still holds the earlier value.
+            return self.module_member_at(
+                "warnings",
+                member,
+                before,
+                (scope, expression.at),
+                ModuleMemberAccess::Attribute,
+                depth,
+            );
+        }
         if self.phase03
             && !self.check_dormant_declarations
             && matches!(&value, Value::Provider(name) if name == "atexit.register")

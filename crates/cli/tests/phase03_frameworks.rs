@@ -787,6 +787,34 @@ fn warning_print_replacement_requires_bounded_arguments_and_output() {
     }
 }
 
+#[test]
+fn warning_print_replacement_observes_earlier_operands() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let app = root.join("app.py");
+    let source = concat!(
+        "import warnings\n",
+        "provider = warnings\n",
+        "provider.warn = print\n",
+        "def override(*args): print('replacement')\n",
+        "captured = provider.warn\n",
+        "enabled = True\n",
+        "enabled and (setattr(provider, 'warn', override), captured('message'))\n",
+    );
+    fs::write(&app, source).unwrap();
+    let report = scan(root);
+    assert_eq!(findings(&report, "unused_functions"), ["app.override"]);
+    assert_provider_cache_equivalence(root, cache.path(), &report, 0);
+
+    fs::write(
+        &app,
+        source.replace("captured('message')", "provider.warn('message')"),
+    )
+    .unwrap();
+    assert_unresolved_provider_mutation(root, cache.path(), &["app.override"], "unresolved_call");
+}
+
 fn assert_unresolved_provider_mutation(
     root: &Path,
     cache: &Path,
