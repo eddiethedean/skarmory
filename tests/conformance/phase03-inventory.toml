@@ -1,7 +1,7 @@
 # Reviewed seed for the pinned dead-code release gate.
 # The complete case inventory and remaining ports are still required.
 schema_version = 1
-reference_revision = "14696c5f2b1db292b3531e48963448cfd99a64c1"
+reference_revision = "89ad0f6cd004caeed1d741d819e185e888649654"
 inventory_complete = false
 
 [[variants]]
@@ -20713,12 +20713,10 @@ languages = ["python"]
 source = "test/test_provider_method_precision.py"
 assertions = ["test/test_provider_method_precision.py:19", "test/test_provider_method_precision.py:60", "test/test_provider_method_precision.py:62", "test/test_provider_method_precision.py:64", "test/test_provider_method_precision.py:65"]
 prerequisites = ["test/test_provider_method_precision.py:15", "installed-sdk", "grep-verification-disabled", "native-provider-method-evidence"]
-provenance = "Pinned inline Python provider-method fixtures written by the original _scan helper."
+provenance = "A source-owned public list publishes the original bound receiver through a provider with a finite explicit export. An independent call executes either at module level or through the original source wrapper."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "Installed SDK coverage is incomplete (unresolved_call) in app.py."
 
 [[cases]]
 id = "test/test_provider_method_precision.py::test_proven_provider_call_retains_alive_evidence_with_receiver_escape[True]"
@@ -20727,12 +20725,10 @@ languages = ["python"]
 source = "test/test_provider_method_precision.py"
 assertions = ["test/test_provider_method_precision.py:19", "test/test_provider_method_precision.py:60", "test/test_provider_method_precision.py:62", "test/test_provider_method_precision.py:64", "test/test_provider_method_precision.py:65"]
 prerequisites = ["test/test_provider_method_precision.py:15", "installed-sdk", "grep-verification-disabled", "native-provider-method-evidence"]
-provenance = "Pinned inline Python provider-method fixtures written by the original _scan helper."
+provenance = "A source-owned public list publishes the original bound receiver through a provider with a finite explicit export. An independent call executes either at module level or through the original source wrapper."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "Installed SDK coverage is incomplete (unresolved_call) in app.py."
 
 [[cases]]
 id = "test/test_provider_method_precision.py::test_unresolved_proxy_rescue_remains_uncertainty_without_source_call"

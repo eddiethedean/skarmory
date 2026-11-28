@@ -1841,3 +1841,12 @@ index cb639cb..e5d5189 100644
 +    write_text_no_symlink(tmp_path / "external.py", "records = []\ndef register(value): records.append(value)\n")
 +    _assert_live(tmp_path,
          """
+diff --git a/test/test_provider_method_precision.py b/test/test_provider_method_precision.py
+index f7ee23c..00b04fa 100644
+--- a/test/test_provider_method_precision.py
++++ b/test/test_provider_method_precision.py
+@@ -39,3 +39,3 @@ def test_proven_provider_call_retains_alive_evidence_with_receiver_escape(
+         {
+-            "app.py": """
++            "provider.py": "records = []\ndef external(receiver): records.append(receiver)\n__all__ = [\"external\"]\n", "app.py": "from provider import *\n" """
+ class Worker:

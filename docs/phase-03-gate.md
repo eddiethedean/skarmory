@@ -325,7 +325,7 @@ The frozen reference checks all 101 cases in `test_dead_code_local_bindings.py`,
 `test_dead_code_import_evidence.py`, and `test_provider_method_precision.py`.
 The inventory preserves the original assertions and grep modes. The
 installed-wheel replay qualifies 16 local-binding cases, 36 import-evidence
-cases, and 43 provider-method cases. Imports read in bounded quoted type
+cases, and 45 provider-method cases. Imports read in bounded quoted type
 annotations count as uses, including imports on each feasible conditional
 path. The analyzer skips `Literal` values and `Annotated` metadata when
 resolving type references. Quoted calls remain unevaluated.
@@ -384,7 +384,11 @@ known missing dictionary key ends the caller.
 The provider cases compare original assertions with paired installed-wheel
 controls. An executed call on a fresh, unmodified source factory result records
 the selected method. Short-circuited calls and consumers constructed without
-execution supply no execution evidence. Lambda defaults execute when the lambda
+execution supply no execution evidence. Two receiver escape fixtures import
+an append-only source publisher through a finite export list. The report keeps
+possible method use after publication separate from the independently executed
+method, recording the module call and the call through a wrapper distinctly.
+Lambda defaults execute when the lambda
 is created. An unconditional break or continue prevents subsequent calls in a
 literal loop body. The dormant proxy cases pair the original report with an
 active unresolved call and a direct call to a known provider. Four factory

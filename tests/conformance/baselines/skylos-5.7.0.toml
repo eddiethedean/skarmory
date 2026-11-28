@@ -52,9 +52,9 @@ disabled = "Block the optional skylos_fast import before importing Skylos."
 enabled = "Load the source-built skylos_fast module and require successful native discovery."
 
 [phase03_reference]
-git_revision = "14696c5f2b1db292b3531e48963448cfd99a64c1"
+git_revision = "89ad0f6cd004caeed1d741d819e185e888649654"
 patch = "skylos-5.7.0-phase03-fixtures.patch"
-patch_sha256 = "143c6df3e08b66e288d0690a093c0b8be34e30e5d53eeb456abb79bab49a1fd4"
+patch_sha256 = "b35398da085573904a56308098787913ee83216280b9777d9f9f587a359bce74"
 fixture_license = "skylos-5.7.0-LICENSE.txt"
 
 [[phase03_reference.inline_corrections]]
@@ -98,8 +98,8 @@ runtime = "CPython 3.11 invokes Local.accept during module initialization and Re
 
 [[phase03_reference.fixture_setup_corrections]]
 path = "test/test_provider_method_precision.py"
-lines = [231, 277, 398, 399, 400]
-runtime = "CPython 3.11 preserves the original factory targets on a normal run. An optimized run executes the second factory target and the static wireless method. The supplied chooser also exercises the opposite arms of the original conditional call across normal and optimized runs."
+lines = [40, 231, 277, 398, 399, 400]
+runtime = "CPython 3.11 preserves the original factory targets on a normal run. An optimized run executes the second factory target and the static wireless method. The supplied chooser also exercises the opposite arms of the original conditional call across normal and optimized runs. CPython imports the real append-only publisher from a provider with a sole explicit export. Both original module entry paths publish the exact bound Worker instance and execute the independent method; the direct and wrapper calls remain distinct."
 
 [[phase03_reference.fixture_setup_corrections]]
 path = "test/test_dead_code_proof_regressions.py"
