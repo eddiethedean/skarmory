@@ -1889,6 +1889,11 @@ impl Graph<'_> {
             .collect::<BTreeSet<_>>();
         let result = !kinds.is_empty()
             && kinds.into_iter().all(|kind| match kind {
+                source_provider_calls::LITERAL_TEXT_CALL => {
+                    matches!(self.symbols[owner].binding, Binding::Definition(method, _)
+                        if source_provider_calls::literal_text_method_parameter(method)
+                            .is_some_and(|input| position(input.at) == position(symbol.name.at)))
+                }
                 "django_path_converter" => {
                     let mut candidates = self
                         .django_converter

@@ -2,6 +2,7 @@
 
 use super::*;
 
+pub(super) const LITERAL_TEXT_CALL: &str = "source_provider_literal_text_call";
 const MAX_PROVIDER_CALLS: usize = 32;
 const MAX_PROVIDER_ASSIGNMENTS: usize = 32;
 
@@ -22,6 +23,7 @@ pub(super) struct SourceProviderCall<'a> {
     receiver: ProviderReceiver<'a>,
     member: &'a str,
     supplied: usize,
+    literal_text_argument: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -160,6 +162,13 @@ impl<'a> Graph<'a> {
                 receiver,
                 member,
                 supplied: supplied.len(),
+                literal_text_argument: matches!(
+                    supplied,
+                    [Expression {
+                        kind: ExpressionKind::Text(_),
+                        ..
+                    }]
+                ),
             },
         );
         true
@@ -445,10 +454,18 @@ impl<'a> Graph<'a> {
                     .entry(target)
                     .or_default()
                     .insert(class);
-                if !reach.evidence.contains(&(target, "direct_call", certainty)) {
+                let kind = if site.literal_text_argument
+                    && matches!(self.symbols[target].binding, Binding::Definition(method, _)
+                        if literal_text_method_parameter(method).is_some())
+                {
+                    LITERAL_TEXT_CALL
+                } else {
+                    "direct_call"
+                };
+                if !reach.evidence.contains(&(target, kind, certainty)) {
                     pending.push_back(Edge {
                         target,
-                        kind: "direct_call",
+                        kind,
                         certainty,
                     });
                 }
@@ -670,6 +687,19 @@ fn wrapper_return(definition: &Definition) -> Option<(Location, &Expression, Opt
         return None;
     };
     Some((returned.at, expression, assignment))
+}
+
+pub(super) fn literal_text_method_parameter(method: &Definition) -> Option<&Name> {
+    let [_, parameter] = method.parameters.as_slice() else {
+        return None;
+    };
+    let (_, returned, None) = wrapper_return(method)? else {
+        return None;
+    };
+    let (receiver, member, []) = provider_member(returned)? else {
+        return None;
+    };
+    (receiver == parameter.text && matches!(member, "upper" | "lower")).then_some(parameter)
 }
 
 fn provider_member(expression: &Expression) -> Option<(&str, &str, &[Expression])> {

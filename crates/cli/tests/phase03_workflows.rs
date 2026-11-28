@@ -1309,6 +1309,38 @@ fn a_protocol_base_does_not_call_implementation_methods_when_the_class_is_refere
 }
 
 #[test]
+fn source_dispatch_proves_a_string_parameter_from_a_literal_forwarded_argument() {
+    let source = concat!(
+        "from typing import Protocol\n",
+        "class Handler(Protocol):\n",
+        "    def handle(self, payload: str) -> str: ...\n",
+        "class Live:\n",
+        "    def handle(self, payload: str) -> str: return payload.upper()\n",
+        "class Dormant:\n",
+        "    def handle(self, payload: str) -> str: return payload.lower()\n",
+        "def forward(handler: Handler) -> str: return handler.handle('welcome')\n",
+        "forward(Live())\n",
+        "def stale(): return forward(Dormant())\n",
+    );
+    let root = project(&[("service.py", source)]);
+    let report = scan(root.path(), &["--json", "--confidence", "0"], 0);
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    assert!(
+        names(&report, "unused_classes").contains(&"Dormant"),
+        "{report}"
+    );
+    assert!(
+        !names(&report, "unused_functions").contains(&"Live.handle"),
+        "{report}"
+    );
+
+    let dynamic = format!("{source}Live().handle(13)\n");
+    let root = project(&[("service.py", &dynamic)]);
+    let report = scan(root.path(), &["--json", "--confidence", "0"], 2);
+    assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+}
+
+#[test]
 fn constructor_receiver_alias_replaces_the_method_of_a_fresh_instance() {
     let source = concat!(
         "def called(): return 1\n",

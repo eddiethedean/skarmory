@@ -7750,7 +7750,12 @@ impl<'a> Graph<'a> {
                             && arguments.is_empty()
                             && keywords.is_empty()
                             && let ExpressionKind::Member(base, name) = &function.kind
-                            && name == "lower"
+                            && (name == "lower"
+                                || name == "upper"
+                                    && self.scopes[scope].owner.is_some_and(|owner| {
+                                        matches!(self.symbols[owner].binding, Binding::Definition(method, _)
+                                            if source_provider_calls::literal_text_method_parameter(method).is_some())
+                                    }))
                             && let Some(parameter) = self.parameter_binding(scope, base, before)
                         {
                             self.django_converter.string_calls.push(ParameterCall {
