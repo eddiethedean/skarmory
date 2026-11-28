@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
@@ -9,13 +10,14 @@ use skarmory_python::Location;
 
 use crate::Issue;
 use crate::phase02::config::Selection;
-use crate::preview_source::{Project, Stamp, read_snapshot};
+use crate::preview_source::{Project, Stamp, inspect_snapshot, read_snapshot};
 
 mod cog;
 
 const MAX_DIRECTORY_ENTRIES: usize = 65_536;
 const MAX_CONFIG_FILES: usize = 256;
 const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_COG_DISCOVERY_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_REFERENCES: usize = 4_096;
 pub(super) const MAX_EVIDENCE: usize = 16_384;
 
@@ -259,6 +261,7 @@ fn inventory(
     let mut files = BTreeMap::new();
     let mut entries = 0;
     let mut bytes = 0;
+    let mut cog_bytes_left = MAX_COG_DISCOVERY_BYTES;
     let cog_directories: BTreeSet<_> = if includes_cog {
         project
             .files
@@ -292,7 +295,8 @@ fn inventory(
             }
             let child = child.map_err(read_error)?;
             let path = child.path();
-            let supported = match path.extension().and_then(|ext| ext.to_str()) {
+            let extension = path.extension().and_then(|ext| ext.to_str());
+            let supported = match extension {
                 Some("yaml" | "yml") => true,
                 Some("rst") => cog_directories.contains(directory),
                 _ => false,
@@ -307,6 +311,30 @@ fn inventory(
             if !metadata.is_file() {
                 continue;
             }
+            let stamp = Stamp::new(&metadata);
+            if extension == Some("rst") {
+                let file_label = project.label(&path);
+                let (has_block, _) =
+                    inspect_snapshot(&path, &file_label, Some(&stamp), |file, length| {
+                        let limit = length.min(cog_bytes_left);
+                        let reaches_eof = limit == length;
+                        let mut input = file.take(limit);
+                        let found = cog::has_start_marker(&mut input, reaches_eof)
+                            .map_err(|error| Issue::new("read_error", &file_label, error))?;
+                        cog_bytes_left -= limit - input.limit();
+                        Ok((found || reaches_eof).then_some(found))
+                    })
+                    .map_err(|issue| configuration_read_issue(&file_label, issue))?;
+                let has_block = has_block.ok_or_else(|| {
+                    budget(
+                        &label,
+                        "Cog marker discovery exceeds the 64 MiB read budget",
+                    )
+                })?;
+                if !has_block {
+                    continue;
+                }
+            }
             if files.len() == MAX_CONFIG_FILES {
                 return Err(budget(
                     &label,
@@ -320,7 +348,7 @@ fn inventory(
                     "configuration exceeds the 4 MiB read budget",
                 ));
             }
-            files.insert(path, Stamp::new(&metadata));
+            files.insert(path, stamp);
         }
     }
     Ok(files)
@@ -338,14 +366,19 @@ pub(super) fn evidence_limit() -> Issue {
 }
 
 fn read_configuration(path: &Path, label: &str, stamp: &Stamp) -> Result<String, Issue> {
-    let (bytes, _) = read_snapshot(path, label, Some(stamp)).map_err(|issue| match issue.kind {
-        "source_limit" => budget(label, "configuration file exceeds 1 MiB"),
-        "source_changed" => Issue::new("configuration_changed", label, issue.message),
-        _ => Issue::new("grep_read_error", label, issue.message),
-    })?;
+    let (bytes, _) = read_snapshot(path, label, Some(stamp))
+        .map_err(|issue| configuration_read_issue(label, issue))?;
     String::from_utf8(bytes)
         .map(|source| source.replace("\r\n", "\n").replace('\r', "\n"))
         .map_err(|error| Issue::new("grep_read_error", label, error))
+}
+
+fn configuration_read_issue(label: &str, issue: Issue) -> Issue {
+    match issue.kind {
+        "source_limit" => budget(label, "configuration file exceeds 1 MiB"),
+        "source_changed" => Issue::new("configuration_changed", label, issue.message),
+        _ => Issue::new("grep_read_error", label, issue.message),
+    }
 }
 
 fn dotted_name(name: &str) -> bool {

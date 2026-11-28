@@ -92,6 +92,50 @@ const COG_RENDERER: &str = concat!(
 );
 
 #[test]
+fn ordinary_rst_files_do_not_consume_the_cog_configuration_budget() {
+    let root = project(&[
+        ("app.py", "def abandoned(): return 1\n"),
+        ("docs/index.rst", COG_DOCUMENT),
+        ("docs/snippets_doc.py", COG_RENDERER),
+    ]);
+    let docs = root.path().join("docs");
+    let ordinary = "Generated records have an identifier and a status.\n".repeat(22_000);
+    fs::write(
+        docs.join("reference.rst"),
+        format!("{ordinary}\nThe example mentions .. [[[cog inline.\n"),
+    )
+    .unwrap();
+    for index in 0..260 {
+        fs::write(docs.join(format!("api-{index}.rst")), "Generated page.\n").unwrap();
+    }
+
+    let report = scan_with_grep(root.path(), &["--confidence", "0"], 0, true);
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    let mut unused = names(&report, "unused_functions");
+    unused.sort_unstable();
+    assert_eq!(unused, ["abandoned", "unused_snippet"], "{report}");
+    assert!(
+        items(&report, "grep_verification_evidence")
+            .iter()
+            .any(|row| row["kind"] == "cog_block" && row["path"] == "docs/index.rst"),
+        "{report}"
+    );
+
+    fs::write(
+        docs.join("reference.rst"),
+        format!("{ordinary}\n{COG_DOCUMENT}"),
+    )
+    .unwrap();
+    let report = scan_with_grep(root.path(), &["--confidence", "0"], 2, true);
+    assert!(
+        items(&report["coverage"], "issues").iter().any(|row| {
+            row["kind"] == "grep_verification_limit" && row["path"] == "docs/reference.rst"
+        }),
+        "{report}"
+    );
+}
+
+#[test]
 fn pytest_declarations_and_cog_calls_keep_their_own_evidence() {
     let root = project(&[
         ("pyproject.toml", "[project]\nname = 'fx'\nversion = '0'\n"),

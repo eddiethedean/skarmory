@@ -1,5 +1,8 @@
 //! Recognize standalone Cog import-and-call blocks in reStructuredText.
 
+use std::io::{self, BufReader, Read};
+use std::iter::Peekable;
+
 use skarmory_python::Location;
 use skarmory_python::phase02::{Expression, ExpressionKind, Statement, StatementKind, extract};
 
@@ -11,6 +14,50 @@ pub(super) struct Call {
     pub module: String,
     pub member: String,
     pub at: Location,
+}
+
+// Match the parser's trimmed opening line without buffering the document or
+// requiring an ordinary reStructuredText file to fit the configuration budget.
+pub(super) fn has_start_marker(reader: impl Read, reaches_eof: bool) -> io::Result<bool> {
+    let mut bytes = BufReader::new(reader).bytes().peekable();
+    let marker = BEGIN.as_bytes();
+    let no_match = marker.len() + 1;
+    let mut matched = 0;
+    while let Some(byte) = bytes.next().transpose()? {
+        if matches!(byte, b'\n' | b'\r') {
+            if matched == marker.len() {
+                return Ok(true);
+            }
+            matched = 0;
+        } else if marker.get(matched) == Some(&byte) {
+            matched += 1;
+        } else if matched == 0 || matched == marker.len() {
+            if !trim_space(byte, &mut bytes) {
+                matched = no_match;
+            }
+        } else {
+            matched = no_match;
+        }
+    }
+    Ok(reaches_eof && matched == marker.len())
+}
+
+fn trim_space(byte: u8, bytes: &mut Peekable<impl Iterator<Item = io::Result<u8>>>) -> bool {
+    let width = match byte {
+        0..=127 => return char::from(byte).is_whitespace(),
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => return false,
+    };
+    let mut encoded = [byte; 4];
+    for position in &mut encoded[1..width] {
+        let Some(Ok(continuation)) = bytes.next_if(|value| matches!(value, Ok(0x80..=0xbf))) else {
+            return false;
+        };
+        *position = continuation;
+    }
+    str::from_utf8(&encoded[..width]).is_ok_and(|text| text.chars().all(char::is_whitespace))
 }
 
 pub(super) fn calls(source: &str, limit: usize) -> Result<Vec<Call>, Location> {
@@ -142,4 +189,25 @@ fn is_marker(text: &str) -> bool {
 
 fn is_closing_marker(text: &str, marker: &str, indent: usize) -> bool {
     text.trim() == marker && indentation(text) == indent && space_indented(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BEGIN, has_start_marker};
+
+    #[test]
+    fn marker_probe_matches_the_parser_opening_line() {
+        let buffered_prefix = "x".repeat(8188);
+        for source in [
+            "Verbatim `.. [[[cog` is part of this example.\n".to_owned(),
+            ".. [[[cog inline code\n".to_owned(),
+            ".. [[[cog".to_owned(),
+            format!("{buffered_prefix}\r\n .. [[[cog\u{a0}\rbody"),
+            "previous line\r\u{2003}.. [[[cog\nbody".to_owned(),
+        ] {
+            let expected = source.split(['\r', '\n']).any(|line| line.trim() == BEGIN);
+            assert_eq!(has_start_marker(source.as_bytes(), true).unwrap(), expected);
+        }
+        assert!(!has_start_marker(BEGIN.as_bytes(), false).unwrap());
+    }
 }

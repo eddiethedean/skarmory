@@ -1169,6 +1169,31 @@ pub(super) fn read_snapshot(
     label: &str,
     discovered: Option<&Stamp>,
 ) -> Result<(Vec<u8>, Stamp), Issue> {
+    inspect_snapshot(path, label, discovered, |file, length| {
+        let mut bytes = Vec::new();
+        file.take(source::MAX_SOURCE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| Issue::new("read_error", label, error))?;
+        if bytes.len() as u64 > source::MAX_SOURCE_BYTES {
+            return Err(Issue::new("source_limit", label, "source exceeds 1 MiB"));
+        }
+        if bytes.len() as u64 != length {
+            return Err(Issue::new(
+                "source_changed",
+                label,
+                "source changed during read",
+            ));
+        }
+        Ok(bytes)
+    })
+}
+
+pub(super) fn inspect_snapshot<T>(
+    path: &Path,
+    label: &str,
+    discovered: Option<&Stamp>,
+    inspect: impl FnOnce(&mut File, u64) -> Result<T, Issue>,
+) -> Result<(T, Stamp), Issue> {
     let failure = |error: std::io::Error| Issue::new("read_error", label, error);
     let changed = || Issue::new("source_changed", label, "source changed during read");
     let before = fs::symlink_metadata(path).map_err(failure)?;
@@ -1187,24 +1212,13 @@ pub(super) fn read_snapshot(
     if Stamp::new(&file.metadata().map_err(failure)?) != stamp {
         return Err(changed());
     }
-    let mut bytes = Vec::new();
-    (&mut file)
-        .take(source::MAX_SOURCE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(failure)?;
-    if bytes.len() as u64 > source::MAX_SOURCE_BYTES {
-        return Err(Issue::new("source_limit", label, "source exceeds 1 MiB"));
-    }
+    let result = inspect(&mut file, before.len())?;
     let after = file.metadata().map_err(failure)?;
     let live = fs::symlink_metadata(path).map_err(failure)?;
-    if !live.is_file()
-        || after.len() != bytes.len() as u64
-        || Stamp::new(&after) != stamp
-        || Stamp::new(&live) != stamp
-    {
+    if !live.is_file() || Stamp::new(&after) != stamp || Stamp::new(&live) != stamp {
         return Err(changed());
     }
-    Ok((bytes, stamp))
+    Ok((result, stamp))
 }
 
 fn module_name(
