@@ -63,14 +63,19 @@ impl Graph<'_> {
             return None;
         }
         let (lineage, resolved) = self.class_lineage(class);
+        let file = self.scopes[scope].file;
         // A consumer of the list can invoke an element's special methods.
         // The generic sequence and export models do not track that dispatch.
         (resolved
             && lineage.iter().all(|&body| {
-                self.scopes[body]
-                    .names
-                    .keys()
-                    .all(|name| !(name.starts_with("__") && name.ends_with("__")))
+                let row = &self.scopes[body];
+                let owner = row.owner.expect("class body has an owner");
+                // A write after the allocation can still affect a later consumer.
+                !self.source_class_may_change(owner, (file, END))
+                    && row
+                        .names
+                        .keys()
+                        .all(|name| !(name.starts_with("__") && name.ends_with("__")))
             })
             && self
                 .class_member_at(class, "__del__", 0, Some(access))

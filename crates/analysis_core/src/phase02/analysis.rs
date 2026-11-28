@@ -18867,6 +18867,32 @@ def build():
     }
 
     #[test]
+    fn phase03_comprehension_rejects_special_methods_added_after_allocation() {
+        let source = r#"def label(): return "ran the helper"
+def replacement(self): return label()
+class Worker: pass
+class Unrelated: pass
+def install(): setattr(Worker, "__repr__", replacement)
+workers = [Worker() for item in (1,)]
+install()
+print(workers)
+"#;
+        let report = analyze_phase03(&[module("main.py", "main", source)], &[]);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| { issue.kind == "unsupported_construct" && issue.line == Some(8) }),
+            "{:?}",
+            report.issues
+        );
+
+        let unrelated = source.replace("setattr(Worker,", "setattr(Unrelated,");
+        let report = analyze_phase03(&[module("main.py", "main", &unrelated)], &[]);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+    }
+
+    #[test]
     fn phase03_source_descriptor_binds_its_actual_instance() {
         let source = r#"class Descriptor:
     def __get__(self, instance, owner):
