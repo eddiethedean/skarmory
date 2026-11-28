@@ -65,6 +65,7 @@ mod logging_config;
 mod mcp_tools;
 mod metaclasses;
 mod mock_import_patch;
+mod module_attribute_proxy;
 mod module_import_timing;
 mod mutations;
 mod provider_factory;
@@ -794,6 +795,7 @@ pub(super) fn analyze_with_verification(
         executor_arguments: BTreeMap::new(),
         parameter_calls: Vec::new(),
         static_parameter_calls: Vec::new(),
+        module_proxy_getters: BTreeMap::new(),
         closed_class_replacements: None,
         class_argument_consumers: BTreeMap::new(),
         class_field_uses: class_fields::Uses::default(),
@@ -1097,6 +1099,7 @@ struct Graph<'a> {
     executor_arguments: BTreeMap<SymbolId, Vec<DirectArguments>>,
     parameter_calls: Vec<ParameterCall>,
     static_parameter_calls: Vec<class_parameter_calls::StaticParameterCall>,
+    module_proxy_getters: BTreeMap<SymbolId, (ScopeId, Location)>,
     closed_class_replacements: Option<BTreeSet<SymbolId>>,
     class_argument_consumers: BTreeMap<SymbolId, BTreeSet<(ScopeId, SymbolId)>>,
     class_field_uses: class_fields::Uses,
@@ -6911,6 +6914,12 @@ impl<'a> Graph<'a> {
                     return;
                 }
                 if self.phase03
+                    && (self.walk_module_proxy_getter(scope, expr, before)
+                        || self.walk_module_proxy_field_call(scope, expr, before))
+                {
+                    return;
+                }
+                if self.phase03
                     && self.walk_source_registry_call(
                         function,
                         CallArguments {
@@ -7134,6 +7143,13 @@ impl<'a> Graph<'a> {
                                 self.flask_factory_result(invocation, scope, expr.at, 0)
                         {
                             self.scopes[scope].activated_apps.push(object);
+                        }
+                        if self.phase03
+                            && arguments.is_empty()
+                            && keywords.is_empty()
+                            && let ExpressionKind::Member(receiver, _) = &function.kind
+                        {
+                            self.record_fresh_receiver_field(scope, receiver, before, invocation);
                         }
                         if !self.phase03
                             || !self.invoke_fresh_field_method(invocation, function, call)
@@ -7967,6 +7983,14 @@ impl<'a> Graph<'a> {
                                             && matches!(arg.kind, ExpressionKind::Call { .. }) =>
                                     {
                                         self.record_printed_returned_class(scope, invocation);
+                                    }
+                                    Value::Instance(_)
+                                        if name == "builtins.print"
+                                            && index < arguments.len()
+                                            && keywords.is_empty()
+                                            && self.module_member_write("builtins", "print", (scope, before)).is_none() =>
+                                    {
+                                        self.record_printed_fresh_field(scope, arg, before, expr.at);
                                     }
                                     Value::CallbackGenerator(calls)
                                         if matches!(name.as_str(), "builtins.list" | "builtins.tuple")
@@ -9583,12 +9607,18 @@ impl<'a> Graph<'a> {
                         && self.is_class(owner)
                         && !self.is_django_command_class(owner)
                     {
-                        self.scope_issue(
-                            scope,
-                            at,
-                            "unresolved_descriptor",
-                            "dynamic instance attribute resolution is outside the bounded model",
-                        );
+                        if definition.name.text == "__getattr__"
+                            && self.literal_module_proxy_getter(owner).is_some()
+                        {
+                            self.module_proxy_getters.insert(owner, (scope, at));
+                        } else {
+                            self.scope_issue(
+                                scope,
+                                at,
+                                "unresolved_descriptor",
+                                "dynamic instance attribute resolution is outside the bounded model",
+                            );
+                        }
                     }
                     let target = self.by_location
                         [&(scope, definition.name.at.line, definition.name.at.column)];
@@ -13620,6 +13650,7 @@ impl<'a> Graph<'a> {
         self.report_constructor_hook_stores(&reach);
         self.report_source_provider_calls(&reach);
         self.report_unresolved_factory_method_calls(&reach);
+        self.report_unproved_module_proxies(&reach);
         self.report_escaped_flask_login_mutators(&reach);
         self.issues
             .extend(
@@ -14763,6 +14794,7 @@ fn is_deferred_possible_edge(kind: &str) -> bool {
             kind,
             django_checks::CALLBACK
                 | SOURCE_PROXY_METHOD
+                | "print_formatting"
                 | source_registry::PUBLICATION
                 | source_registry::NAMESPACE_BINDING
                 | celery::LOGGING_CALLBACK

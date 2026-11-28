@@ -248,6 +248,65 @@ fn stable_weakref_referents_keep_possible_execution_and_coverage_separate() {
 }
 
 #[test]
+fn a_fresh_module_proxy_and_a_module_parameter_read_the_selected_fields() {
+    let settings = "LIMIT = 5\nQUOTA = 7\nUNUSED = 11\n";
+    let unrelated = "LIMIT = 50\nQUOTA = 70\n";
+    let consumer = concat!(
+        "import config as selected\n",
+        "def size(module): return module.LIMIT\n",
+        "class Proxy:\n",
+        "    def __getattr__(self, name): return getattr(selected, name)\n",
+        "    def quota(self): return self.QUOTA\n",
+        "result = (size(selected), Proxy().quota())\n",
+    );
+    let root = project(&[
+        ("config.py", settings),
+        ("unrelated.py", unrelated),
+        ("consumer.py", consumer),
+    ]);
+    let report = scan(root.path(), &["--confidence", "0"], 0);
+    let symbols = items(&report["dead_code_evidence"], "symbols");
+    for target in ["config.LIMIT", "config.QUOTA"] {
+        assert!(
+            symbols.iter().any(|row| row["qualified_name"] == target
+                && items(row, "evidence")
+                    .contains(&json!({"kind": "module_attribute_read", "certainty": "possible"}))),
+            "{report}"
+        );
+    }
+    assert!(
+        items(&report, "unused_variables")
+            .iter()
+            .any(|row| row["full_name"] == "config.UNUSED"),
+        "{report}"
+    );
+    for target in ["unrelated.LIMIT", "unrelated.QUOTA"] {
+        assert!(
+            items(&report, "unused_variables")
+                .iter()
+                .any(|row| row["full_name"] == target),
+            "{report}"
+        );
+    }
+
+    let path = root.path().join("consumer.py");
+    for source in [
+        format!("{consumer}unbounded = Proxy()\n"),
+        consumer.replace("def size", "def getattr(obj, name): return 1\ndef size"),
+        consumer.replace("self.QUOTA", "self.MISSING"),
+    ] {
+        fs::write(&path, source).unwrap();
+        let unresolved = scan(root.path(), &["--confidence", "0"], 2);
+        assert!(
+            items(&unresolved["coverage"], "issues")
+                .iter()
+                .any(|issue| issue["kind"] == "unresolved_descriptor"),
+            "{unresolved}"
+        );
+    }
+}
+
+#[test]
 fn a_metaclass_can_store_the_original_namespace_before_class_allocation() {
     let worker = r"
 from external import register
