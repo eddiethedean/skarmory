@@ -9834,6 +9834,7 @@ impl<'a> Graph<'a> {
                         && (self.is_fresh_field_initializer(scope, statement)
                             || self.modeled_aliased_method_store(scope, statement)
                             || self.defer_constructor_hook_store(scope, statement)
+                            || self.source_registry_member_store(scope, statement)
                             || self.source_instance_replacement_store(scope, statement));
                     let form_field_write =
                         self.phase03 && self.modeled_django_instance_field_write(scope, statement);

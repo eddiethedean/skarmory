@@ -20,6 +20,14 @@ struct Writer<'a> {
     operation: ListOperation,
 }
 
+struct InstalledWriter<'a> {
+    writer: SymbolId,
+    class: SymbolId,
+    receiver: &'a Expression,
+    store_at: Location,
+    call_at: Location,
+}
+
 impl<'a> Graph<'a> {
     fn source_registry_writer(&self, target: SymbolId) -> Option<Writer<'a>> {
         let symbol = &self.symbols[target];
@@ -136,25 +144,30 @@ impl<'a> Graph<'a> {
         call: CallArguments<'_>,
     ) -> bool {
         let scope = call.scope;
+        if scope != self.scopes[scope].file || !call.keywords.is_empty() {
+            return false;
+        }
+        if matches!(function.kind, ExpressionKind::Member(..))
+            && call.positional.is_empty()
+            && let Some(installed) = self.terminal_registry_member(scope)
+            && position(installed.call_at) == position(call.at)
+        {
+            self.walk(scope, installed.receiver, call.before);
+            self.record_registry_publication(
+                scope,
+                installed.writer,
+                call.at,
+                Value::Instance(installed.class),
+            );
+            return true;
+        }
         let [argument] = call.positional else {
             return false;
         };
-        if scope != self.scopes[scope].file
-            || !call.keywords.is_empty()
-            || !matches!(function.kind, ExpressionKind::Name(_))
-        {
+        if !matches!(function.kind, ExpressionKind::Name(_)) {
             return false;
         }
-        let Value::Callable(invocation) = self.probe_identity(scope, function, call.before) else {
-            return false;
-        };
-        if invocation.verified
-            || invocation.implicit_descriptor_receiver
-            || !matches!(invocation.receiver, Receiver::Ordinary)
-        {
-            return false;
-        }
-        let Some(writer) = self.source_registry_writer(invocation.target) else {
+        let Some(writer) = self.imported_registry_writer(scope, function, call.before) else {
             return false;
         };
         if !self.closed_registry_caller(&writer, call) {
@@ -164,11 +177,40 @@ impl<'a> Graph<'a> {
             return false;
         };
         self.walk_expression(scope, function, call.before, true);
-        self.direct.insert(writer.target);
-        self.invoke(scope, invocation, STORE, "certain", call.at);
+        self.record_registry_publication(scope, writer.target, call.at, value);
+        true
+    }
+
+    fn imported_registry_writer(
+        &mut self,
+        scope: ScopeId,
+        expression: &Expression,
+        at: Location,
+    ) -> Option<Writer<'a>> {
+        let Value::Callable(invocation) = self.probe_identity(scope, expression, at) else {
+            return None;
+        };
+        if invocation.verified
+            || invocation.implicit_descriptor_receiver
+            || !matches!(invocation.receiver, Receiver::Ordinary)
+        {
+            return None;
+        }
+        self.source_registry_writer(invocation.target)
+    }
+
+    fn record_registry_publication(
+        &mut self,
+        scope: ScopeId,
+        writer: SymbolId,
+        at: Location,
+        value: Value,
+    ) {
+        self.direct.insert(writer);
+        self.invoke(scope, Invocation::ordinary(writer), STORE, "certain", at);
         self.uncertain(
             scope,
-            call.at,
+            at,
             "a receiver published to a module registry can be used by an external consumer",
         );
         self.namespace_exports
@@ -176,15 +218,30 @@ impl<'a> Graph<'a> {
             .or_default()
             .push(Export {
                 scope,
-                at: call.at,
+                at,
                 kind: PUBLICATION,
                 value,
             });
-        true
     }
 
     fn closed_registry_caller(&mut self, writer: &Writer<'_>, call: CallArguments<'_>) -> bool {
         let scope = call.scope;
+        let [prefix @ .., last] = self.scopes[scope].body else {
+            return false;
+        };
+        position(last.at) == position(call.before)
+            && matches!(&last.kind, StatementKind::Evaluate(value)
+                if position(value.at) == position(call.at))
+            && self.closed_registry_prefix(scope, writer, prefix, false)
+    }
+
+    fn closed_registry_prefix(
+        &mut self,
+        scope: ScopeId,
+        writer: &Writer<'_>,
+        prefix: &[Statement],
+        class_aliases: bool,
+    ) -> bool {
         let provider = self.scopes[writer.scope].file;
         let Some(project) = self.discovery else {
             return false;
@@ -197,27 +254,101 @@ impl<'a> Graph<'a> {
         {
             return false;
         }
-        let [prefix @ .., last] = self.scopes[scope].body else {
-            return false;
-        };
-        position(last.at) == position(call.before)
-            && matches!(&last.kind, StatementKind::Evaluate(value)
-                if position(value.at) == position(call.at))
-            && prefix.iter().all(|statement| match &statement.kind {
+        prefix.iter().all(|statement| match &statement.kind {
                 StatementKind::Import(import) => import.level == 0
-                    && import.member.is_some()
                     && !import.wildcard_member
                     && !import.local.text.starts_with("__")
-                    && import.module == self.files[provider].module,
+                    && import.module == self.files[provider].module
+                    && import.member.as_deref().is_some_and(|name| {
+                        self.local(provider, name, END).is_some_and(|id| matches!(self.symbols[id].binding, Binding::Definition(..)))
+                    }),
                 StatementKind::Define(class) => passive_registry_class(class),
                 StatementKind::Assign { names, value: Some(value), annotation: None } => {
                     matches!(names.as_slice(), [name]
                         if !name.text.starts_with("__")
                             && self.scopes[scope].names.get(name.text.as_str()).is_some_and(|ids| ids.len() == 1))
-                        && self.plain_provider_constructor(scope, value, statement.at).is_some()
+                        && (self.plain_provider_constructor(scope, value, statement.at).is_some()
+                            || class_aliases && matches!(value.kind, ExpressionKind::Name(_))
+                                && matches!(self.probe_identity(scope, value, statement.at), Value::Callable(invocation)
+                                    if !invocation.verified && self.symbols[invocation.target].scope == scope
+                                        && self.is_class(invocation.target)))
                 }
                 _ => false,
             })
+    }
+
+    pub(super) fn source_registry_member_store(
+        &mut self,
+        scope: ScopeId,
+        statement: &Statement,
+    ) -> bool {
+        self.terminal_registry_member(scope)
+            .is_some_and(|installed| position(installed.store_at) == position(statement.at))
+    }
+
+    fn terminal_registry_member(&mut self, scope: ScopeId) -> Option<InstalledWriter<'a>> {
+        if !self.terminal_proofs || self.files.len() != 2 || scope != self.scopes[scope].file {
+            return None;
+        }
+        let [prefix @ .., store, last] = self.scopes[scope].body else {
+            return None;
+        };
+        let StatementKind::WriteAttribute {
+            receiver: alias,
+            member,
+            value: Some(callback),
+        } = &store.kind
+        else {
+            return None;
+        };
+        let StatementKind::Evaluate(call) = &last.kind else {
+            return None;
+        };
+        let ExpressionKind::Call {
+            function,
+            arguments,
+            keywords,
+        } = &call.kind
+        else {
+            return None;
+        };
+        let ExpressionKind::Member(receiver, called) = &function.kind else {
+            return None;
+        };
+        if member != called
+            || member.starts_with("__")
+            || !arguments.is_empty()
+            || !keywords.is_empty()
+            || !matches!(alias.kind, ExpressionKind::Name(_))
+            || !matches!(callback.kind, ExpressionKind::Name(_))
+        {
+            return None;
+        }
+        let writer = self.imported_registry_writer(scope, callback, store.at)?;
+        let class = self.plain_provider_constructor(scope, receiver, last.at)?;
+        let symbol = &self.symbols[class];
+        let Binding::Definition(definition, class_scope) = symbol.binding else {
+            return None;
+        };
+        // A passive root class has no inherited descriptors or custom slot
+        // handling. The only class mutation adds this previously empty slot.
+        if symbol.scope != scope
+            || !passive_registry_class(definition)
+            || self.scopes[class_scope].names.contains_key(member.as_str())
+            || !matches!(self.probe_identity(scope, alias, store.at), Value::Callable(invocation)
+                if !invocation.verified && invocation.target == class)
+            || writer.operation != ListOperation::Append
+            || !self.closed_registry_prefix(scope, &writer, prefix, true)
+        {
+            return None;
+        }
+        Some(InstalledWriter {
+            writer: writer.target,
+            class,
+            receiver,
+            store_at: store.at,
+            call_at: call.at,
+        })
     }
 
     fn registry_argument(

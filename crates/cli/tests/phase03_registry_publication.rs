@@ -125,3 +125,34 @@ fn publication_requires_known_storage_and_bounded_receiver_operands() {
         );
     }
 }
+
+#[test]
+fn a_new_class_method_can_publish_its_bound_receiver() {
+    let call =
+        "Alias = Worker\nfrom bridge import accept\nAlias.publish = accept\nWorker().publish()\n";
+    let source = format!("{RECEIVER}{call}");
+    let (code, report) = scan(&source, APPEND, true);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    assert!(
+        publication_evidence(&report, "worker.Worker.start"),
+        "{report}"
+    );
+
+    for invalid in [
+        source.replace("Alias = Worker", "class Other: pass\nAlias = Other"),
+        source.replace(
+            "class Worker:",
+            "class Worker:\n    def publish(self): return None",
+        ),
+        format!("{source}Worker.publish = None\n"),
+    ] {
+        let (code, report) = scan(&invalid, APPEND, true);
+        assert_eq!(code, 2, "{report}");
+        assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+        assert!(
+            !publication_evidence(&report, "worker.Worker.start"),
+            "{report}"
+        );
+    }
+}
