@@ -71,6 +71,7 @@ mod pydantic;
 mod sanic;
 mod source_properties;
 mod source_provider_calls;
+mod source_registry;
 mod starlette;
 mod subclass_discovery;
 mod terminal;
@@ -743,6 +744,7 @@ pub(super) fn analyze_with_verification(
         by_location: BTreeMap::new(),
         read: BTreeSet::new(),
         namespace_exports: BTreeMap::new(),
+        source_registry_writers: BTreeMap::new(),
         factory_returns: BTreeMap::new(),
         direct: BTreeSet::new(),
         conditional: BTreeMap::new(),
@@ -1032,6 +1034,7 @@ struct Graph<'a> {
     by_location: BTreeMap<(ScopeId, usize, usize), SymbolId>,
     read: BTreeSet<SymbolId>,
     namespace_exports: BTreeMap<ScopeId, Vec<Export>>,
+    source_registry_writers: BTreeMap<SymbolId, (ScopeId, Location)>,
     factory_returns: BTreeMap<SymbolId, FactoryReturns>,
     direct: BTreeSet<SymbolId>,
     conditional: BTreeMap<SymbolId, Vec<RangeInclusive<[usize; 2]>>>,
@@ -6868,6 +6871,20 @@ impl<'a> Graph<'a> {
                     return;
                 }
                 if self.phase03
+                    && self.walk_source_registry_call(
+                        function,
+                        CallArguments {
+                            scope,
+                            before,
+                            at: expr.at,
+                            positional: arguments,
+                            keywords,
+                        },
+                    )
+                {
+                    return;
+                }
+                if self.phase03
                     && arguments.is_empty()
                     && keywords.is_empty()
                     && let ExpressionKind::DeferredLambda(body) = &function.kind
@@ -9485,6 +9502,7 @@ impl<'a> Graph<'a> {
         if full_phase03_body
             && (self.terminal_module_lookup_bodies.contains(&scope)
                 || self.record_caller_frame_read(scope)
+                || self.defer_source_registry_writer(scope)
                 || self.walk_module_subclass_discovery(scope).is_some())
         {
             return true;
@@ -13565,6 +13583,7 @@ impl<'a> Graph<'a> {
             self.retain_discovered_subclasses(&mut reach);
             self.retain_caller_frame_reads(&reach);
             self.report_literal_mapping_reads(&reach);
+            self.report_unproved_registry_writers(&reach);
             self.report_django_widget_data_gets(&reach);
             self.report_flask_parameter_hooks(&reach);
         }
@@ -14665,6 +14684,7 @@ fn is_deferred_possible_edge(kind: &str) -> bool {
         || matches!(
             kind,
             django_checks::CALLBACK
+                | source_registry::PUBLICATION
                 | celery::LOGGING_CALLBACK
                 | django_forms::VALIDATION_HOOK
                 | "logging_factory"

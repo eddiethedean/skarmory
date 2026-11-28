@@ -1,0 +1,127 @@
+use std::fs;
+use std::process::Command;
+
+use serde_json::Value;
+
+const RECEIVER: &str = "class Worker:\n    def start(self): return self.finish()\n    def finish(self): return self.start()\n";
+const APPEND: &str = "published = []\ndef accept(value): published.append(value)\n";
+const EXTEND: &str = "published = []\ndef accept(value): published.extend(value)\n";
+
+fn scan(source: &str, external: &str, grep_verify: bool) -> (i32, Value) {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("worker.py"), source).unwrap();
+    fs::write(root.path().join("bridge.py"), external).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_skarmory"));
+    command
+        .current_dir(root.path())
+        .env_remove("SKYLOS_CONFIG_FILE")
+        .env_remove("SKYLOS_POLICY_BASE")
+        .env_remove("SKYLOS_SYNCED_POLICY_FILE")
+        .args([
+            ".",
+            "--profile",
+            "skylos-0.3",
+            "--json",
+            "--confidence",
+            "0",
+        ]);
+    if !grep_verify {
+        command.arg("--no-grep-verify");
+    }
+    let result = command.output().unwrap();
+    let exit = result.status.code().expect("skarmory exited normally");
+    let json = serde_json::from_slice(&result.stdout)
+        .unwrap_or_else(|error| panic!("{error}: {result:?}"));
+    (exit, json)
+}
+
+fn publication_evidence(report: &Value, name: &str) -> bool {
+    report["dead_code_evidence"]["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|symbol| {
+            symbol["qualified_name"] == name
+                && symbol["evidence"].as_array().unwrap().iter().any(|edge| {
+                    edge["kind"] == "registry_publication" && edge["certainty"] == "possible"
+                })
+        })
+}
+
+#[test]
+fn terminal_publication_tracks_receivers_in_a_source_owned_list() {
+    let chooser = format!("{APPEND}def choose(): return __debug__\n");
+    for (caller, provider) in [
+        (
+            "from bridge import accept\na = Worker()\naccept(a)\n",
+            APPEND,
+        ),
+        (
+            "from bridge import accept\na = Worker()\naccept(a.start)\n",
+            APPEND,
+        ),
+        (
+            "from bridge import accept\naccept(Worker().__class__)\n",
+            APPEND,
+        ),
+        (
+            "from bridge import accept\naccept(Worker() or None)\n",
+            APPEND,
+        ),
+        (
+            "from bridge import accept, choose\naccept(Worker() if choose() else None)\n",
+            &chooser,
+        ),
+        (
+            "from bridge import accept\naccept([Worker() for _ in (1,)])\n",
+            APPEND,
+        ),
+        (
+            "from bridge import accept\naccept(Worker() for _ in (1,))\n",
+            EXTEND,
+        ),
+    ] {
+        for grep in [false, true] {
+            let (code, report) = scan(&format!("{RECEIVER}{caller}"), provider, grep);
+            assert_eq!(code, 0, "{report}");
+            assert_eq!(report["coverage"]["status"], "complete", "{report}");
+            assert!(
+                publication_evidence(&report, "worker.Worker.start"),
+                "{report}"
+            );
+            for name in ["start", "finish"] {
+                assert!(
+                    !report["unused_functions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|item| item["name"] == name),
+                    "{report}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn publication_requires_known_storage_and_bounded_receiver_operands() {
+    for (caller, provider) in [
+        (
+            "accept(Worker())\n",
+            "def accept(value): unknown_consumer(value)\n",
+        ),
+        ("accept(Worker())\nprint('later')\n", APPEND),
+        ("accept(Worker() for _ in (1,))\n", APPEND),
+        ("accept([Worker() for _ in (1,) if check()])\n", APPEND),
+        ("accept(unknown_receiver())\n", APPEND),
+    ] {
+        let source = format!("{RECEIVER}from bridge import accept\n{caller}");
+        let (code, report) = scan(&source, provider, true);
+        assert_eq!(code, 2, "{report}");
+        assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+        assert!(
+            !publication_evidence(&report, "worker.Worker.start"),
+            "{report}"
+        );
+    }
+}
