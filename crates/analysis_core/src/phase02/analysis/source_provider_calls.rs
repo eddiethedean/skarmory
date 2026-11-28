@@ -3,6 +3,8 @@
 use super::*;
 
 pub(super) const LITERAL_TEXT_CALL: &str = "source_provider_literal_text_call";
+pub(super) const SHUTDOWN_REGISTRATION: &str = "atexit_provider_registration";
+const SHUTDOWN_DISPATCH: &str = "atexit_provider_call";
 const MAX_PROVIDER_CALLS: usize = 32;
 const MAX_PROVIDER_ASSIGNMENTS: usize = 32;
 
@@ -33,7 +35,150 @@ pub(super) struct FreshProviderArgument {
     assignment: Option<(Location, Location)>,
 }
 
+pub(super) struct ShutdownProviderCall {
+    caller: ScopeId,
+    at: Location,
+    class: SymbolId,
+}
+
 impl<'a> Graph<'a> {
+    pub(super) fn record_shutdown_provider_call(
+        &mut self,
+        callback: &Value,
+        call: CallArguments<'_>,
+    ) -> bool {
+        let (scope, at) = (call.scope, call.before);
+        let Value::Callable(invocation) = callback else {
+            return false;
+        };
+        let [_, receiver] = call.positional else {
+            return false;
+        };
+        let owner = invocation.target;
+        let Binding::Definition(wrapper, _) = self.symbols[owner].binding else {
+            return false;
+        };
+        if !self.terminal_proofs
+            || scope != self.scopes[scope].file
+            || self.symbols[owner].scope != scope
+            || invocation.verified
+            || invocation.implicit_descriptor_receiver
+            || !matches!(invocation.receiver, Receiver::Ordinary)
+            || !call.keywords.is_empty()
+            || !field_dispatch::plain_method(wrapper, 1)
+            || !wrapper.annotations.is_empty()
+            || !matches!(wrapper_return(wrapper), Some((_, returned, None))
+                if provider_member(returned).is_some_and(|(receiver, _, args)|
+                    receiver == wrapper.parameters[0].text && args.is_empty()))
+        {
+            return false;
+        }
+        let [import, prefix @ .., last] = self.scopes[scope].body else {
+            return false;
+        };
+        let (StatementKind::Import(import), StatementKind::Evaluate(expr)) =
+            (&import.kind, &last.kind)
+        else {
+            return false;
+        };
+        if position(expr.at) != position(call.at)
+            || position(last.at) != position(at)
+            || !matches!(&expr.kind, ExpressionKind::Call { function, .. }
+                if matches!(&function.kind, ExpressionKind::Name(name) if name == &import.local.text))
+            || !self.closed_atexit_provider(scope, import, at)
+            || !prefix
+                .iter()
+                .all(|statement| self.quiet_atexit_prefix(scope, statement, wrapper))
+        {
+            return false;
+        }
+        let Some(class) = self.plain_provider_constructor(scope, receiver, at) else {
+            return false;
+        };
+        let access = (scope, END);
+        if !self.plain_default_provider(class, access, &BTreeSet::new())
+            || self.source_class_lineage_may_change(class, access)
+            || self
+                .class_member_at(class, "__del__", 0, Some(access))
+                .is_some()
+        {
+            return false;
+        }
+        self.shutdown_provider_calls.insert(
+            owner,
+            ShutdownProviderCall {
+                caller: scope,
+                at,
+                class,
+            },
+        );
+        self.invoke(scope, *invocation, SHUTDOWN_REGISTRATION, "possible", at);
+        true
+    }
+
+    fn closed_atexit_provider(&self, scope: ScopeId, import: &Import, at: Location) -> bool {
+        let Some(project) = self.discovery else {
+            return false;
+        };
+        let app = &self.files[scope];
+        let access = (scope, at);
+        if import.level != 0
+            || import.member.as_deref() != Some("register")
+            || import.wildcard_member
+            || !project.root_flat_module_unambiguous(&app.path, &app.module)
+            || !project.top_level_module_absent("atexit")
+            || self.imported_module_write("atexit", access).is_some()
+            || self
+                .module_member_write("atexit", "register", access)
+                .is_some()
+        {
+            return false;
+        }
+        if import.module == "atexit" {
+            return self.files.len() == 1;
+        }
+        let Some(&provider) = self.modules.get(import.module.as_str()) else {
+            return false;
+        };
+        let file = &self.files[provider];
+        self.files.len() == 2
+            && provider != scope
+            && !super::super::wildcards::cpython_initial_module(&file.module)
+            && project.root_flat_module_unambiguous(&file.path, &file.module)
+            && matches!(self.scopes[provider].body, [Statement { kind: StatementKind::Import(reexport), .. }]
+                if reexport.level == 0 && reexport.module == "atexit"
+                    && reexport.member.as_deref() == Some("register")
+                    && reexport.local.text == "register" && !reexport.wildcard_member)
+    }
+
+    fn quiet_atexit_prefix(
+        &mut self,
+        scope: ScopeId,
+        statement: &Statement,
+        wrapper: &Definition,
+    ) -> bool {
+        match &statement.kind {
+            StatementKind::Define(definition) => {
+                std::ptr::eq(definition, wrapper) || quiet_atexit_class(definition)
+            }
+            StatementKind::Evaluate(Expression {
+                kind:
+                    ExpressionKind::Call {
+                        function,
+                        arguments,
+                        keywords,
+                    },
+                ..
+            }) if keywords.is_empty()
+                && matches!(&function.kind, ExpressionKind::Name(name) if name == &wrapper.name.text) =>
+            {
+                matches!(arguments.as_slice(), [argument]
+                    if self.plain_provider_constructor(scope, argument, statement.at).is_some())
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn invoke_unpacked_source_provider(
         &mut self,
         callee: Value,
@@ -456,7 +601,7 @@ impl<'a> Graph<'a> {
             if invalidated.contains(&owner) {
                 continue;
             }
-            let calls: Vec<_> = self
+            let mut calls: Vec<_> = self
                 .direct_arguments
                 .get(&owner)
                 .into_iter()
@@ -483,9 +628,26 @@ impl<'a> Graph<'a> {
                         call.conditional,
                         receivers,
                         call.bound_class,
+                        false,
                     )
                 })
                 .collect();
+            if possible
+                && let Some(call) = self.shutdown_provider_calls.get(&owner)
+                && reach.scopes.contains(&call.caller)
+            {
+                calls.push((
+                    call.caller,
+                    call.at,
+                    true,
+                    Some(vec![ProviderInput::Class(FreshProviderArgument {
+                        class: call.class,
+                        assignment: None,
+                    })]),
+                    None,
+                    true,
+                ));
+            }
             if calls.is_empty() || calls.len() > MAX_PROVIDER_CALLS {
                 reach.resolved_source_provider_calls.remove(&owner);
                 continue;
@@ -494,9 +656,14 @@ impl<'a> Graph<'a> {
                 .evidence
                 .range((owner, "", "")..)
                 .take_while(|&&(target, _, _)| target == owner)
-                .any(|&(_, kind, _)| !matches!(kind, "direct_call" | "type_reference"));
-            for (caller, at, conditional, input, bound_class) in calls {
-                let access = (caller, at);
+                .any(|&(_, kind, _)| {
+                    !matches!(
+                        kind,
+                        "direct_call" | "type_reference" | SHUTDOWN_REGISTRATION
+                    )
+                });
+            for (caller, at, conditional, input, bound_class, shutdown) in calls {
+                let access = (caller, if shutdown { END } else { at });
                 if site.bound_wrapper
                     && !bound_class.is_some_and(|class| {
                         self.plain_default_provider(class, access, &invalidated)
@@ -531,21 +698,25 @@ impl<'a> Graph<'a> {
                     let unpacked = self
                         .unpacked_source_provider_calls
                         .contains(&(caller, position(at)));
-                    if (unpacked || site.bound_wrapper && !literal_text_dispatch)
+                    if (shutdown || unpacked || site.bound_wrapper && !literal_text_dispatch)
                         && !self.source_provider_returns_scalar(target, &invalidated, 0)
                     {
                         self.scope_issue(
                             caller,
                             at,
                             "unresolved_finalizer",
-                            if unpacked {
+                            if shutdown {
+                                "the shutdown provider call may return a value with an unmodeled finalizer"
+                            } else if unpacked {
                                 "the unpacked provider call may return a value with an unmodeled finalizer"
                             } else {
                                 "the bound provider call may return a value with an unmodeled finalizer"
                             },
                         );
                     }
-                    self.direct.insert(target);
+                    if !shutdown {
+                        self.direct.insert(target);
+                    }
                     if let Some(class) = receiver {
                         reach
                             .deferred_method_receivers
@@ -553,7 +724,9 @@ impl<'a> Graph<'a> {
                             .or_default()
                             .insert(class);
                     }
-                    let kind = if literal_text_dispatch {
+                    let kind = if shutdown {
+                        SHUTDOWN_DISPATCH
+                    } else if literal_text_dispatch {
                         LITERAL_TEXT_CALL
                     } else {
                         "direct_call"
@@ -766,6 +939,20 @@ impl<'a> Graph<'a> {
             }
         }
     }
+}
+
+fn quiet_atexit_class(definition: &Definition) -> bool {
+    definition.kind == DefinitionKind::Class
+        && !definition.name.text.starts_with("__")
+        && definition.decorators.is_empty()
+        && definition.bases.is_empty()
+        && !definition.has_class_keywords()
+        && body_without_docstring(definition).iter().all(|statement| {
+            matches!(&statement.kind, StatementKind::Define(method)
+                if method.kind == DefinitionKind::Function && !method.name.text.starts_with("__")
+                    && closures::passive_definition(method)
+                    && module_import_timing::quiet_initializer_return(method))
+        })
 }
 
 fn collect_opaque_provider_arguments(value: &Value, targets: &mut BTreeSet<SymbolId>) {

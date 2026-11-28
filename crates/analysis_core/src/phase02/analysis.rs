@@ -766,6 +766,7 @@ pub(super) fn analyze_with_verification(
         source_property_invocations: Vec::new(),
         constructor_hook_stores: Vec::new(),
         source_provider_calls: BTreeMap::new(),
+        shutdown_provider_calls: BTreeMap::new(),
         source_factory_method_calls: Vec::new(),
         unpacked_source_provider_calls: BTreeSet::new(),
         source_provider_invalidated: None,
@@ -1052,6 +1053,7 @@ struct Graph<'a> {
     source_property_invocations: Vec<source_properties::SourcePropertyInvocation>,
     constructor_hook_stores: Vec<field_dispatch::ConstructorHookStore>,
     source_provider_calls: BTreeMap<SymbolId, source_provider_calls::SourceProviderCall<'a>>,
+    shutdown_provider_calls: BTreeMap<SymbolId, source_provider_calls::ShutdownProviderCall>,
     source_factory_method_calls: Vec<provider_factory::FactoryMethodCall>,
     unpacked_source_provider_calls: BTreeSet<(ScopeId, [usize; 2])>,
     source_provider_invalidated: Option<BTreeSet<SymbolId>>,
@@ -8661,6 +8663,9 @@ impl<'a> Graph<'a> {
         } = call;
         if let Some((callback, forwarded)) = positional.split_first() {
             let callback = self.identity_with_dormant_declarations(scope, callback, before, 0);
+            if self.record_shutdown_provider_call(&callback, call) {
+                return;
+            }
             let forwards_arguments = !forwarded.is_empty() || !keywords.is_empty();
             if self.retain_atexit_callback(scope, callback, at, forwards_arguments) {
                 for argument in forwarded
@@ -14634,7 +14639,10 @@ fn is_deferred_possible_edge(kind: &str) -> bool {
 }
 
 fn is_atexit_edge(kind: &str) -> bool {
-    matches!(kind, "atexit_registration" | "atexit_argument")
+    matches!(
+        kind,
+        "atexit_registration" | "atexit_argument" | source_provider_calls::SHUTDOWN_REGISTRATION
+    )
 }
 
 fn is_typing_annotated(value: &Value) -> bool {
