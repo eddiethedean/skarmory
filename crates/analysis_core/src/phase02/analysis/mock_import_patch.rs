@@ -29,7 +29,12 @@ pub(super) const MOCK_PROVIDER_MEMBERS: &[(&str, &[&str])] = &[
     ("pkgutil", &["_NAME_PATTERN", "importlib", "resolve_name"]),
     ("functools", &["partial", "update_wrapper", "wraps"]),
     ("importlib", &["import_module"]),
-    ("inspect", &["isawaitable"]),
+    ("asyncio", &["iscoroutinefunction"]),
+    ("asyncio.coroutines", &["inspect", "iscoroutinefunction"]),
+    (
+        "inspect",
+        &["_has_code_flag", "isawaitable", "iscoroutinefunction"],
+    ),
     ("builtins", &["__import__"]),
 ];
 // unittest.mock and pkgutil add these imports to the logging dependency set

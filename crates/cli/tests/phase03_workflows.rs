@@ -191,6 +191,21 @@ fn stdlib_mock_patch_rejects_replaced_module_lookup() {
             .any(|issue| { issue["kind"] == "unresolved_context_manager" }),
         "{report}"
     );
+
+    let app = concat!(
+        "from unittest import mock\nimport inspect\nimport time\n",
+        "def replaced(obj): raise RuntimeError('changed')\n",
+        "setattr(inspect, 'iscoroutinefunction', replaced)\n",
+        "with mock.patch('target.os'):\n    assert time\n",
+    );
+    let root = project(&[("app.py", app), ("target.py", "import os\n")]);
+    let report = scan(root.path(), &["--confidence", "0"], 2);
+    assert!(
+        items(&report, "analysis_errors")
+            .iter()
+            .any(|issue| { issue["kind"] == "unresolved_context_manager" }),
+        "{report}"
+    );
 }
 
 #[test]
