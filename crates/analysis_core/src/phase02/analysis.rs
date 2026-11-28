@@ -18816,6 +18816,42 @@ def factory():
     }
 
     #[test]
+    fn phase03_comprehension_elements_require_default_protocols() {
+        let inherited_repr = r#"def label(): return "ran the helper"
+class Base:
+    def __repr__(self): return label()
+class Worker(Base): pass
+workers = [Worker() for item in (1,)]
+print(workers)
+"#;
+        let exported_iterator = r#"__all__ = ["build"]
+def open_cursor(): return iter(())
+class Worker:
+    def __iter__(self): return open_cursor()
+def build():
+    return [Worker() for item in (1,)]
+"#;
+        for (source, line) in [(inherited_repr, 6), (exported_iterator, 6)] {
+            let report = analyze_phase03(&[module("main.py", "main", source)], &[]);
+            assert!(
+                report.issues.iter().any(|issue| {
+                    issue.kind == "unsupported_construct" && issue.line == Some(line)
+                }),
+                "{:?}",
+                report.issues
+            );
+        }
+
+        // No instances carrying the iterator hook escape through the empty list.
+        let empty = exported_iterator.replace("(1,)", "()");
+        let report = analyze_phase03(&[module("main.py", "main", &empty)], &[]);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert!(!report.evidence.iter().any(|edge| {
+            edge.full_name == "main.Worker.__iter__" || edge.full_name == "main.open_cursor"
+        }));
+    }
+
+    #[test]
     fn phase03_source_descriptor_binds_its_actual_instance() {
         let source = r#"class Descriptor:
     def __get__(self, instance, owner):

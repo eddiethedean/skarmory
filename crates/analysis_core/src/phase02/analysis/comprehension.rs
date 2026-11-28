@@ -59,7 +59,19 @@ impl Graph<'_> {
         }
         let class = self.plain_provider_constructor(scope, element, before)?;
         let access = (scope, before);
-        (self.plain_default_provider(class, access, &BTreeSet::new())
+        if !self.plain_default_provider(class, access, &BTreeSet::new()) {
+            return None;
+        }
+        let (lineage, resolved) = self.class_lineage(class);
+        // A consumer of the list can invoke an element's special methods.
+        // The generic sequence and export models do not track that dispatch.
+        (resolved
+            && lineage.iter().all(|&body| {
+                self.scopes[body]
+                    .names
+                    .keys()
+                    .all(|name| !(name.starts_with("__") && name.ends_with("__")))
+            })
             && self
                 .class_member_at(class, "__del__", 0, Some(access))
                 .is_none())
