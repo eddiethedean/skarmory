@@ -104,9 +104,9 @@ impl<'a> Graph<'a> {
         if provider_class == class
             || self.has_unmodeled_class_write(class)
             || self.source_class_may_change(class, access)
-            || self.source_class_may_change(provider_class, access)
             || !self.class_discovery_writes(class, access.0).is_empty()
             || !self.plain_default_provider(provider_class, access, &BTreeSet::new())
+            || self.source_class_lineage_may_change(provider_class, access)
             || self
                 .class_member_at(provider_class, "__del__", 0, Some(access))
                 .is_some()
@@ -168,16 +168,15 @@ impl<'a> Graph<'a> {
             self.plain_provider_constructor(scope, receiver, before) == Some(class)
         }) && let Some(callback) = self.aliased_method_value(class, &store, (scope, before))
         {
-            if self.source_provider_returns_scalar(callback.target, &BTreeSet::new(), 0) {
-                return Some(Value::Callable(callback));
+            if !self.source_provider_returns_scalar(callback.target, &BTreeSet::new(), 0) {
+                self.scope_issue(
+                    scope,
+                    before,
+                    "unresolved_finalizer",
+                    "the constructor-installed method may return a value with an unmodeled finalizer",
+                );
             }
-            self.scope_issue(
-                scope,
-                before,
-                "unresolved_finalizer",
-                "the constructor-installed method may return a value with an unmodeled finalizer",
-            );
-            return Some(Value::Unknown);
+            return Some(Value::Callable(callback));
         }
         self.scope_issue(
             scope,

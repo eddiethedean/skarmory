@@ -1557,6 +1557,38 @@ fn constructor_receiver_alias_replaces_the_method_of_a_fresh_instance() {
             .any(|issue| issue["kind"] == "unresolved_finalizer"),
         "{report}"
     );
+    assert!(
+        items(&report["dead_code_evidence"], "symbols")
+            .iter()
+            .any(|symbol| {
+                symbol["qualified_name"] == "worker.Replacement.perform"
+                    && items(symbol, "evidence")
+                        .iter()
+                        .any(|edge| edge["kind"] == "direct_call")
+            }),
+        "{report}"
+    );
+
+    let inherited_allocator = source
+        .replace(
+            "class Replacement:",
+            "class Base: pass\nclass Replacement(Base):",
+        )
+        .replace(
+            "\nService().perform()\n",
+            "\nclass Redirected:\n    def perform(self): called()\n\
+             def allocate(cls): return Redirected()\n\
+             def configure(): setattr(Base, '__new__', staticmethod(allocate))\n\
+             configure()\nService().perform()\n",
+        );
+    let root = project(&[("worker.py", &inherited_allocator)]);
+    let report = scan(root.path(), &["--json", "--confidence", "0"], 2);
+    assert!(
+        items(&report["coverage"], "issues")
+            .iter()
+            .any(|issue| issue["kind"] == "unresolved_descriptor"),
+        "{report}"
+    );
 }
 
 #[test]

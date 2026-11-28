@@ -8988,8 +8988,8 @@ impl<'a> Graph<'a> {
         }
         let access = (call.scope, call.before);
         if ![owner, receiver].into_iter().all(|class| {
-            !self.source_class_may_change(class, access)
-                && self.plain_default_provider(class, access, &BTreeSet::new())
+            self.plain_default_provider(class, access, &BTreeSet::new())
+                && !self.source_class_lineage_may_change(class, access)
                 && self
                     .class_member_at(class, "__del__", 0, Some(access))
                     .is_none()

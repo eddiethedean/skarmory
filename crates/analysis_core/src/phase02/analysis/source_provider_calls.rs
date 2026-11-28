@@ -484,6 +484,7 @@ impl<'a> Graph<'a> {
                 if site.bound_wrapper
                     && !bound_class.is_some_and(|class| {
                         self.plain_default_provider(class, access, &invalidated)
+                            && !self.source_class_lineage_may_change(class, access)
                             && self
                                 .class_member_at(class, "__del__", 0, Some(access))
                                 .is_none()

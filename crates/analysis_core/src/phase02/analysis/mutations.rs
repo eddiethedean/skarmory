@@ -2842,6 +2842,23 @@ impl<'a> Graph<'a> {
         self.source_receiver_may_change(SourceReceiver::Class(class), access, None)
     }
 
+    pub(super) fn source_class_lineage_may_change(
+        &mut self,
+        class: SymbolId,
+        access: (ScopeId, Location),
+    ) -> bool {
+        if self.mutations.source_receiver_writes.is_empty() {
+            return false;
+        }
+        let (lineage, resolved) = self.class_lineage(class);
+        !resolved
+            || lineage.into_iter().any(|scope| {
+                self.scopes[scope]
+                    .owner
+                    .is_some_and(|class| self.source_class_may_change(class, access))
+            })
+    }
+
     pub(super) fn source_instance_member_may_change(
         &self,
         class: SymbolId,
