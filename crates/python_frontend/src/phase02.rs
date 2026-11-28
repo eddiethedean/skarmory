@@ -946,6 +946,38 @@ fn literal_public_export_edit(statement: &Stmt) -> Option<&[Expr]> {
         .then_some(values)
 }
 
+fn inert_export_prefix(statement: &Statement) -> bool {
+    match &statement.kind {
+        StatementKind::Evaluate(value) => matches!(value.kind, ExpressionKind::Text(_)),
+        StatementKind::Assign {
+            value: Some(value),
+            annotation: None,
+            ..
+        } => inert_export_value(value),
+        StatementKind::Define(definition) => {
+            definition.decorators.is_empty()
+                && definition.defaults.is_empty()
+                && definition.annotations.is_empty()
+                && (definition.kind != DefinitionKind::Class
+                    || definition.bases.is_empty()
+                        && !definition.has_class_keywords()
+                        && definition.body.iter().all(inert_export_prefix))
+        }
+        _ => false,
+    }
+}
+
+fn inert_export_value(value: &Expression) -> bool {
+    match &value.kind {
+        ExpressionKind::Text(_)
+        | ExpressionKind::Scalar(_)
+        | ExpressionKind::Bool(_)
+        | ExpressionKind::None => true,
+        ExpressionKind::Sequence { items, .. } => items.iter().all(inert_export_value),
+        _ => false,
+    }
+}
+
 impl<'a, 'ast: 'a> Visitor<'ast> for LocalBindings<'a> {
     fn visit_stmt(&mut self, statement: &'ast Stmt) {
         if let Stmt::Nonlocal(node) = statement {
@@ -1489,7 +1521,7 @@ impl Lowering<'_> {
         {
             return Ok(false);
         }
-        let [.., source, export] = result.as_mut_slice() else {
+        let [prefix @ .., source, export] = result.as_mut_slice() else {
             return Ok(false);
         };
         let StatementKind::Assign {
@@ -1539,6 +1571,9 @@ impl Lowering<'_> {
             || !items
                 .iter()
                 .all(|item| matches!(item.kind, ExpressionKind::Text(_)))
+            // Either assignment could release an earlier value. Its finalizer
+            // could change either operand before the edit runs.
+            || !prefix.iter().all(inert_export_prefix)
         {
             return Ok(false);
         }

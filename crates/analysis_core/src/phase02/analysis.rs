@@ -8657,7 +8657,8 @@ impl<'a> Graph<'a> {
         } = call;
         if let Some((callback, forwarded)) = positional.split_first() {
             let callback = self.identity_with_dormant_declarations(scope, callback, before, 0);
-            if self.retain_atexit_callback(scope, callback, at) {
+            let forwards_arguments = !forwarded.is_empty() || !keywords.is_empty();
+            if self.retain_atexit_callback(scope, callback, at, forwards_arguments) {
                 for argument in forwarded
                     .iter()
                     .chain(keywords.iter().map(|(_, value)| value))
@@ -8672,15 +8673,23 @@ impl<'a> Graph<'a> {
             scope,
             at,
             "unresolved_callback",
-            "atexit.register requires a bounded synchronous callback as its first positional argument",
+            "atexit.register requires a bounded synchronous callback and supported arguments",
         );
     }
 
-    fn retain_atexit_callback(&mut self, scope: ScopeId, value: Value, at: Location) -> bool {
+    fn retain_atexit_callback(
+        &mut self,
+        scope: ScopeId,
+        value: Value,
+        at: Location,
+        forwards_arguments: bool,
+    ) -> bool {
         match value {
             Value::Callable(invocation)
                 if !invocation.verified
                     && !matches!(invocation.receiver, Receiver::Explicit(_))
+                    && !(forwards_arguments
+                        && self.is_bound_metaclass_subclass_lookup(invocation))
                     && matches!(self.symbols[invocation.target].binding,
                         Binding::Definition(definition, _) if definition.kind == DefinitionKind::Function) =>
             {
@@ -8690,7 +8699,7 @@ impl<'a> Graph<'a> {
             Value::Alternatives(values) => {
                 let mut resolved = true;
                 for value in values {
-                    resolved &= self.retain_atexit_callback(scope, value, at);
+                    resolved &= self.retain_atexit_callback(scope, value, at, forwards_arguments);
                 }
                 resolved
             }
@@ -10453,6 +10462,7 @@ impl<'a> Graph<'a> {
                         scope,
                         Value::Callable(Invocation::ordinary(target)),
                         decorator.at,
+                        false,
                     )
                 {
                     return true;
@@ -10895,6 +10905,7 @@ impl<'a> Graph<'a> {
             scope,
             Value::Callable(Invocation::ordinary(target)),
             decorator.at,
+            !forwarded.is_empty(),
         )
     }
 
@@ -15496,6 +15507,10 @@ print(choose(True))
         let report = analyze_phase03(&[regular(source)], &[]);
         assert!(report.issues.is_empty(), "{:?}", report.issues);
         assert_eq!(names(&report, Category::Function), ["_private", "extra"]);
+        let inert_overwrite = format!("name = 'previous'\n__all__ = ['previous']\n{source}");
+        let report = analyze_phase03(&[regular(&inert_overwrite)], &[]);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert_eq!(names(&report, Category::Function), ["_private", "extra"]);
         let duplicate = source.replace("['keep']", "['missing']");
         let report = analyze_phase03(&[regular(&duplicate)], &[]);
         assert!(
@@ -15518,6 +15533,31 @@ print(choose(True))
             &[],
         );
         assert!(!report.issues.is_empty(), "unbound star-import member");
+    }
+
+    #[test]
+    fn named_export_edits_abstain_when_an_overwritten_value_can_finalize() {
+        for overwritten in ["__all__", "selected"] {
+            let source = format!(
+                "def old(): return 1\ndef live(): return 2\n\
+                 class ExportList:\n    def __del__(self): selected.append('live')\n\
+                 {overwritten} = ExportList()\nselected = ['old']\n__all__ = []\n\
+                 __all__.extend(selected)\n"
+            );
+            let file = AnalyzedFile {
+                facts: skarmory_python::phase02::extract_with_project_wildcards(&source).unwrap(),
+                ..module("app.py", "app", "")
+            };
+            let report = analyze_phase03(&[file], &[]);
+            assert!(
+                report
+                    .issues
+                    .iter()
+                    .any(|issue| issue.kind == "unresolved_call"),
+                "overwriting {overwritten}: {:?}",
+                report.issues
+            );
+        }
     }
 
     #[test]
@@ -15569,6 +15609,32 @@ print(choose(True))
                     .evidence
                     .iter()
                     .all(|edge| edge.kind != "subclass_discovery")
+            );
+        }
+    }
+
+    #[test]
+    fn atexit_checks_forwarded_arguments_for_a_passive_metaclass_lookup() {
+        let setup = "class Meta(type):\n    def __subclasses__(cls): return []\n\
+                     class Base(metaclass=Meta): pass\n\
+                     lookup = Base.__subclasses__\nfrom atexit import register\n";
+        for (arguments, complete) in [("", true), (", 1", false), (", cls=Base", false)] {
+            let source = format!("{setup}register(lookup{arguments})\n");
+            let report = analyze_phase03(&[module("app.py", "app", &source)], &[]);
+            assert_eq!(report.issues.is_empty(), complete, "{:?}", report.issues);
+            assert_eq!(
+                report
+                    .issues
+                    .iter()
+                    .any(|issue| issue.kind == "unresolved_callback"),
+                !complete,
+            );
+            assert_eq!(
+                report.evidence.iter().any(|edge| {
+                    edge.full_name == "app.Meta.__subclasses__"
+                        && edge.kind == "atexit_registration"
+                }),
+                complete,
             );
         }
     }
