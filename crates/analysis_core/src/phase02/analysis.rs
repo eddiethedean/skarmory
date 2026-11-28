@@ -4548,10 +4548,7 @@ impl<'a> Graph<'a> {
                 self.class_member_at(id, "__init_subclass__", 0, Some((scope, at)))
             }
             Value::TypingGenericAlias
-                if single_base
-                    && !subclass.has_class_keywords()
-                    && subclass.decorators.is_empty()
-                    && body_without_docstring(subclass).is_empty() =>
+                if single_base && typing_generics::passive_generic_declaration(subclass) =>
             {
                 None
             }
@@ -9137,8 +9134,15 @@ impl<'a> Graph<'a> {
             }
             ExpressionKind::Subscript { value, index } => {
                 self.quoted_annotation_reads(scope, value, before, quoted, next);
-                let Value::Provider(name) = self.probe_identity(scope, value, before) else {
-                    return;
+                let name = match self.probe_identity(scope, value, before) {
+                    Value::Provider(name) => name,
+                    Value::Callable(invocation)
+                        if self.bounded_generic_annotation(invocation, (scope, before)) =>
+                    {
+                        self.quoted_annotation_reads(scope, index, before, quoted, next);
+                        return;
+                    }
+                    _ => return,
                 };
                 if matches!(
                     name.as_str(),
@@ -19243,7 +19247,7 @@ print(workers)
     #[test]
     fn phase03_genuine_generic_base_preserves_local_forward_references() {
         let source = r#"from typing import Generic, TypeVar
-from types_local import Parameter
+from pkg.core import Parameter
 
 T = TypeVar("T")
 class Literal(Generic[T]):
@@ -19251,21 +19255,30 @@ class Literal(Generic[T]):
 
 def use(value: Literal["Parameter"] = None):
     return value
-
-use()
 "#;
         let run = |text: &str| {
             analyze_phase03(
                 &[
-                    module("main.py", "main", text),
-                    module("types_local.py", "types_local", "class Parameter: pass\n"),
+                    module("main.py", "main", "from pkg.mod import use\nuse()\n"),
+                    module("pkg/__init__.py", "pkg", ""),
+                    module("pkg/core.py", "pkg.core", "class Parameter: pass\n"),
+                    module("pkg/mod.py", "pkg.mod", text),
                 ],
                 &[],
             )
         };
         let report = run(source);
         assert!(report.issues.is_empty(), "{:?}", report.issues);
-        assert!(names(&report, Category::Import).is_empty());
+        assert!(!report.findings.iter().any(|finding| {
+            finding.category == Category::Import && finding.name == "Parameter"
+        }));
+
+        let literal = "from typing import Literal\nfrom pkg.core import Parameter\n\
+                       def use(value: Literal[\"Parameter\"] = None): return value\n";
+        let report = run(literal);
+        assert!(report.findings.iter().any(|finding| {
+            finding.category == Category::Import && finding.name == "Parameter"
+        }));
 
         for invalid in [
             source.replace("Generic[T]", "Generic[str]"),

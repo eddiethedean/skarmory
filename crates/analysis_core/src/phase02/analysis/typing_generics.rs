@@ -30,6 +30,33 @@ impl Graph<'_> {
             && self.unchanged_typing_generic_providers(access)
     }
 
+    pub(super) fn bounded_generic_annotation(
+        &mut self,
+        invocation: Invocation,
+        access: (ScopeId, Location),
+    ) -> bool {
+        let source = &self.symbols[invocation.target];
+        let Binding::Definition(definition, _) = source.binding else {
+            return false;
+        };
+        let [base] = definition.bases.as_slice() else {
+            return false;
+        };
+        !invocation.verified
+            && definition.kind == DefinitionKind::Class
+            && passive_generic_declaration(definition)
+            && self.unchanged_typing_generic_providers(access)
+            && !self.source_class_may_change(invocation.target, access)
+            && !self.has_unmodeled_class_write(invocation.target)
+            && self
+                .class_discovery_writes(invocation.target, access.0)
+                .is_empty()
+            && matches!(
+                self.probe_identity(source.scope, base, definition.name.at),
+                Value::TypingGenericAlias
+            )
+    }
+
     fn unchanged_typing_generic_providers(&self, access: (ScopeId, Location)) -> bool {
         !self.modules.contains_key("typing")
             && self.imported_module_write("typing", access).is_none()
@@ -43,4 +70,10 @@ impl Graph<'_> {
                         .is_none()
                 })
     }
+}
+
+pub(super) fn passive_generic_declaration(definition: &Definition) -> bool {
+    !definition.has_class_keywords()
+        && definition.decorators.is_empty()
+        && body_without_docstring(definition).is_empty()
 }
