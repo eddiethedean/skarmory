@@ -601,6 +601,7 @@ impl<'a> Graph<'a> {
             if invalidated.contains(&owner) {
                 continue;
             }
+            let factory = matches!(site.receiver, ProviderReceiver::Factory { .. });
             let mut calls: Vec<_> = self
                 .direct_arguments
                 .get(&owner)
@@ -622,6 +623,16 @@ impl<'a> Graph<'a> {
                             }
                         })
                         .flatten();
+                    let scalar_arguments = factory.then(|| {
+                        site.supplied
+                            .iter()
+                            .map(|argument| {
+                                closures::inert_default(argument)
+                                    || matches!(&argument.kind, ExpressionKind::Name(name)
+                                        if call.values.get(name).is_some_and(factory_argument_is_scalar))
+                            })
+                            .collect::<Vec<_>>()
+                    });
                     (
                         call.caller,
                         call.at,
@@ -629,6 +640,7 @@ impl<'a> Graph<'a> {
                         receivers,
                         call.bound_class,
                         false,
+                        scalar_arguments,
                     )
                 })
                 .collect();
@@ -646,6 +658,7 @@ impl<'a> Graph<'a> {
                     })]),
                     None,
                     true,
+                    None,
                 ));
             }
             if calls.is_empty() || calls.len() > MAX_PROVIDER_CALLS {
@@ -662,7 +675,7 @@ impl<'a> Graph<'a> {
                         "direct_call" | "type_reference" | SHUTDOWN_REGISTRATION
                     )
                 });
-            for (caller, at, conditional, input, bound_class, shutdown) in calls {
+            for (caller, at, conditional, input, bound_class, shutdown, scalar_arguments) in calls {
                 let access = (caller, if shutdown { END } else { at });
                 if site.bound_wrapper
                     && !bound_class.is_some_and(|class| {
@@ -698,13 +711,14 @@ impl<'a> Graph<'a> {
                     let unpacked = self
                         .unpacked_source_provider_calls
                         .contains(&(caller, position(at)));
-                    let factory = matches!(site.receiver, ProviderReceiver::Factory { .. });
                     if (shutdown
                         || unpacked
                         || factory
                         || site.bound_wrapper && !literal_text_dispatch)
                         && !self.source_provider_returns_scalar(target, &invalidated, 0)
-                        && !self.factory_returns_scalar_argument(site, target, receiver.is_some())
+                        && !scalar_arguments.as_deref().is_some_and(|arguments| {
+                            self.factory_returns_inert_value(target, receiver.is_some(), arguments)
+                        })
                     {
                         self.scope_issue(
                             caller,
@@ -761,41 +775,32 @@ impl<'a> Graph<'a> {
         self.source_provider_invalidated = Some(invalidated);
     }
 
-    fn factory_returns_scalar_argument(
+    fn factory_returns_inert_value(
         &self,
-        site: SourceProviderCall<'_>,
         target: SymbolId,
         bound_receiver: bool,
+        scalar_arguments: &[bool],
     ) -> bool {
-        let ProviderReceiver::Factory { selector, .. } = site.receiver else {
-            return false;
-        };
         let Binding::Definition(method, _) = self.symbols[target].binding else {
             return false;
         };
         let [
             Statement {
-                kind:
-                    StatementKind::Return(Some(Expression {
-                        kind: ExpressionKind::Name(returned),
-                        ..
-                    })),
+                kind: StatementKind::Return(Some(returned)),
                 ..
             },
         ] = body_without_docstring(method)
         else {
             return false;
         };
-        method
+        let scalar_parameters: BTreeSet<_> = method
             .parameters
             .iter()
             .skip(usize::from(bound_receiver))
-            .zip(site.supplied)
-            .any(|(parameter, argument)| {
-                &parameter.text == returned
-                    && (closures::inert_default(argument)
-                        || matches!(&argument.kind, ExpressionKind::Name(name) if name == selector))
-            })
+            .zip(scalar_arguments)
+            .filter_map(|(parameter, &is_scalar)| is_scalar.then_some(parameter.text.as_str()))
+            .collect();
+        inert_factory_return(returned, &scalar_parameters, true, 0)
     }
 
     pub(super) fn source_provider_returns_scalar(
@@ -981,6 +986,42 @@ impl<'a> Graph<'a> {
                 );
             }
         }
+    }
+}
+
+fn factory_argument_is_scalar(value: &Value) -> bool {
+    let scalar = |value: &Value| value.is_builtin_scalar() || matches!(value, Value::Integer(_));
+    match value {
+        Value::Alternatives(values) => {
+            !values.is_empty() && values.len() <= MAX_PROVIDER_CALLS && values.iter().all(scalar)
+        }
+        _ => scalar(value),
+    }
+}
+
+fn inert_factory_return(
+    expression: &Expression,
+    scalar_parameters: &BTreeSet<&str>,
+    allow_containers: bool,
+    depth: usize,
+) -> bool {
+    if depth >= MAX_BINDING_CHAIN {
+        return false;
+    }
+    let scalar =
+        |value: &Expression| inert_factory_return(value, scalar_parameters, false, depth + 1);
+    let inert =
+        |value: &Expression| inert_factory_return(value, scalar_parameters, true, depth + 1);
+    match &expression.kind {
+        ExpressionKind::Name(name) => scalar_parameters.contains(name.as_str()),
+        // Lowering accepts only the default conversion and format specifier.
+        ExpressionKind::FormattedString(parts) => parts.iter().all(scalar),
+        ExpressionKind::Sequence { items, .. } if allow_containers => items.iter().all(inert),
+        ExpressionKind::Dictionary(items) if allow_containers => {
+            let (pairs, remainder) = items.as_chunks::<2>();
+            remainder.is_empty() && pairs.iter().all(|[key, value]| scalar(key) && inert(value))
+        }
+        _ => closures::inert_default(expression),
     }
 }
 

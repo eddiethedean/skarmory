@@ -2065,8 +2065,10 @@ dispatch_literal('other')
         assert!(items(&report, "unused_functions").is_empty(), "{report}");
     }
     let nonselector = r#"def cleanup(): print('cleanup')
+def render(): return 'formatted'
 class Resource:
     def __del__(self): cleanup()
+    def __format__(self, spec): return render()
 class Local:
     def run(self, value): return value
 class Other:
@@ -2078,16 +2080,19 @@ def dispatch(name, value):
     return make(name).run(value)
 dispatch('local', Resource())
 "#;
-    let root = project(&[("app.py", nonselector)]);
-    let report = scan(root.path(), &["--json", "--confidence", "90"], 2);
-    assert!(
-        report["coverage"]["issues"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|issue| { issue["kind"] == "unresolved_finalizer" }),
-        "{report}"
-    );
+    for returned in ["value", "{'resource': value}", "[f'{value}']"] {
+        let source = nonselector.replace("return value", &format!("return {returned}"));
+        let root = project(&[("app.py", &source)]);
+        let report = scan(root.path(), &["--json", "--confidence", "90"], 2);
+        assert!(
+            report["coverage"]["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|issue| issue["kind"] == "unresolved_finalizer"),
+            "{returned}: {report}"
+        );
+    }
 }
 
 #[test]
