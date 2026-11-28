@@ -233,7 +233,7 @@ to fresh local names. An overwrite can release an object and run its finalizer.
 
 The inventory accounts for all 80 cases in the pinned
 `test_method_reachability.py` and `test_method_reachability_safety.py` suites.
-All 80 pass on frozen Skylos. The unchanged assertions qualify 57 cases on
+All 80 pass on frozen Skylos. The unchanged assertions qualify 63 cases on
 the installed Skarmory SDK and two on the native CLI in the local macOS
 ARM64 CPython 3.11 replay. CI checks that the frozen pytest IDs match the
 SDK and CLI inventory entries and replays the mapped cases on Linux.
@@ -271,6 +271,12 @@ a source-owned getter that returns a fresh instance. The analyzer checks
 that the constructors and method bindings are stable and reports incomplete
 coverage when a temporary may run a finalizer.
 
+Literal receiver loops can reach each method in a finite tuple of fresh
+instances. The analyzer can also follow an explicit receiver passed to an
+unbound source method, a fresh method replacement written through a constructor
+alias, and an immediate call through a closed source descriptor. Returning a
+bounded list of fresh receivers records possible use of their public methods.
+
 File-only scans and directory scans with effective additional exclusions
 abstain from reporting unrooted, statically referenced methods and their
 callees. The same policy applies to functions called only from unreachable
@@ -293,7 +299,7 @@ retains an unused function in a selected file, and removes one outside it.
 The changed-file report uses
 the same abstention for unrooted groups as the other partial reports.
 [Projection control issue](https://github.com/eddiethedean/skarmory/issues/172)
-The remaining 21 method cases have diagnostic receipts and block publication.
+The remaining 15 method cases have diagnostic receipts and block publication.
 
 Explicit `bool()` calls and `assert` reuse the native truth-test model.
 The analyzer follows `__bool__` when present and falls back to `__len__`
@@ -305,7 +311,7 @@ model leaves coverage incomplete.
 The frozen reference checks all 101 cases in `test_dead_code_local_bindings.py`,
 `test_dead_code_import_evidence.py`, and `test_provider_method_precision.py`.
 The inventory preserves the original assertions, fixture setup and grep modes.
-The installed-wheel replay qualifies 11 local-binding cases, 18 import-evidence
+The installed-wheel replay qualifies 12 local-binding cases, 31 import-evidence
 cases, and 34 provider-method cases. Imports read in bounded quoted type
 annotations count as uses, including imports on each feasible conditional
 path. The analyzer skips `Literal` values and `Annotated` metadata when
@@ -329,6 +335,13 @@ nor the replacement can be called before the overwrite has completed.
 Calls, decorators, and assignments that could release a finalizer keep
 this analysis incomplete.
 
+Bounded initializer calls resolve imports at the actual invocation site.
+This covers inherited methods, captured callable aliases, and decorators
+that call a known reader and return their original argument. Calls from
+selected fallback arms read the bindings installed by those arms. At module
+scope an annotation without a right-hand side leaves the runtime binding in
+place.
+
 The local-binding cases distinguish same-named module variables and class
 fields. Bounded standard logging reads the actual lexical binding used as a
 logger or module receiver. Handler configuration, receiver escape, and other
@@ -337,6 +350,9 @@ reads only the owning class field. Reading a field of a returned literal class
 retains that field. Passing the factory call directly to `print` retains the
 class's public fields in the pinned profile. Discarding the result leaves its
 fields unread.
+An unmodified `sys._getframe(1)` can read a literal Boolean local from a
+proven synchronous caller. Other caller locals receive no use evidence.
+Calls that may originate from an unbounded frame leave coverage incomplete.
 
 The import cases require a bounded annotated lazy export to resolve the
 requested provider member. A real dotted attribute reference reads an attached
@@ -362,12 +378,12 @@ actual target from a literal.
 
 Diagnostics retain incomplete coverage, failed assertions, and cases where
 the native report cannot establish the evidence required by the assertion.
-The remaining 38 cases carry no release credit.
+The remaining 24 cases carry no release credit.
 
 ### Dead-code proof regressions
 
 All 63 frozen cases in `test_dead_code_proof_regressions.py` pass on Skylos.
-The installed Skarmory SDK qualifies 46 public analysis cases with the
+The installed Skarmory SDK qualifies 47 public analysis cases with the
 original assertions. Seven internal lazy-export cases qualify against the
 native engine. The analyzer can match a type-only import to the exact name
 and provider returned by a bounded lazy getter, including a getter that
@@ -394,8 +410,11 @@ when the application source is served from the fact cache.
 A bounded call to builtin `__subclasses__` retains directly derived classes
 from modules loaded before that call. Dormant callers, conditional imports that
 do not execute, and declarations reached only after the call supply no
-discovery evidence. The diagnostics record the remaining eight SDK cases. The workflow checks the
-complete frozen case list against the SDK, CLI, and engine inventory entries.
+discovery evidence. In a bounded import cycle, an extension can import a base
+class published before the cycle. The base module's own `__subclasses__`
+classmethod uses ordinary method dispatch. The diagnostics record the seven
+remaining SDK cases. The workflow checks the complete frozen case list against
+the SDK, CLI, and engine inventory entries.
 
 ### Reachability integration
 
@@ -416,10 +435,10 @@ and misses after source edits or repeated scans of external configuration.
 
 The frozen workflow runs 38 reviewed cases from `test/test_analyzer.py` by
 their class-qualified pytest IDs. They cover package surfaces, source
-selection, suppressions, and reachability. Twenty-eight qualify through the
+selection, suppressions, and reachability. Thirty-two qualify through the
 installed SDK, including four cases for `# noqa: F401`. The native
 frontend associates that directive with the Python import aliases it covers,
-and the Rust report retains each suppression as evidence. Nine cases have
+and the Rust report retains each suppression as evidence. Five cases have
 diagnostic receipts and one still requires a candidate port. The
 malformed-configuration replay verifies that the installed SDK warns about
 unusable legacy fields in a discovered `pyproject.toml` and still reports
@@ -430,6 +449,11 @@ scanned directly or under a conventional Python source directory. A closed
 cycle of dormant callers supplies no independent reference. Conventional
 `lib` and `python` directories keep their project-qualified names and resolve
 short package imports within their own source boundary.
+
+Unused method findings include the declaring class in the compatibility
+display name. Plain `typing.Protocol` declarations support bounded class
+initialization. Their concrete methods earn reachability through the actual
+receiver at each supported direct or forwarded callsite.
 
 The frontend folds consecutive literal additions to a fresh `__all__` list
 into the declared export list. This covers list `+=` with a literal list or
