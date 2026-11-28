@@ -283,9 +283,15 @@ fn phase03_guarded_import_rejects_mutated_source_members() {
         "except ImportError:\n    print('fallback')\n",
         "else:\n    print(read(1))\n",
     );
+    let cache = tempfile::tempdir().unwrap();
     for (mutation, expected) in [
         ("delattr(core, 'other')", 0),
+        ("False and delattr(core, 'read')", 0),
         ("delattr(core, 'read')", 2),
+        ("enabled = True\nenabled and delattr(core, 'read')", 2),
+        ("removed = delattr(core, 'read')", 2),
+        ("print(delattr(core, 'read'))", 2),
+        ("def unused(arg=delattr(core, 'read')): pass", 2),
         ("name = 'read'\ndelattr(core, name)", 2),
         ("def remove(): delattr(core, 'read')\nremove()", 2),
         (
@@ -308,8 +314,100 @@ fn phase03_guarded_import_rejects_mutated_source_members() {
                     .any(|issue| issue["kind"] == "unresolved_optional_import"),
                 "{report}"
             );
+            assert!(
+                report["dead_code_evidence"]["symbols"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|symbol| {
+                        symbol["qualified_name"] != "pkg.core.read"
+                            || symbol["evidence"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .all(|edge| edge["kind"] != "direct_call")
+                    }),
+                "{report}"
+            );
+        }
+        if mutation.starts_with("enabled = True") {
+            let flags = [
+                "--json",
+                "--confidence",
+                "0",
+                "--workers",
+                "4",
+                "--cache-dir",
+                cache.path().to_str().unwrap(),
+            ];
+            for _ in 0..2 {
+                let mut cached = scan(root, &flags, expected);
+                cached.as_object_mut().unwrap().remove("cache");
+                assert_eq!(cached, report);
+            }
         }
     }
+}
+
+#[test]
+fn phase03_settled_import_rejects_cross_module_rebinding() {
+    let root = project(&[
+        ("pkg/__init__.py", ""),
+        ("pkg/core.py", "def read(): print('IMPORTED')\n"),
+        (
+            "api.py",
+            concat!(
+                "from pkg.core import read\n",
+                "def read(): print('MODULE')\n",
+                "print('INIT')\n",
+                "def use(): return read()\n",
+            ),
+        ),
+        ("app.py", ""),
+    ]);
+    let root = root.path();
+    for (member, status) in [("unrelated", 0), ("read", 2)] {
+        fs::write(
+            root.join("app.py"),
+            format!(
+                "import api\ndef replacement(): print('REPLACEMENT')\nsetattr(api, '{member}', replacement)\napi.use()\n"
+            ),
+        )
+        .unwrap();
+        let report = scan(root, &["--json", "--confidence", "0"], status);
+        let reads_original =
+            report["dead_code_evidence"]["symbols"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|symbol| {
+                    symbol["qualified_name"] == "api.read"
+                        && symbol["evidence"].as_array().unwrap().iter().any(|edge| {
+                            edge["kind"] == "direct_call" && edge["certainty"] == "certain"
+                        })
+                });
+        assert_eq!(reads_original, status == 0, "{report}");
+    }
+}
+
+#[test]
+fn phase03_warning_dispatch_rejects_a_nested_reflective_sink() {
+    let root = project(&[(
+        "app.py",
+        concat!(
+            "import warnings\n",
+            "def emit(message, category, filename, lineno, file=None, line=None): print('WARNING')\n",
+            "_registered = setattr(warnings, 'showwarning', emit)\n",
+            "warnings.warn('message', FutureWarning)\n",
+        ),
+    )]);
+    let report = scan(root.path(), &["--json", "--confidence", "0"], 2);
+    assert!(
+        !items(&report, "unused_functions")
+            .iter()
+            .any(|item| item["full_name"] == "app.emit"),
+        "{report}"
+    );
 }
 
 #[test]

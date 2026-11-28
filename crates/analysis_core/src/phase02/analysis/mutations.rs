@@ -148,6 +148,7 @@ impl<'a> Graph<'a> {
             matches!(symbol.binding, Binding::Import(import) if import.level == 0
                 && matches!(import.module.split('.').next(), Some("flask" | "flask_login" | "mcp")))
         });
+        self.register_settled_import_members();
         self.index_command_namespaces();
         for file in 0..self.files.len() {
             self.index_module_mutations(
@@ -167,6 +168,7 @@ impl<'a> Graph<'a> {
 
     fn index_deferred_proof_writes(&mut self, scope: ScopeId, body: &[Statement]) {
         for statement in body {
+            self.index_statement_proof_expressions(scope, statement);
             match &statement.kind {
                 StatementKind::WriteAttribute {
                     receiver, member, ..
@@ -203,6 +205,272 @@ impl<'a> Graph<'a> {
                 StatementKind::Return(_) | StatementKind::Raise(_) => break,
                 _ => {}
             }
+        }
+    }
+
+    fn index_statement_proof_expressions(&mut self, scope: ScopeId, statement: &Statement) {
+        let before = statement.at;
+        let visit = |graph: &mut Self, value| {
+            graph.index_expression_proof_writes(scope, before, value, true);
+        };
+        match &statement.kind {
+            StatementKind::Evaluate(value) | StatementKind::Return(Some(value)) => {
+                // The existing mutation pass handles a standalone reflective call.
+                self.index_expression_proof_writes(scope, before, value, false);
+            }
+            StatementKind::Define(definition) => {
+                for value in definition
+                    .decorators
+                    .iter()
+                    .chain(&definition.defaults)
+                    .chain(&definition.bases)
+                    .chain(&definition.metaclass)
+                {
+                    visit(self, value);
+                }
+                if !self.files[self.scopes[scope].file]
+                    .facts
+                    .postponed_annotations
+                {
+                    for value in &definition.annotations {
+                        visit(self, value);
+                    }
+                }
+            }
+            StatementKind::Assign {
+                value, annotation, ..
+            } => {
+                if let Some(value) = value {
+                    visit(self, value);
+                }
+                if !self.files[self.scopes[scope].file]
+                    .facts
+                    .postponed_annotations
+                    && self.scopes[scope]
+                        .owner
+                        .is_none_or(|owner| self.is_class(owner))
+                    && let Some(annotation) = annotation
+                {
+                    visit(self, annotation);
+                }
+            }
+            StatementKind::If { test: value, .. }
+            | StatementKind::AssignUnpack { value, .. }
+            | StatementKind::GuardedLazyUnpack { value, .. }
+            | StatementKind::Assert(value)
+            | StatementKind::Raise(Some(value))
+            | StatementKind::DiscardedComprehension(value) => visit(self, value),
+            StatementKind::With { items, .. } => {
+                for (value, _) in items {
+                    visit(self, value);
+                }
+            }
+            StatementKind::WriteAttribute {
+                receiver, value, ..
+            }
+            | StatementKind::WriteModuleEntry {
+                mapping: receiver,
+                value,
+                ..
+            } => {
+                for value in value.iter().chain(std::iter::once(receiver)) {
+                    visit(self, value);
+                }
+            }
+            StatementKind::WriteCeleryConfigEntry {
+                mapping,
+                key,
+                value,
+            } => {
+                for value in value.iter().chain([mapping, key]) {
+                    visit(self, value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn index_expression_proof_writes(
+        &mut self,
+        scope: ScopeId,
+        before: Location,
+        expression: &Expression,
+        include_root: bool,
+    ) {
+        let visit = |graph: &mut Self, child| {
+            graph.index_expression_proof_writes(scope, before, child, true);
+        };
+        match &expression.kind {
+            ExpressionKind::Call {
+                function,
+                arguments,
+                keywords,
+            }
+            | ExpressionKind::SingleArgumentExpansion {
+                function,
+                arguments,
+                keywords,
+            } => {
+                visit(self, function);
+                for argument in arguments
+                    .iter()
+                    .chain(keywords.iter().map(|(_, value)| value))
+                {
+                    visit(self, argument);
+                }
+            }
+            ExpressionKind::ForwardingCall {
+                function,
+                positional,
+                keywords,
+            } => {
+                visit(self, function);
+                visit(self, positional);
+                visit(self, keywords);
+            }
+            ExpressionKind::KeywordMappingCall {
+                function,
+                arguments,
+                mapping,
+            } => {
+                visit(self, function);
+                for argument in arguments {
+                    visit(self, argument);
+                }
+                visit(self, mapping);
+            }
+            ExpressionKind::RepeatedKeywordCall {
+                function,
+                arguments,
+            } => {
+                visit(self, function);
+                for argument in arguments {
+                    visit(self, argument);
+                }
+            }
+            ExpressionKind::Boolean { and, values } => {
+                for value in values {
+                    visit(self, value);
+                    if self.indexed_bool(scope, value, before, 1) == Some(!and) {
+                        break;
+                    }
+                }
+            }
+            ExpressionKind::Conditional {
+                test,
+                body,
+                otherwise,
+            } => {
+                visit(self, test);
+                let known = self.indexed_bool(scope, test, before, 1);
+                if known != Some(false) {
+                    visit(self, body);
+                }
+                if known != Some(true) {
+                    visit(self, otherwise);
+                }
+            }
+            ExpressionKind::Comprehension {
+                form,
+                iterators,
+                elements,
+            } => {
+                // Constructing a generator evaluates only its outer iterable.
+                for iterator in iterators {
+                    visit(self, &iterator.iterable);
+                    if matches!(form, ComprehensionForm::Generator)
+                        || matches!(&iterator.iterable.kind,
+                            ExpressionKind::Sequence { items, .. } if items.is_empty())
+                    {
+                        return;
+                    }
+                    for filter in &iterator.filters {
+                        visit(self, filter);
+                        if self.indexed_bool(scope, filter, before, 1) == Some(false) {
+                            return;
+                        }
+                    }
+                }
+                for element in elements {
+                    visit(self, element);
+                }
+            }
+            ExpressionKind::FormattedString(values)
+            | ExpressionKind::Sequence { items: values, .. }
+            | ExpressionKind::Dictionary(values)
+            | ExpressionKind::Addition(values)
+            | ExpressionKind::Divide(values)
+            | ExpressionKind::Operands(values) => {
+                for value in values {
+                    visit(self, value);
+                }
+            }
+            ExpressionKind::IdentityDefaultLambda(value)
+            | ExpressionKind::Member(value, _)
+            | ExpressionKind::Not(value)
+            | ExpressionKind::Await(value) => visit(self, value),
+            ExpressionKind::Subscript {
+                value: left,
+                index: right,
+            }
+            | ExpressionKind::Membership {
+                element: left,
+                container: right,
+                ..
+            }
+            | ExpressionKind::Compare { left, right, .. }
+            | ExpressionKind::OrderingComparison { left, right } => {
+                visit(self, left);
+                visit(self, right);
+            }
+            _ => {}
+        }
+        if include_root && matches!(expression.kind, ExpressionKind::Call { .. }) {
+            let reads = std::mem::take(&mut self.read);
+            self.index_expression_reflection(scope, before, expression);
+            self.read = reads;
+        }
+    }
+
+    fn index_expression_reflection(
+        &mut self,
+        scope: ScopeId,
+        before: Location,
+        expression: &Expression,
+    ) {
+        if scope != self.scopes[scope].file {
+            self.index_deferred_attribute_call(scope, before, expression, true);
+            return;
+        }
+        let Some((receiver, member, _)) = self.attribute_mutation(scope, before, expression) else {
+            return;
+        };
+        let resolved = self.probe_identity(scope, receiver, before);
+        let Some(module) = self.proof_receiver_module(&resolved) else {
+            return;
+        };
+        let member = match self.probe_identity(scope, member, before) {
+            Value::Text(member) => Some(member),
+            _ => None,
+        };
+        let protected = self.protected_module_members(&module);
+        for slot in protected
+            .into_iter()
+            .filter(|slot| member.as_ref().is_none_or(|name| slot == name))
+        {
+            // The containing expression can control whether this call runs and
+            // which later operands observe it. Invalidate proofs using that slot.
+            self.mutations
+                .members
+                .entry(ReceiverKey::Module(module.clone()))
+                .or_default()
+                .entry(slot)
+                .or_default()
+                .push(Write {
+                    file: scope,
+                    at: expression.at,
+                    value: MemberWriteValue::Ambiguous,
+                });
         }
     }
 
@@ -666,6 +934,7 @@ impl<'a> Graph<'a> {
     ) {
         for statement in body {
             let at = statement.at;
+            self.index_statement_proof_expressions(file, statement);
             match &statement.kind {
                 StatementKind::WriteAttribute {
                     receiver,

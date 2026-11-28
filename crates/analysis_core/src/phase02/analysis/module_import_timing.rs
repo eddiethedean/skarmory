@@ -101,6 +101,40 @@ impl Graph<'_> {
         members.extend([member, "__class__", "__getattr__"].map(str::to_owned));
     }
 
+    pub(super) fn register_settled_import_members(&mut self) {
+        for file in 0..self.files.len() {
+            let watched: BTreeSet<_> = self.scopes[file]
+                .names
+                .iter()
+                .filter_map(|(&name, bindings)| {
+                    let [initial, replacement] = bindings.as_slice() else {
+                        return None;
+                    };
+                    let Binding::Import(import) = self.symbols[*initial].binding else {
+                        return None;
+                    };
+                    let simple_replacement = match self.symbols[*replacement].binding {
+                        Binding::Definition(definition, _) => {
+                            definition.kind == DefinitionKind::Function
+                        }
+                        Binding::Variable(Some(value), _) => {
+                            matches!(&value.kind, ExpressionKind::Name(value) if value == name)
+                        }
+                        _ => false,
+                    };
+                    (simple_replacement && self.quiet_callable_import(file, import))
+                        .then(|| name.to_owned())
+                })
+                .collect();
+            if !watched.is_empty() {
+                self.guarded_import_members
+                    .entry(self.files[file].module.clone())
+                    .or_default()
+                    .extend(watched);
+            }
+        }
+    }
+
     pub(super) fn settled_module_import_read(
         &mut self,
         scope: ScopeId,
@@ -118,6 +152,9 @@ impl Graph<'_> {
             || self.symbols[reader].scope != file
             || self.scopes[file].open_wildcard
             || self.has_module_binding_write(file, name)
+            || self
+                .module_member_write(&self.files[file].module, name, (scope, expression.at))
+                .is_some()
         {
             return None;
         }
