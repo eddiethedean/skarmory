@@ -483,6 +483,14 @@ struct ReceiverCall {
     bounded_comparison: bool,
 }
 
+struct LiteralLoopLifetime {
+    scope: ScopeId,
+    at: Location,
+    call_at: Location,
+    receivers: Vec<Value>,
+    discarded_results: Vec<Value>,
+}
+
 struct DirectArguments {
     caller: ScopeId,
     at: Location,
@@ -774,6 +782,7 @@ pub(super) fn analyze_with_verification(
         has_iteration_hooks: false,
         iteration_locals: Vec::new(),
         literal_loop_targets: BTreeSet::new(),
+        literal_loop_lifetimes: Vec::new(),
         grep_verify: verification.is_some(),
         dynamic_references: BTreeSet::new(),
         grep_import_declarations: BTreeMap::new(),
@@ -904,6 +913,7 @@ pub(super) fn analyze_with_verification(
         graph.suite(scope, body);
     }
     if phase03 {
+        graph.check_literal_loop_lifetimes();
         graph.resolve_fresh_field_invocations();
         graph.resolve_source_property_invocations();
         graph.collect_logging_configs();
@@ -1054,6 +1064,7 @@ struct Graph<'a> {
     has_iteration_hooks: bool,
     iteration_locals: Vec<([usize; 2], Value)>,
     literal_loop_targets: BTreeSet<(ScopeId, &'a str)>,
+    literal_loop_lifetimes: Vec<LiteralLoopLifetime>,
     grep_verify: bool,
     dynamic_references: BTreeSet<(ScopeId, SymbolId, usize, usize)>,
     grep_import_declarations: BTreeMap<SymbolId, SymbolId>,
@@ -9206,6 +9217,72 @@ impl<'a> Graph<'a> {
         }
     }
 
+    fn check_literal_loop_lifetimes(&mut self) {
+        if self.literal_loop_lifetimes.is_empty() {
+            return;
+        }
+        // Function bodies can mutate a receiver or a callback. Consult the
+        // completed walk before trusting either lifetime proof.
+        let mut invalidated = self.field_callback_replacements();
+        invalidated.extend(self.escaped_field_callbacks());
+        invalidated.extend(&self.source_provider_opaque_arguments);
+        for lifetime in std::mem::take(&mut self.literal_loop_lifetimes) {
+            let access = (lifetime.scope, lifetime.at);
+            if lifetime
+                .receivers
+                .iter()
+                .any(|value| !self.literal_loop_receiver_is_inert(value, access, &invalidated))
+            {
+                self.scope_issue(
+                    lifetime.scope,
+                    lifetime.at,
+                    "unresolved_finalizer",
+                    "the loop may release a receiver with an unmodeled finalizer",
+                );
+            }
+            if !lifetime.discarded_results.iter().all(|value| {
+                matches!(
+                    value,
+                    Value::Callable(invocation)
+                        if !invocation.verified
+                            && matches!(
+                                self.symbols[invocation.target].binding,
+                                Binding::Definition(definition, _)
+                                    if definition.kind == DefinitionKind::Function
+                                        && !definition.is_generator
+                            )
+                            && self.source_provider_returns_scalar(invocation.target, &invalidated, 0)
+                )
+            }) {
+                self.scope_issue(
+                    lifetime.scope,
+                    lifetime.call_at,
+                    "unresolved_finalizer",
+                    "the discarded method result may have an unmodeled finalizer",
+                );
+            }
+        }
+    }
+
+    fn literal_loop_receiver_is_inert(
+        &mut self,
+        value: &Value,
+        access: (ScopeId, Location),
+        invalidated: &BTreeSet<SymbolId>,
+    ) -> bool {
+        match value {
+            Value::Instance(class) => {
+                self.plain_default_provider(*class, access, invalidated)
+                    && self
+                        .class_member_at(*class, "__del__", 0, Some(access))
+                        .is_none()
+            }
+            Value::Module(_) | Value::InitializedStdlibOs => true,
+            Value::Provider(origin) => matches!(origin.as_str(), "builtins" | "importlib"),
+            _ => value.is_builtin_scalar_or_iterable(),
+        }
+    }
+
     fn suite(&mut self, scope: ScopeId, body: &[Statement]) -> bool {
         let full_phase03_body = self.phase03 && std::ptr::eq(body, self.scopes[scope].body);
         if full_phase03_body && self.record_caller_frame_read(scope) {
@@ -9687,11 +9764,44 @@ impl<'a> Graph<'a> {
                         self.walk(scope, value, at);
                         receivers.push(self.identity(scope, value, at, 0));
                     }
-                    for receiver in receivers {
-                        self.iteration_locals.push((position(target.at), receiver));
+                    let ExpressionKind::Call { function, .. } = &call.kind else {
+                        unreachable!("literal receiver loop body must be a call");
+                    };
+                    let mut discarded_results = Vec::new();
+                    for receiver in &receivers {
+                        self.iteration_locals
+                            .push((position(target.at), receiver.clone()));
                         self.walk(scope, call, at);
+                        if !self
+                            .probe_identity(scope, call, at)
+                            .is_builtin_scalar_or_iterable()
+                        {
+                            discarded_results.push(self.probe_identity(scope, function, at));
+                        }
                         self.iteration_locals.pop();
                     }
+                    // The first assignment can also release an object already
+                    // held by the loop target before evaluating the call.
+                    if let Some(previous) = self.local(scope, &target.text, at)
+                        && !matches!(
+                            self.symbols[previous].binding,
+                            Binding::Deleted | Binding::Variable(None, _)
+                        )
+                    {
+                        let receiver = if self.binding_depends_on_branch(previous, at) {
+                            Value::Unknown
+                        } else {
+                            self.binding_value(previous, 0)
+                        };
+                        receivers.push(receiver);
+                    }
+                    self.literal_loop_lifetimes.push(LiteralLoopLifetime {
+                        scope,
+                        at,
+                        call_at: call.at,
+                        receivers,
+                        discarded_results,
+                    });
                 }
                 StatementKind::LiteralRouteLoop { registration, .. } => {
                     if !self.phase03 || !self.fastapi_literal_route_loop(scope, registration) {

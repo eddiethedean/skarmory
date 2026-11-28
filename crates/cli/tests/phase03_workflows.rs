@@ -1650,6 +1650,57 @@ fn literal_receiver_loop_calls_each_member_and_leaves_the_last_target_bound() {
 }
 
 #[test]
+fn literal_receiver_loop_abstains_for_unmodeled_finalizers() {
+    let prelude = "def release_lock(): print('released')\n\
+                   class Lease:\n    def __del__(self): release_lock()\n";
+    let iteration = "class Final:\n    def run(self): pass\n\
+                     for receiver in (First(), Final()):\n    receiver.run()\n";
+    for (source, reason) in [
+        (
+            format!("{prelude}class First(Lease):\n    def run(self): pass\n{iteration}"),
+            "release a receiver",
+        ),
+        (
+            format!("{prelude}class First:\n    def run(self): return Lease()\n{iteration}"),
+            "discarded method result",
+        ),
+        (
+            format!(
+                "{prelude}receiver = Lease()\nclass First:\n    def run(self): pass\n{iteration}"
+            ),
+            "release a receiver",
+        ),
+    ] {
+        let root = project(&[("worker.py", &source), ("other.py", "pass\n")]);
+        let root = root.path();
+        let cache = tempfile::tempdir().unwrap();
+        let uncached = scan(root, &["--json", "--strict", "--workers", "1"], 2);
+        assert!(
+            items(&uncached["coverage"], "issues").iter().any(|issue| {
+                issue["kind"] == "unresolved_finalizer"
+                    && issue["message"].as_str().unwrap().contains(reason)
+            }),
+            "{uncached}"
+        );
+        assert!(!names(&uncached, "unused_functions").contains(&"release_lock"));
+        let cached_flags = [
+            "--json",
+            "--strict",
+            "--workers",
+            "2",
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+        ];
+        for hits in [0, 2] {
+            let mut cached = scan(root, &cached_flags, 2);
+            assert_eq!(cached["cache"]["hits"], hits);
+            cached.as_object_mut().unwrap().remove("cache");
+            assert_eq!(cached, uncached);
+        }
+    }
+}
+
+#[test]
 fn method_cycle_reports_the_decision_for_each_unused_member() {
     let source = "class Worker:\n    def first(self): return self.second()\n    def second(self): return self.first()\n    def idle(self): return 0\nworker = Worker()\n";
     let root = project(&[("worker.py", source)]);

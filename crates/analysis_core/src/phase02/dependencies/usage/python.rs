@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use skarmory_python::Location;
 use skarmory_python::phase02::{
     DefinitionKind, Expression, ExpressionKind as Expr, Statement, StatementKind as Stmt,
 };
@@ -40,6 +41,7 @@ pub(super) fn collect(
             path: &path,
             supplied,
             locals,
+            iteration_origin: None,
         }
         .suite(
             &file.facts.body,
@@ -53,6 +55,7 @@ struct Python<'a> {
     path: &'a Path,
     supplied: BTreeSet<&'a str>,
     locals: &'a BTreeSet<&'a str>,
+    iteration_origin: Option<(Location, String)>,
 }
 
 type Bindings<'a> = BTreeMap<&'a str, Option<String>>;
@@ -209,11 +212,20 @@ impl<'a> Python<'a> {
                     values,
                     call,
                 } => {
+                    // Every iterable element is evaluated before the loop
+                    // starts, including aliases of the previous target.
+                    let mut origins = Vec::with_capacity(values.len());
                     for value in values {
                         self.expression(value, &bindings);
+                        origins.push(qualified(value, &bindings));
                     }
-                    bindings.insert(&target.text, None);
-                    self.expression(call, &bindings);
+                    for origin in origins {
+                        self.iteration_origin = origin.map(|origin| (target.at, origin));
+                        self.expression(call, &bindings);
+                    }
+                    // The nonempty literal loop leaves its last receiver bound.
+                    let last = self.iteration_origin.take().map(|(_, origin)| origin);
+                    bindings.insert(&target.text, last);
                 }
                 Stmt::LiteralRouteLoop {
                     path, registration, ..
@@ -401,7 +413,7 @@ impl<'a> Python<'a> {
                 arguments,
                 keywords,
             } => {
-                let origin = qualified(function, bindings);
+                let origin = self.expression_origin(function, bindings);
                 let origin = origin.as_deref().unwrap_or_default();
                 if is_import_call(origin) {
                     let target = arguments.first().or_else(|| {
@@ -513,7 +525,7 @@ impl<'a> Python<'a> {
                 ));
             }
             Expr::Member(value, _) => {
-                let origin = qualified(expression, bindings);
+                let origin = self.expression_origin(expression, bindings);
                 let plugin = match origin.as_deref() {
                     Some("pytest.mark.timeout") => Some("pytest-timeout"),
                     Some("pytest.mark.flaky") => Some("pytest-rerunfailures"),
@@ -602,6 +614,21 @@ impl<'a> Python<'a> {
             }
             _ => {}
         }
+    }
+
+    fn expression_origin(
+        &self,
+        expression: &Expression,
+        bindings: &Bindings<'_>,
+    ) -> Option<String> {
+        if let Expr::Member(value, member) = &expression.kind
+            && let Expr::IterationVariable(at) = value.kind
+            && let Some((target, origin)) = &self.iteration_origin
+            && (at.line, at.column) == (target.line, target.column)
+        {
+            return Some(format!("{origin}.{member}"));
+        }
+        qualified(expression, bindings)
     }
 }
 
