@@ -1,6 +1,6 @@
 //! Bounded textual verification over the selected project's configuration.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -10,6 +10,8 @@ use skarmory_python::Location;
 use crate::Issue;
 use crate::phase02::config::Selection;
 use crate::preview_source::{Project, Stamp, read_snapshot};
+
+mod cog;
 
 const MAX_DIRECTORY_ENTRIES: usize = 65_536;
 const MAX_CONFIG_FILES: usize = 256;
@@ -38,15 +40,24 @@ pub(super) struct ConfigReference {
     pub kind: &'static str,
 }
 
+pub(super) struct CogCall {
+    pub module: String,
+    pub source: String,
+    pub member: String,
+    pub reference: ConfigReference,
+}
+
 type Inventory = BTreeMap<PathBuf, Stamp>;
 type References = BTreeMap<String, Vec<ConfigReference>>;
 
 #[derive(Default)]
 pub(super) struct Snapshot {
     inventory: Option<Inventory>,
+    includes_cog: bool,
     module_paths: References,
     qualified_paths: References,
     qualified_names: References,
+    cog_calls: Vec<CogCall>,
     issues: Vec<Issue>,
 }
 
@@ -62,8 +73,19 @@ impl Snapshot {
     }
 
     pub(super) fn read(project: &Project, selection: Option<&Selection>) -> Self {
-        let mut snapshot = Self::default();
-        let inventory = match inventory(project, selection) {
+        Self::read_with_cog(project, selection, false)
+    }
+
+    pub(super) fn read_phase03(project: &Project, selection: Option<&Selection>) -> Self {
+        Self::read_with_cog(project, selection, true)
+    }
+
+    fn read_with_cog(project: &Project, selection: Option<&Selection>, includes_cog: bool) -> Self {
+        let mut snapshot = Self {
+            includes_cog,
+            ..Self::default()
+        };
+        let inventory = match inventory(project, selection, includes_cog) {
             Ok(inventory) => inventory,
             Err(issue) => {
                 snapshot.issues.push(issue);
@@ -80,6 +102,43 @@ impl Snapshot {
                     continue;
                 }
             };
+            if path.extension().is_some_and(|extension| extension == "rst") {
+                match cog::calls(&source, MAX_REFERENCES - references) {
+                    Ok(calls) => {
+                        references += calls.len();
+                        for call in calls {
+                            let Some(source) =
+                                project.unambiguous_sibling_module(path, &call.module)
+                            else {
+                                snapshot.issues.push(Issue::new(
+                                    "unresolved_cog_import", &label,
+                                    "Cog import requires an unambiguous selected sibling Python module",
+                                ).at(call.at));
+                                continue;
+                            };
+                            snapshot.cog_calls.push(CogCall {
+                                module: call.module,
+                                source,
+                                member: call.member,
+                                reference: ConfigReference {
+                                    path: label.clone(),
+                                    at: call.at,
+                                    kind: "cog_block",
+                                },
+                            });
+                        }
+                    }
+                    Err(at) => snapshot.issues.push(
+                        Issue::new(
+                            "unresolved_cog_block",
+                            &label,
+                            "Cog source is outside the bounded import-and-call model",
+                        )
+                        .at(at),
+                    ),
+                }
+                continue;
+            }
             let mut scalars = Scalars::default();
             let mut lines = source.split('\n').enumerate();
             while let Some((line, text)) = lines.next() {
@@ -116,6 +175,10 @@ impl Snapshot {
         }
         snapshot.inventory = Some(inventory);
         snapshot
+    }
+
+    pub(super) fn cog_calls(&self) -> &[CogCall] {
+        &self.cog_calls
     }
 
     fn target(&mut self, target: &str) -> Option<(String, &'static str, &mut References)> {
@@ -174,7 +237,7 @@ impl Snapshot {
 
     pub(super) fn finish(mut self, project: &Project, selection: Option<&Selection>) -> Vec<Issue> {
         if let Some(previous) = self.inventory.take() {
-            match inventory(project, selection) {
+            match inventory(project, selection, self.includes_cog) {
                 Ok(current) if previous != current => self.issues.push(Issue::new(
                     "configuration_changed",
                     ".",
@@ -188,10 +251,27 @@ impl Snapshot {
     }
 }
 
-fn inventory(project: &Project, selection: Option<&Selection>) -> Result<Inventory, Issue> {
+fn inventory(
+    project: &Project,
+    selection: Option<&Selection>,
+    includes_cog: bool,
+) -> Result<Inventory, Issue> {
     let mut files = BTreeMap::new();
     let mut entries = 0;
     let mut bytes = 0;
+    let cog_directories: BTreeSet<_> = if includes_cog {
+        project
+            .files
+            .iter()
+            .filter_map(|file| {
+                let path = Path::new(&file.label);
+                (path.extension()? == "py")
+                    .then(|| project.base().join(path.parent().unwrap_or(Path::new(""))))
+            })
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
     for directory in project.verification_directories() {
         let label = project.label(directory);
         let read_error = |error: std::io::Error| Issue::new("grep_read_error", &label, error);
@@ -212,11 +292,14 @@ fn inventory(project: &Project, selection: Option<&Selection>) -> Result<Invento
             }
             let child = child.map_err(read_error)?;
             let path = child.path();
-            if !matches!(
-                path.extension().and_then(|ext| ext.to_str()),
-                Some("yaml" | "yml")
-            ) || selection
-                .is_some_and(|selection| selection.exclusion(&project.label(&path)).is_some())
+            let supported = match path.extension().and_then(|ext| ext.to_str()) {
+                Some("yaml" | "yml") => true,
+                Some("rst") => cog_directories.contains(directory),
+                _ => false,
+            };
+            if !supported
+                || selection
+                    .is_some_and(|selection| selection.exclusion(&project.label(&path)).is_some())
             {
                 continue;
             }

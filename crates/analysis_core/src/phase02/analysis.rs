@@ -29,6 +29,7 @@ mod celery_routes;
 mod class_fields;
 mod class_parameter_calls;
 mod closures;
+mod cog;
 mod comprehension;
 mod deprecation;
 mod django_checks;
@@ -815,7 +816,7 @@ pub(super) fn analyze_with_verification(
         mutations: mutations::Mutations::default(),
         metaclasses: BTreeMap::new(),
         framework_lifecycle: Vec::new(),
-        framework_class_whitelists: BTreeMap::new(),
+        framework_declaration_whitelists: BTreeMap::new(),
         framework_roots: Vec::new(),
         framework_fields: BTreeSet::new(),
         pydantic_serialization: pydantic::Serialization::default(),
@@ -1099,7 +1100,7 @@ struct Graph<'a> {
     mutations: mutations::Mutations,
     metaclasses: BTreeMap<SymbolId, metaclasses::ClassCreation>,
     framework_lifecycle: Vec<(SymbolId, SymbolId, &'static str)>,
-    framework_class_whitelists: BTreeMap<SymbolId, &'static str>,
+    framework_declaration_whitelists: BTreeMap<SymbolId, &'static str>,
     framework_roots: Vec<Edge>,
     framework_fields: BTreeSet<SymbolId>,
     pydantic_serialization: pydantic::Serialization,
@@ -12987,6 +12988,7 @@ impl<'a> Graph<'a> {
                     "type_reference"
                         | "subclass_discovery"
                         | "code_reference"
+                        | cog::OUTPUT
                         | "metaclass_creation"
                         | "generator_creation"
                         | "flask_factory_failed_call"
@@ -13175,9 +13177,10 @@ impl<'a> Graph<'a> {
     fn verification_edges(
         &self,
         reach: &Reachability,
-        roots: &BTreeSet<SymbolId>,
+        verification: &Verification,
     ) -> VecDeque<Edge> {
-        let mut pending: VecDeque<_> = roots
+        let mut pending: VecDeque<_> = verification
+            .roots
             .iter()
             .map(|&target| Edge {
                 target,
@@ -13185,6 +13188,11 @@ impl<'a> Graph<'a> {
                 certainty: "possible",
             })
             .collect();
+        pending.extend(verification.cog_roots.iter().map(|&target| Edge {
+            target,
+            kind: cog::OUTPUT,
+            certainty: "possible",
+        }));
         pending.extend(reach.scopes.iter().flat_map(|&scope| {
             self.scopes[scope]
                 .edges
@@ -13268,18 +13276,20 @@ impl<'a> Graph<'a> {
         let mut verification = Verification::default();
         if let Some(snapshot) = snapshot {
             let baseline = reach.symbols.clone();
-            if !self.configuration_roots(snapshot, &mut verification) {
+            if !self.configuration_roots(snapshot, &mut verification)
+                || !self.collect_cog_roots(snapshot, &mut verification)
+            {
                 self.issues.push(grep_verification::evidence_limit());
             }
             if let Some(mut static_only) = static_reach.take() {
-                let pending = self.verification_edges(&static_only, &verification.roots);
+                let pending = self.verification_edges(&static_only, &verification);
                 if pending.is_empty()
                     || self.traverse(&mut static_only, pending, &class_bodies, true, true)
                 {
                     static_reach = Some(static_only);
                 }
             }
-            let pending = self.verification_edges(&reach, &verification.roots);
+            let pending = self.verification_edges(&reach, &verification);
             if !pending.is_empty() && !self.traverse(&mut reach, pending, &class_bodies, true, true)
             {
                 converged = false;
@@ -13297,11 +13307,17 @@ impl<'a> Graph<'a> {
                     ));
                 }
             }
-            verification.rescued_count = verification.roots.difference(&baseline).count();
+            verification.rescued_count = verification
+                .roots
+                .union(&verification.cog_roots)
+                .filter(|target| !baseline.contains(target))
+                .count();
             verification.transitive = reach
                 .symbols
                 .difference(&baseline)
-                .filter(|target| !verification.roots.contains(target))
+                .filter(|target| {
+                    !verification.roots.contains(target) && !verification.cog_roots.contains(target)
+                })
                 .copied()
                 .collect();
         }
@@ -13943,7 +13959,7 @@ impl<'a> Graph<'a> {
                 line: symbol.name.at.line,
                 column: symbol.name.at.column,
                 method_owner,
-                declaration_whitelist: self.framework_class_whitelists.get(&id).copied(),
+                declaration_whitelist: self.framework_declaration_whitelists.get(&id).copied(),
                 confidence: if deprecated_api {
                     confidence.min(40)
                 } else {
@@ -14054,6 +14070,7 @@ impl Reachability {
 #[derive(Default)]
 struct Verification {
     roots: BTreeSet<SymbolId>,
+    cog_roots: BTreeSet<SymbolId>,
     transitive: BTreeSet<SymbolId>,
     evidence: Vec<VerificationEvidence>,
     rescued_count: usize,
@@ -14062,7 +14079,7 @@ struct Verification {
 fn is_verification_edge(kind: &str) -> bool {
     matches!(
         kind,
-        "grep_configuration" | "grep_dynamic" | "grep_dynamic_call"
+        "grep_configuration" | "grep_dynamic" | "grep_dynamic_call" | cog::OUTPUT
     )
 }
 

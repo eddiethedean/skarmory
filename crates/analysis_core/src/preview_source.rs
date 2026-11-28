@@ -879,6 +879,32 @@ impl Project {
             .all(|root| self.import_name_absent(root, module))
     }
 
+    pub(super) fn unambiguous_sibling_module(
+        &self,
+        document: &Path,
+        module: &str,
+    ) -> Option<String> {
+        let directory = document.parent()?;
+        let name = format!("{module}.py");
+        let source = directory.join(&name);
+        if !self.files_by_path.contains_key(&source)
+            || self
+                .directories
+                .get(directory)?
+                .iter()
+                .any(|(entry, kind)| {
+                    entry != OsStr::new(&name) && entry_may_supply_module(entry, *kind, module)
+                })
+            || std::iter::once(&self.base)
+                .chain(&self.search)
+                .filter(|root| root.as_path() != directory)
+                .any(|root| !self.import_name_absent(root, module))
+        {
+            return None;
+        }
+        Some(self.label(&source))
+    }
+
     fn no_other_import_root_supplies(&self, module: &str) -> bool {
         self.search.contains(&self.base)
             && self

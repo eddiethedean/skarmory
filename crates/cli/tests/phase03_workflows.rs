@@ -77,6 +77,127 @@ fn names<'a>(report: &'a Value, section: &str) -> Vec<&'a str> {
         .collect()
 }
 
+const COG_DOCUMENT: &str = concat!(
+    "Settings\n========\n\n",
+    ".. [[[cog\n",
+    "    from snippets_doc import render_table\n",
+    "    render_table(cog)\n",
+    ".. ]]]\n",
+    ".. [[[end]]]\n",
+);
+
+const COG_RENDERER: &str = concat!(
+    "def render_table(cog):\n    cog.out('table')\n",
+    "def unused_snippet(cog):\n    cog.out('never')\n",
+);
+
+#[test]
+fn pytest_declarations_and_cog_calls_keep_their_own_evidence() {
+    let root = project(&[
+        ("pyproject.toml", "[project]\nname = 'fx'\nversion = '0'\n"),
+        ("fx/__init__.py", ""),
+        (
+            "fx/plugin.py",
+            "import pytest\ndef _install(): return 1\n\
+             def pytest_configure(config): _install()\n\
+             def helper_nobody_calls(): return 2\n",
+        ),
+        (
+            "fx/plain.py",
+            "def _install_plain(): return 1\n\
+             def pytest_configure(config): _install_plain()\n",
+        ),
+        ("docs/index.rst", COG_DOCUMENT),
+        ("docs/snippets_doc.py", COG_RENDERER),
+    ]);
+    let report = scan_with_grep(root.path(), &["--confidence", "0"], 0, true);
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    let mut unused = names(&report, "unused_functions");
+    unused.sort_unstable();
+    assert_eq!(
+        unused,
+        ["_install_plain", "helper_nobody_calls", "unused_snippet"],
+        "{report}"
+    );
+    assert!(
+        items(&report, "grep_verification_evidence")
+            .iter()
+            .any(|row| {
+                row["kind"] == "cog_block"
+                    && row["certainty"] == "possible"
+                    && row["definition_path"] == "docs/snippets_doc.py"
+                    && row["path"] == "docs/index.rst"
+                    && row["line"] == 6
+            }),
+        "{report}"
+    );
+    assert!(
+        items(&report, "whitelisted").iter().any(|row| {
+            row["full_name"] == "fx.plain.pytest_configure"
+                && row["reason"] == "pytest_hook_declaration"
+        }),
+        "{report}"
+    );
+
+    let report = scan(root.path(), &["--confidence", "0"], 0);
+    assert!(
+        names(&report, "unused_functions").contains(&"render_table"),
+        "{report}"
+    );
+    assert!(
+        !names(&report, "unused_functions").contains(&"_install"),
+        "{report}"
+    );
+}
+
+#[test]
+fn cog_coverage_distinguishes_source_calls_and_module_shadows() {
+    let root = project(&[
+        ("docs/__init__.py", ""),
+        ("docs/index.rst", COG_DOCUMENT),
+        ("docs/snippets_doc.py", COG_RENDERER),
+        (
+            "app.py",
+            "from docs.snippets_doc import render_table\nrender_table(input())\n",
+        ),
+    ]);
+    let report = scan_with_grep(root.path(), &["--confidence", "0"], 2, true);
+    assert!(
+        items(&report["coverage"], "issues").iter().any(|row| {
+            row["path"] == "docs/snippets_doc.py" && row["kind"] == "unresolved_call"
+        }),
+        "{report}"
+    );
+
+    let root = project(&[
+        ("docs/index.rst", COG_DOCUMENT),
+        ("docs/snippets_doc.py", COG_RENDERER),
+        ("snippets_doc.py", COG_RENDERER),
+    ]);
+    let report = scan_with_grep(root.path(), &["--confidence", "0"], 2, true);
+    assert!(
+        items(&report["coverage"], "issues")
+            .iter()
+            .any(|row| row["kind"] == "unresolved_cog_import"),
+        "{report}"
+    );
+
+    let root = project(&[
+        (
+            "docs/index.rst",
+            ".. [[[cog\n    from snippets_doc import render_table\n    render_table(cog)\n.. ]]]\n",
+        ),
+        ("docs/snippets_doc.py", COG_RENDERER),
+    ]);
+    let report = scan_with_grep(root.path(), &["--confidence", "0"], 2, true);
+    assert!(
+        items(&report["coverage"], "issues")
+            .iter()
+            .any(|row| row["kind"] == "unresolved_cog_block"),
+        "{report}"
+    );
+}
+
 #[test]
 fn stdlib_clock_logging_and_mock_patch_keep_only_read_imports() {
     let tests = concat!(

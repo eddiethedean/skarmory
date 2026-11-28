@@ -1187,8 +1187,13 @@ fn scan_selected(
             &options.coverage_file,
         )
     });
-    let verification = (grep_verify && dependency_sources_complete)
-        .then(|| grep_verification::Snapshot::read(&project, Some(&config.selection)));
+    let verification = (grep_verify && dependency_sources_complete).then(|| {
+        if phase03 && path.is_dir() {
+            grep_verification::Snapshot::read_phase03(&project, Some(&config.selection))
+        } else {
+            grep_verification::Snapshot::read(&project, Some(&config.selection))
+        }
+    });
     let django_settings = (include_dead_code && phase03)
         .then(|| std::env::var_os("DJANGO_SETTINGS_MODULE"))
         .flatten();

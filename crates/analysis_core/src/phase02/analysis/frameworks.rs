@@ -336,7 +336,7 @@ impl Graph<'_> {
                 continue;
             };
             if role == FrameworkClassRole::DjangoAdmin {
-                self.framework_class_whitelists
+                self.framework_declaration_whitelists
                     .insert(class, "Django framework class");
             }
             let (root, lifecycle, fields) = match role {
@@ -875,9 +875,20 @@ impl Graph<'_> {
                 _ => self.unresolved_pytest_plugins(file, binding),
             }
         }
+        let pytest_detected =
+            !plugins.is_empty() || (0..self.files.len()).any(|file| self.imports_pytest(file));
         for file in 0..self.files.len() {
             if !plugins.contains(&file) {
                 self.collect_possible_pytest_hooks(file);
+            }
+            if pytest_detected
+                && let Some(target) =
+                    self.static_pytest_hook(file, "pytest_configure", &["config"], false)
+            {
+                // A known hook signature can be retained as a declaration
+                // even when the project does not select this module as a plugin.
+                self.framework_declaration_whitelists
+                    .insert(target, "pytest_hook_declaration");
             }
         }
         for file in plugins {
@@ -1140,15 +1151,7 @@ impl Graph<'_> {
         if !(basename == "plugin.py"
             || basename.starts_with("pytest_")
             || basename.ends_with("_plugin.py"))
-            || self.modules.contains_key("pytest")
-            || !self.scopes[file].names.values().any(|bindings| {
-                let &[id] = self.effective_bindings(bindings) else {
-                    return false;
-                };
-                !self.conditional.contains_key(&id)
-                    && matches!(self.symbols[id].binding, Binding::Import(import)
-                        if import.level == 0 && import.module == "pytest" && import.member.is_none())
-            })
+            || !self.imports_pytest(file)
         {
             return;
         }
@@ -1182,6 +1185,18 @@ impl Graph<'_> {
         }
     }
 
+    fn imports_pytest(&self, file: ScopeId) -> bool {
+        !self.modules.contains_key("pytest")
+            && self.scopes[file].names.values().any(|bindings| {
+                let &[id] = self.effective_bindings(bindings) else {
+                    return false;
+                };
+                !self.conditional.contains_key(&id)
+                    && matches!(self.symbols[id].binding, Binding::Import(import)
+                        if import.level == 0 && import.module == "pytest" && import.member.is_none())
+            })
+    }
+
     fn retain_possible_pytest_hooks(&mut self, scope: ScopeId, method: bool) -> bool {
         const HOOKS: &[(&str, &[&str])] = &[
             ("pytest_addhooks", &["pluginmanager"]),
@@ -1191,39 +1206,48 @@ impl Graph<'_> {
             ),
             ("pytest_cmdline_main", &["config"]),
             ("pytest_collection_finish", &["session"]),
+            ("pytest_configure", &["config"]),
             ("pytest_fixture_setup", &["fixturedef", "request"]),
             ("pytest_sessionfinish", &["session", "exitstatus"]),
         ];
         let mut found = false;
         for (name, arguments) in HOOKS {
-            let Some(bindings) = self.scopes[scope].names.get(name) else {
-                continue;
-            };
-            let &[target] = self.effective_bindings(bindings) else {
-                continue;
-            };
-            let Binding::Definition(definition, _) = self.symbols[target].binding else {
-                continue;
-            };
-            let expected = method
-                .then_some("self")
-                .into_iter()
-                .chain(arguments.iter().copied());
-            if definition.kind == DefinitionKind::Function
-                && definition.decorators.is_empty()
-                && definition.simple_positional_parameters
-                && definition
-                    .parameters
-                    .iter()
-                    .map(|name| name.text.as_str())
-                    .eq(expected)
-                && !self.conditional.contains_key(&target)
-            {
+            if let Some(target) = self.static_pytest_hook(scope, name, arguments, method) {
                 self.framework_root(target, "pytest_hook_candidate", false);
                 found = true;
             }
         }
         found
+    }
+
+    fn static_pytest_hook(
+        &self,
+        scope: ScopeId,
+        name: &str,
+        arguments: &[&str],
+        method: bool,
+    ) -> Option<SymbolId> {
+        let [target] = self.effective_bindings(self.scopes[scope].names.get(name)?) else {
+            return None;
+        };
+        let Binding::Definition(definition, _) = self.symbols[*target].binding else {
+            return None;
+        };
+        let expected = method
+            .then_some("self")
+            .into_iter()
+            .chain(arguments.iter().copied());
+        (definition.kind == DefinitionKind::Function
+            && (name != "pytest_configure" || !definition.is_generator)
+            && definition.decorators.is_empty()
+            && definition.simple_positional_parameters
+            && definition
+                .parameters
+                .iter()
+                .map(|name| name.text.as_str())
+                .eq(expected)
+            && !self.conditional.contains_key(target))
+        .then_some(*target)
     }
 
     fn collect_pytest_plugin(
