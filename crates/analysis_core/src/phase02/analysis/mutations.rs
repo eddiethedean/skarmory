@@ -127,7 +127,9 @@ fn proof_provider_members() -> impl Iterator<Item = (&'static str, &'static [&'s
         ("linecache", &["getline"]),
         (
             "builtins",
-            &["open", "str", "print", "classmethod", "setattr", "type"],
+            &[
+                "open", "str", "print", "classmethod", "setattr", "type", "globals",
+            ],
         ),
         ("builtins", deprecation::WARNING_CATEGORIES),
         ("warnings", deprecation::WARNING_DISPATCH_MEMBERS),
@@ -139,11 +141,16 @@ fn proof_provider_members() -> impl Iterator<Item = (&'static str, &'static [&'s
         ("json.encoder", &["JSONEncoder"]),
         ("json.encoder", JSON_ENCODER_GLOBALS),
     ];
-    MODULE_MEMBERS.iter().copied().chain(
-        JSON_ENCODER_PROVIDERS
-            .iter()
-            .map(|&module| (module, JSON_ENCODER_MEMBERS)),
-    )
+    MODULE_MEMBERS
+        .iter()
+        .chain(local_stdlib::COOKIEJAR_MEMBERS)
+        .chain(local_stdlib::PATH_JOIN_MEMBERS)
+        .copied()
+        .chain(
+            JSON_ENCODER_PROVIDERS
+                .iter()
+                .map(|&module| (module, JSON_ENCODER_MEMBERS)),
+        )
 }
 
 fn proof_mutation_providers(member: &str) -> impl Iterator<Item = &'static str> + '_ {

@@ -38,15 +38,21 @@ fn commit(root: &Path) {
 }
 
 fn scan(root: &Path, args: &[&str], code: i32) -> Value {
-    let result = Command::new(env!("CARGO_BIN_EXE_skarmory"))
+    scan_with_grep(root, args, code, false)
+}
+
+fn scan_with_grep(root: &Path, args: &[&str], code: i32, grep_verify: bool) -> Value {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_skarmory"));
+    command
         .current_dir(root)
         .env_remove("SKYLOS_CONFIG_FILE")
         .env_remove("SKYLOS_POLICY_BASE")
         .env_remove("SKYLOS_SYNCED_POLICY_FILE")
-        .args([".", "--profile", "skylos-0.3", "--no-grep-verify"])
-        .args(args)
-        .output()
-        .unwrap();
+        .args([".", "--profile", "skylos-0.3"]);
+    if !grep_verify {
+        command.arg("--no-grep-verify");
+    }
+    let result = command.args(args).output().unwrap();
     assert_eq!(
         result.status.code(),
         Some(code),
@@ -2167,5 +2173,125 @@ fn caller_frame_lookup_reads_only_a_bound_literal_key() {
                         .contains("caller frame read")
             }),
         "{unknown_caller}"
+    );
+}
+
+#[test]
+fn local_stdlib_import_wrappers_keep_the_imports_used_and_bound_their_arguments() {
+    let wrappers = "def prune(directory):\n    from os import path as prune\n    return prune.join(directory, 'file')\n\
+                    def main(**kwargs):\n    from json import dumps as main\n    return main(kwargs)\n\
+                    def cookies():\n    from http import cookiejar\n    cookiejar = cookiejar.CookieJar()\n    return cookiejar\n";
+    let source = format!(
+        "{wrappers}from collections import OrderedDict\nprint(prune('dir'), main(value=1), cookies())\n"
+    );
+    let root = project(&[("app.py", &source)]);
+    let flags = ["--json", "--confidence", "0", "--strict"];
+    let report = scan(root.path(), &flags, 1);
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    assert_eq!(names(&report, "unused_imports"), ["OrderedDict"]);
+
+    for source in [
+        format!("{wrappers}main(value=object())\n"),
+        format!("{wrappers}prune(object())\n"),
+        "from http import cookiejar\nclass Policy: pass\ncookiejar.CookieJar(Policy())\n".into(),
+        "from http import cookiejar\ncookiejar.DefaultCookiePolicy = print\ncookiejar.CookieJar()\n".into(),
+    ] {
+        fs::write(root.path().join("app.py"), source).unwrap();
+        let report = scan(root.path(), &flags, 2);
+        assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+    }
+}
+
+#[test]
+fn literal_global_lookup_keeps_only_its_exact_module_binding() {
+    let root = project(&[
+        ("pkg/__init__.py", ""),
+        (
+            "pkg/tool.py",
+            "import os\nimport json\ndef lookup(): return globals()['json']\nlookup()\n",
+        ),
+        (
+            "pkg/other.py",
+            "def info():\n    data = {}\n    data['os'] = 1\n    return data['os']\ninfo()\n",
+        ),
+    ]);
+    let flags = ["--json", "--confidence", "0", "--strict"];
+    let report = scan(root.path(), &flags, 1);
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    assert_eq!(names(&report, "unused_imports"), ["os"]);
+
+    fs::write(
+        root.path().join("pkg/tool.py"),
+        "import json\ndef lookup(name): return globals()[name]\nlookup('missing')\n",
+    )
+    .unwrap();
+    let report = scan(root.path(), &flags, 2);
+    assert!(
+        items(&report["coverage"], "issues").iter().any(|issue| {
+            issue["kind"] == "unresolved_subscript"
+                && issue["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("global dictionary lookup")
+        }),
+        "{report}"
+    );
+}
+
+#[test]
+fn flat_logger_star_and_literal_namespace_reads_respect_closed_providers() {
+    let logger = "import logging\nlogger = logging.getLogger(__name__)\n";
+    let root = project(&[
+        ("starred.py", logger),
+        ("by_attribute.py", logger),
+        ("by_string.py", logger),
+        (
+            "by_namespace.py",
+            &format!("{logger}def lookup(name): return globals()[name]\nlookup('logger')\n"),
+        ),
+        (
+            "app.py",
+            "import by_attribute\nimport by_string\nfrom starred import *\n\
+             logger.info('star')\nby_attribute.logger.info('member')\ngetattr(by_string, 'logger').info('literal')\n",
+        ),
+    ]);
+    let flags = ["--json", "--confidence", "0", "--strict", "--workers", "1"];
+    let report = scan_with_grep(root.path(), &flags, 0, true);
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    assert!(
+        !names(&report, "unused_variables").contains(&"logger"),
+        "{report}"
+    );
+    let cache = tempfile::tempdir().unwrap();
+    let cached_flags = [
+        "--json",
+        "--confidence",
+        "0",
+        "--strict",
+        "--workers",
+        "2",
+        "--cache-dir",
+        cache.path().to_str().unwrap(),
+    ];
+    for warmed in [false, true] {
+        let mut cached = scan_with_grep(root.path(), &cached_flags, 0, true);
+        let hits = cached["cache"]["hits"].as_u64().unwrap();
+        assert_eq!(hits == 5, warmed, "{cached}");
+        cached.as_object_mut().unwrap().remove("cache");
+        assert_eq!(cached, report);
+    }
+
+    fs::write(
+        root.path().join("starred.py"),
+        format!("{logger}__all__ = create_exports()\n"),
+    )
+    .unwrap();
+    let report = scan_with_grep(root.path(), &flags, 2, true);
+    assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+    assert!(
+        items(&report["coverage"], "issues")
+            .iter()
+            .any(|issue| issue["path"] == "app.py"),
+        "{report}"
     );
 }

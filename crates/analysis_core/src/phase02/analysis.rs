@@ -55,6 +55,8 @@ mod lazy_tables;
 mod lazy_type_imports;
 mod literal_mapping;
 mod literal_text;
+mod local_namespaces;
+mod local_stdlib;
 mod logging_calls;
 mod logging_config;
 mod mcp_tools;
@@ -750,6 +752,8 @@ pub(super) fn analyze_with_verification(
         subclassed: BTreeSet::new(),
         subclass_lookups: Vec::new(),
         caller_frame_reads: Vec::new(),
+        literal_global_reads: Vec::new(),
+        local_stdlib_wrappers: local_stdlib::Wrappers::default(),
         instance_receivers: BTreeMap::new(),
         fresh_explicit_receiver_methods: BTreeSet::new(),
         class_invocations: Vec::new(),
@@ -1033,6 +1037,8 @@ struct Graph<'a> {
     subclassed: BTreeSet<SymbolId>,
     subclass_lookups: Vec<subclass_discovery::Lookup>,
     caller_frame_reads: Vec<frame_locals::Read>,
+    literal_global_reads: Vec<local_namespaces::GlobalRead>,
+    local_stdlib_wrappers: local_stdlib::Wrappers,
     instance_receivers: BTreeMap<SymbolId, SymbolId>,
     fresh_explicit_receiver_methods: BTreeSet<SymbolId>,
     class_invocations: Vec<ClassInvocation>,
@@ -5691,6 +5697,11 @@ impl<'a> Graph<'a> {
                 Value::Mapping(items.iter().map(|expr| recurse(self, expr)).collect())
             }
             ExpressionKind::Subscript { value, index } => {
+                if self.phase03
+                    && let Some(stored) = self.local_dictionary_result(scope, expression)
+                {
+                    return recurse(self, stored);
+                }
                 let value = recurse(self, value);
                 if self.is_current_command_module(scope, &value, index, before) {
                     return Value::Module(scope);
@@ -7836,6 +7847,11 @@ impl<'a> Graph<'a> {
                     Value::Provider(name) if self.phase03 && name == "json.dumps"
                         && arguments.len() == 1 && keywords.is_empty()
                         && self.defer_log_record_json(scope, &arguments[0], before, expr.at) => {}
+                    Value::Provider(name) if self.phase03
+                        && self.defer_literal_stdlib_wrapper(&name, scope, expr, before) => {}
+                    Value::Provider(name) if self.phase03 && name == "http.cookiejar.CookieJar"
+                        && arguments.is_empty() && keywords.is_empty()
+                        && self.unmodified_cookiejar((scope, before)) => {}
                     Value::Provider(name) if self.phase03 && is_flask_login_constructor(&name)
                         && self.flask_constructor_changed(ObjectKind::FlaskLoginManager, (scope, before)) =>
                     {
@@ -8146,8 +8162,14 @@ impl<'a> Graph<'a> {
                 self.walk_comprehension(scope, before, expr.at, *form, iterators, elements);
             }
             ExpressionKind::Subscript { value, index } => {
+                if self.phase03 && self.record_literal_global_read(scope, expr, before) {
+                    return;
+                }
                 self.walk(scope, value, before);
                 self.walk(scope, index, before);
+                if self.phase03 && self.local_dictionary_result(scope, expr).is_some() {
+                    return;
+                }
                 let mapping = self.identity(scope, value, before, 0);
                 if self.is_current_command_module(scope, &mapping, index, before) {
                     return;
@@ -8364,6 +8386,7 @@ impl<'a> Graph<'a> {
         }
         self.record_django_global_call(invocation, call, certainty);
         self.record_direct_arguments(invocation, call, certainty);
+        self.record_literal_stdlib_wrapper_call(invocation, call, certainty);
         if !matches!(self.symbols[id].binding, Binding::Definition(def, _) if def.kind == DefinitionKind::Coroutine)
         {
             let mut invocation =
@@ -9723,6 +9746,7 @@ impl<'a> Graph<'a> {
                         && !form_field_write
                         && !command_write
                         && !registry_write
+                        && !(self.phase03 && self.modeled_local_dictionary_write(scope, statement))
                         && !self.modeled_framework_write(scope, at)
                     {
                         if self.phase03
@@ -13423,6 +13447,8 @@ impl<'a> Graph<'a> {
             self.remove_proven_django_command_option_diagnostics(&reach);
             self.report_django_middleware_calls(&reach);
             self.report_log_record_calls(&reach);
+            self.retain_literal_global_reads(&reach);
+            self.check_literal_stdlib_wrapper_calls(&reach);
             self.report_stdlib_logging_calls(&reach);
             self.retain_source_class_fields(&mut reach);
             self.retain_discovered_subclasses(&mut reach);

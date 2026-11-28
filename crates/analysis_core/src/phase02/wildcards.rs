@@ -27,6 +27,7 @@ enum Pure<'a> {
     Hashable,
     Sequence { list: bool },
     Other,
+    DefaultLogging,
     Module(Rc<Bindings<'a>>),
 }
 
@@ -101,6 +102,8 @@ impl<'a> Resolver<'a> {
                 &mut remaining,
                 &mut expansion,
             );
+        } else if self.flat_source(&file.module).is_some() {
+            self.expand_flat(file, &mut expansion);
         }
         for statement in &file.facts.body {
             collect_imports(statement, &mut |star| {
@@ -110,6 +113,82 @@ impl<'a> Resolver<'a> {
             });
         }
         expansion
+    }
+
+    fn flat_source(&self, module: &str) -> Option<&'a AnalyzedFile> {
+        let file = self.file(module)?;
+        (skarmory_python::simple_name(module)
+            && !file.is_package
+            && !file.facts.postponed_annotations
+            && file.path == format!("{module}.py")
+            && self
+                .project
+                .root_flat_module_unambiguous(&file.path, module))
+        .then_some(file)
+    }
+
+    fn expand_flat(&self, importer: &'a AnalyzedFile, expansion: &mut Expansion) -> Option<()> {
+        let mut bindings = Bindings::new();
+        let mut remaining = MAX_NODES;
+        for statement in &importer.facts.body {
+            if !consume(&mut remaining) {
+                return None;
+            }
+            match &statement.kind {
+                StatementKind::Import(import)
+                    if ordinary_flat_import(import) && import.module != importer.module =>
+                {
+                    let provider = self.flat_source(&import.module)?;
+                    let namespace = self.flat_provider(provider, &mut remaining)?;
+                    bindings.insert(&import.local.text, Pure::Module(Rc::new(namespace)));
+                }
+                StatementKind::ProjectWildcardImport {
+                    module,
+                    level: 0,
+                    optional: false,
+                } if module != &importer.module => {
+                    let provider = self.flat_source(module)?;
+                    let environment = self.flat_provider(provider, &mut remaining)?;
+                    let imports = star_imports(statement, module, &mut bindings, environment)?;
+                    expansion.replacements.insert(key(statement), imports);
+                }
+                _ => assignment(statement, &mut bindings, &mut remaining)?,
+            }
+        }
+        Some(())
+    }
+
+    fn flat_provider(&self, file: &'a AnalyzedFile, remaining: &mut usize) -> Option<Bindings<'a>> {
+        let mut bindings = Bindings::new();
+        for statement in &file.facts.body {
+            if !consume(remaining) {
+                return None;
+            }
+            match &statement.kind {
+                StatementKind::Import(import)
+                    if ordinary_flat_import(import)
+                        && import.local.text == "logging"
+                        && import.module == "logging"
+                        && self.project.top_level_module_absent("logging") =>
+                {
+                    bindings.insert("logging", Pure::DefaultLogging);
+                }
+                StatementKind::Assign {
+                    names,
+                    value: Some(value),
+                    annotation: None,
+                } if matches!(names.as_slice(), [name] if !name.text.starts_with("__"))
+                    && matches!(bindings.get("logging"), Some(Pure::DefaultLogging))
+                    && is_default_logger(value) =>
+                {
+                    // The analysis pass separately checks default logging dispatch against
+                    // the reachable project, including provider changes and shadowing.
+                    bindings.insert(&names[0].text, Pure::Other);
+                }
+                _ => declarations(statement, &mut bindings, 0, remaining)?,
+            }
+        }
+        Some(bindings)
     }
 
     fn expand_suite(
@@ -229,36 +308,7 @@ impl<'a> Resolver<'a> {
 
         let provider = self.source(package, member, &absolute)?;
         let environment = self.provider(provider, importer, package, remaining, true)?;
-        let exports: Vec<_> = environment
-            .into_iter()
-            .filter(|(name, _)| !name.starts_with('_'))
-            .collect();
-        if exports.is_empty() || exports.len() > MAX_EXPORTS {
-            return None;
-        }
-        Some(
-            exports
-                .into_iter()
-                .map(|(name, value)| {
-                    bindings.insert(name, value);
-                    Statement {
-                        at: statement.at,
-                        kind: StatementKind::Import(Import {
-                            local: Name {
-                                text: name.to_owned(),
-                                at: statement.at,
-                            },
-                            level: 0,
-                            module: absolute.clone(),
-                            member: Some(name.to_owned()),
-                            declares_export: false,
-                            exposes_top_level: false,
-                            wildcard_member: true,
-                        }),
-                    }
-                })
-                .collect(),
-        )
+        star_imports(statement, &absolute, bindings, environment)
     }
 
     fn source(&self, package: &str, member: &str, absolute: &str) -> Option<&'a AnalyzedFile> {
@@ -312,6 +362,61 @@ impl<'a> Resolver<'a> {
         }
         Some(bindings)
     }
+}
+
+fn ordinary_flat_import(import: &Import) -> bool {
+    import.level == 0
+        && import.member.is_none()
+        && !import.exposes_top_level
+        && !import.local.text.starts_with("__")
+}
+
+fn is_default_logger(value: &Expression) -> bool {
+    matches!(&value.kind, ExpressionKind::Call {function, arguments, keywords}
+        if matches!(&function.kind, ExpressionKind::Member(value, name)
+            if name == "getLogger"
+                && matches!(&value.kind, ExpressionKind::Name(name) if name == "logging"))
+            && matches!(arguments.as_slice(), [name] if matches!(&name.kind,
+                ExpressionKind::Name(name) if name == "__name__"))
+            && keywords.is_empty())
+}
+
+fn star_imports<'a>(
+    statement: &Statement,
+    module: &str,
+    bindings: &mut Bindings<'a>,
+    environment: Bindings<'a>,
+) -> Option<Vec<Statement>> {
+    let exports: Vec<_> = environment
+        .into_iter()
+        .filter(|(name, _)| !name.starts_with('_'))
+        .collect();
+    if exports.is_empty() || exports.len() > MAX_EXPORTS {
+        return None;
+    }
+    Some(
+        exports
+            .into_iter()
+            .map(|(name, value)| {
+                bindings.insert(name, value);
+                Statement {
+                    at: statement.at,
+                    kind: StatementKind::Import(Import {
+                        local: Name {
+                            text: name.to_owned(),
+                            at: statement.at,
+                        },
+                        level: 0,
+                        module: module.to_owned(),
+                        member: Some(name.to_owned()),
+                        declares_export: false,
+                        exposes_top_level: false,
+                        wildcard_member: true,
+                    }),
+                }
+            })
+            .collect(),
+    )
 }
 
 fn declarations<'a>(

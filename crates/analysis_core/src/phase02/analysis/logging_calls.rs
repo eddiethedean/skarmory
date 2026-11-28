@@ -93,6 +93,39 @@ impl Graph<'_> {
     }
 
     fn preserves_default_logging(&mut self, callee: &Value, call: CallArguments<'_>) -> bool {
+        if self.grep_verify
+            && matches!(callee, Value::Provider(name) if name == "builtins.getattr")
+            && self
+                .module_member_write("builtins", "getattr", (call.scope, call.before))
+                .is_none()
+        {
+            let reads = std::mem::take(&mut self.read);
+            let logger = if let [receiver, _] = call.positional
+                && let Value::Module(file) = self.probe_identity(call.scope, receiver, call.before)
+                && self
+                    .module_member_write(
+                        &self.files[file].module,
+                        "__class__",
+                        (call.scope, call.before),
+                    )
+                    .is_none()
+            {
+                matches!(
+                    self.verification_member(
+                        call.scope,
+                        call.positional,
+                        call.keywords,
+                        call.before,
+                        0
+                    ),
+                    Some((Value::StdlibLogger, _))
+                )
+            } else {
+                false
+            };
+            self.read = reads;
+            return logger;
+        }
         let print = matches!(callee, Value::Provider(name) if name == "builtins.print" && call.keywords.is_empty());
         if !print && !matches!(callee, Value::Callable(_)) {
             return false;
