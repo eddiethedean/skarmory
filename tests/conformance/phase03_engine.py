@@ -691,7 +691,7 @@ def replay_configured_entrypoint(source, fixture, argv, env, trace):
     project = fixture / "project"
     report_path = fixture / "entrypoint-report.json"
 
-    def apply(definition, analyzer, _test_visitor, _framework_visitor, config):
+    def apply(analyzer, definition, _test_visitor, _framework_visitor, config):
         nonlocal stage, suppression
         if stage is not None or definition.type != "class":
             raise ValueError("the pinned penalty case must select one class")
