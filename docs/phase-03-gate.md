@@ -443,8 +443,9 @@ their class-qualified pytest IDs. They cover package surfaces, source
 selection, suppressions, and reachability. Thirty-six qualify through the
 installed SDK, including four cases for `# noqa: F401`. The native
 frontend associates that directive with the Python import aliases it covers,
-and the Rust report retains each suppression as evidence. One case has
-diagnostic receipts and one still requires a candidate port. The
+and the Rust report retains each suppression as evidence. One SDK case has
+a diagnostic receipt, and the configured class entrypoint case qualifies
+through the native engine. The
 malformed-configuration replay verifies that the installed SDK warns about
 unusable legacy fields in a discovered `pyproject.toml` and still reports
 the unused function. Its independent danger-rule assertion stays outside
@@ -470,7 +471,8 @@ references to source declarations. That proof requires a closed initializer
 and does not cover application factories that call other code.
 Configured entrypoints distinguish methods from functions and support the
 class-qualified method name. A decorator or base selector can match the last
-component of its resolved name.
+component of its resolved name. The configured entrypoint evidence retains
+the selected rule's reason, confidence, and suppression code.
 
 Add one case per upstream pytest node, native subtest, or deterministic
 benchmark case. Record its source, assertions, prerequisites, fixture

@@ -22849,9 +22849,8 @@ assertions = ["test/test_analyzer.py:3553", "test/test_analyzer.py:3554", "test/
 prerequisites = []
 provenance = "Original pinned fixture and assertions at test/test_analyzer.py:3513-3555."
 variants = ["linux-x86_64-cp311-python-engine"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-blocker = "The pinned test applies the reference's internal penalty function to mocks. A corresponding native engine port and assertion mapping are unimplemented."
 
 [[cases]]
 id = "test/test_analyzer.py::TestConfiguredDeadCodeEntrypoints::test_configured_method_entrypoint_matches_parent_base"
