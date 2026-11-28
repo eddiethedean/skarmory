@@ -57,6 +57,7 @@ class ReviewedReplacementTests(unittest.TestCase):
             "reference_assertions": frozen,
             "assertions": FASTAPI_ASSERTIONS,
             "original_candidate_status": "blocked",
+            "original_candidate_assertions": [],
             "prerequisites": dict.fromkeys(prerequisites, "passed"),
             "replacement_evidence": {"capped": capped, "sufficient": sufficient},
             "native_test": {

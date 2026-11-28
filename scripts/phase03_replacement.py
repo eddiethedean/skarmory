@@ -99,7 +99,11 @@ def _replacement_evidence(case_id, result):
     if details is None:
         return []
     if case_id == FASTAPI_CASE:
-        if result.get("original_candidate_status") != "blocked":
+        if (
+            result.get("original_candidate_status") != "blocked"
+            or result.get("original_candidate_assertions") != []
+            or result.get("candidate_failed_assertion") is not None
+        ):
             return []
         return fastapi_assertions(replacement, result.get("native_test"))
     _, _, frozen, _ = details

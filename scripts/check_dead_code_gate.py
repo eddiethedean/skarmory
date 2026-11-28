@@ -781,6 +781,9 @@ def evaluate(
     report["reviewed_runtime_preview_passes"] = sum(
         "runtime_review" in case and case["preview_status"] == "passed" for case in report["cases"]
     )
+    report["reviewed_replacement_passes"] = sum(
+        "reviewed_replacement" in case and case["status"] == "passed" for case in report["cases"]
+    )
     if not errors and not counts["blocked"]:
         report["status"] = "passed"
     return report
@@ -807,9 +810,11 @@ def main():
     for error in report["errors"]:
         print(error, file=sys.stderr)
     counts = report.get("counts", {})
+    replacements = report.get("reviewed_replacement_passes", 0)
     print(
         f"Dead-code release gate {report['status']} "
-        f"({counts.get('passed', 0)} original passes, {counts.get('blocked', 0)} blocked case variants)"
+        f"({counts.get('passed', 0) - replacements} original passes, "
+        f"{replacements} reviewed replacement passes, {counts.get('blocked', 0)} blocked case variants)"
     )
     print(f"Reviewed runtime preview passes: {report.get('reviewed_runtime_preview_passes', 0)}")
     return 0 if report["status"] == "passed" else 1
