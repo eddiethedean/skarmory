@@ -487,6 +487,8 @@ struct LiteralLoopLifetime {
     scope: ScopeId,
     at: Location,
     call_at: Location,
+    member: String,
+    previous_receiver: Option<Value>,
     receivers: Vec<Value>,
     discarded_results: Vec<Value>,
 }
@@ -9228,10 +9230,14 @@ impl<'a> Graph<'a> {
         invalidated.extend(&self.source_provider_opaque_arguments);
         for lifetime in std::mem::take(&mut self.literal_loop_lifetimes) {
             let access = (lifetime.scope, lifetime.at);
+            // The final receiver remains bound after the loop, and a method
+            // can retain earlier receivers. Account for writes after the call.
+            let release = (lifetime.scope, END);
             if lifetime
                 .receivers
                 .iter()
-                .any(|value| !self.literal_loop_receiver_is_inert(value, access, &invalidated))
+                .chain(&lifetime.previous_receiver)
+                .any(|value| !self.literal_loop_receiver_is_inert(value, release, &invalidated))
             {
                 self.scope_issue(
                     lifetime.scope,
@@ -9240,7 +9246,10 @@ impl<'a> Graph<'a> {
                     "the loop may release a receiver with an unmodeled finalizer",
                 );
             }
-            if !lifetime.discarded_results.iter().all(|value| {
+            if lifetime.receivers.iter().any(|value| {
+                matches!(value, Value::Instance(class)
+                    if self.source_instance_member_may_change(*class, &lifetime.member, access))
+            }) || !lifetime.discarded_results.iter().all(|value| {
                 matches!(
                     value,
                     Value::Callable(invocation)
@@ -9273,6 +9282,8 @@ impl<'a> Graph<'a> {
         match value {
             Value::Instance(class) => {
                 self.plain_default_provider(*class, access, invalidated)
+                    && !self.source_class_lineage_may_change(*class, access)
+                    && !self.source_instance_member_may_change(*class, "__class__", access)
                     && self
                         .class_member_at(*class, "__del__", 0, Some(access))
                         .is_none()
@@ -9767,6 +9778,9 @@ impl<'a> Graph<'a> {
                     let ExpressionKind::Call { function, .. } = &call.kind else {
                         unreachable!("literal receiver loop body must be a call");
                     };
+                    let ExpressionKind::Member(_, member) = &function.kind else {
+                        unreachable!("literal receiver loop must call a member");
+                    };
                     let mut discarded_results = Vec::new();
                     for receiver in &receivers {
                         self.iteration_locals
@@ -9782,23 +9796,27 @@ impl<'a> Graph<'a> {
                     }
                     // The first assignment can also release an object already
                     // held by the loop target before evaluating the call.
-                    if let Some(previous) = self.local(scope, &target.text, at)
-                        && !matches!(
-                            self.symbols[previous].binding,
-                            Binding::Deleted | Binding::Variable(None, _)
-                        )
-                    {
-                        let receiver = if self.binding_depends_on_branch(previous, at) {
-                            Value::Unknown
-                        } else {
-                            self.binding_value(previous, 0)
-                        };
-                        receivers.push(receiver);
-                    }
+                    let previous_receiver = self
+                        .local(scope, &target.text, at)
+                        .filter(|&previous| {
+                            !matches!(
+                                self.symbols[previous].binding,
+                                Binding::Deleted | Binding::Variable(None, _)
+                            )
+                        })
+                        .map(|previous| {
+                            if self.binding_depends_on_branch(previous, at) {
+                                Value::Unknown
+                            } else {
+                                self.binding_value(previous, 0)
+                            }
+                        });
                     self.literal_loop_lifetimes.push(LiteralLoopLifetime {
                         scope,
                         at,
                         call_at: call.at,
+                        member: member.clone(),
+                        previous_receiver,
                         receivers,
                         discarded_results,
                     });

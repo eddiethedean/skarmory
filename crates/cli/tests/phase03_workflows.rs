@@ -1670,6 +1670,16 @@ fn literal_receiver_loop_abstains_for_unmodeled_finalizers() {
             ),
             "release a receiver",
         ),
+        (
+            format!(
+                "{prelude}class First:\n    def run(self): pass\n\
+                 def replacement(): return Lease()\n\
+                 def install(worker): setattr(worker, 'run', replacement)\n\
+                 worker = First()\ninstall(worker)\n{}",
+                iteration.replace("First()", "worker")
+            ),
+            "discarded method result",
+        ),
     ] {
         let root = project(&[("worker.py", &source), ("other.py", "pass\n")]);
         let root = root.path();
