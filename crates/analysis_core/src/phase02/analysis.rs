@@ -8232,7 +8232,23 @@ impl<'a> Graph<'a> {
             positional: args,
             keywords,
         } = call;
-        if let Some(values) = self.call_argument_values(caller, callee, before, args, keywords) {
+        let method = self.phase03 && self.is_bound_source_provider_wrapper(callee);
+        let offset = usize::from(method && matches!(invocation.receiver, Receiver::Bound(_)));
+        let values = if method {
+            let Binding::Definition(definition, _) = self.symbols[callee].binding else {
+                unreachable!("the wrapper is a source method");
+            };
+            Some(self.source_call_values(
+                caller,
+                &definition.parameters[offset..],
+                before,
+                args,
+                keywords,
+            ))
+        } else {
+            self.call_argument_values(caller, callee, before, args, keywords)
+        };
+        if let Some(values) = values {
             let conditional = invocation.verified
                 || certainty != "certain"
                 || self.branch_depth != 0
@@ -8243,7 +8259,7 @@ impl<'a> Graph<'a> {
             let Binding::Definition(definition, _) = self.symbols[callee].binding else {
                 unreachable!("only definitions with bounded signatures have argument values");
             };
-            let parameters = &definition.parameters;
+            let parameters = &definition.parameters[offset..];
             let required = parameters.len() - definition.defaults.len();
             let arguments_bound = args.len() <= parameters.len()
                 && values.len() == args.len() + keywords.len()
@@ -8257,8 +8273,7 @@ impl<'a> Graph<'a> {
                 if !invocation.verified && !invocation.implicit_descriptor_receiver {
                     self.record_fresh_class_field_read(callee, definition, call);
                 }
-                for (parameter, argument) in definition
-                    .parameters
+                for (parameter, argument) in parameters
                     .iter()
                     .zip(args)
                     .map(|(parameter, argument)| (&parameter.text, argument))
@@ -8274,7 +8289,7 @@ impl<'a> Graph<'a> {
                 }
             }
             let fresh_provider = (self.phase03 && arguments_bound && !invocation.verified)
-                .then(|| self.fresh_provider_argument(definition, call, &values))
+                .then(|| self.fresh_provider_argument(definition, call, &values, offset))
                 .flatten();
             self.direct_arguments
                 .entry(callee)
@@ -8340,20 +8355,24 @@ impl<'a> Graph<'a> {
         {
             return None;
         }
-        let mut values = BTreeMap::new();
-        for (parameter, argument) in definition.parameters.iter().zip(args) {
-            values.insert(
-                parameter.text.clone(),
-                self.identity(caller, argument, before, 0),
-            );
-        }
-        for (parameter, argument) in keywords {
-            values.insert(
-                parameter.clone(),
-                self.identity(caller, argument, before, 0),
-            );
-        }
-        Some(values)
+        Some(self.source_call_values(caller, &definition.parameters, before, args, keywords))
+    }
+
+    fn source_call_values(
+        &mut self,
+        caller: ScopeId,
+        parameters: &[Name],
+        before: Location,
+        args: &[Expression],
+        keywords: &[(String, Expression)],
+    ) -> BTreeMap<String, Value> {
+        parameters
+            .iter()
+            .zip(args)
+            .map(|(parameter, argument)| (&parameter.text, argument))
+            .chain(keywords.iter().map(|(name, argument)| (name, argument)))
+            .map(|(name, expression)| (name.clone(), self.identity(caller, expression, before, 0)))
+            .collect()
     }
 
     fn register_atexit(&mut self, call: CallArguments<'_>) {

@@ -24,6 +24,7 @@ pub(super) struct SourceProviderCall<'a> {
     member: &'a str,
     supplied: usize,
     literal_text_argument: bool,
+    bound_wrapper: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -90,7 +91,10 @@ impl<'a> Graph<'a> {
         let Some((returned_at, returned, initializer)) = wrapper_return(wrapper) else {
             return false;
         };
-        if row.parent != Some(row.file) || !std::ptr::eq(returned, call) {
+        let bound_wrapper = row.parent != Some(row.file);
+        if !std::ptr::eq(returned, call)
+            || bound_wrapper && !self.is_bound_source_provider_wrapper(owner)
+        {
             return false;
         }
         let Some((name, member, supplied)) = provider_member(returned) else {
@@ -162,6 +166,7 @@ impl<'a> Graph<'a> {
                 receiver,
                 member,
                 supplied: supplied.len(),
+                bound_wrapper,
                 literal_text_argument: matches!(
                     supplied,
                     [Expression {
@@ -174,11 +179,44 @@ impl<'a> Graph<'a> {
         true
     }
 
+    pub(super) fn is_bound_source_provider_wrapper(&self, owner: SymbolId) -> bool {
+        let scope = self.symbols[owner].scope;
+        let Some(class) = self.scopes[scope].owner else {
+            return false;
+        };
+        let Binding::Definition(wrapper, _) = self.symbols[owner].binding else {
+            return false;
+        };
+        let Binding::Definition(class, _) = self.symbols[class].binding else {
+            return false;
+        };
+        let [_, provider] = wrapper.parameters.as_slice() else {
+            return false;
+        };
+        class.kind == DefinitionKind::Class
+            && class.bases.is_empty()
+            && !class.has_class_keywords()
+            && class.decorators.is_empty()
+            && body_without_docstring(class).iter().all(|statement| {
+                matches!(&statement.kind, StatementKind::Define(method)
+                    if method.kind == DefinitionKind::Function
+                        && method.decorators.is_empty()
+                        && !method.name.text.starts_with("__"))
+            })
+            && field_dispatch::plain_method(wrapper, 2)
+            && matches!(wrapper_return(wrapper), Some((_, returned, None))
+                if provider_member(returned).is_some_and(|(receiver, _, arguments)|
+                    receiver == provider.text && arguments.iter().all(|argument|
+                        matches!(argument.kind, ExpressionKind::Text(_) | ExpressionKind::Scalar(_) |
+                            ExpressionKind::Bool(_) | ExpressionKind::None))))
+    }
+
     pub(super) fn fresh_provider_argument(
         &mut self,
         wrapper: &Definition,
         call: CallArguments<'_>,
         values: &BTreeMap<String, Value>,
+        receiver_offset: usize,
     ) -> Option<FreshProviderArgument> {
         let (_, returned, None) = wrapper_return(wrapper)? else {
             return None;
@@ -187,6 +225,7 @@ impl<'a> Graph<'a> {
         let parameter = wrapper
             .parameters
             .iter()
+            .skip(receiver_offset)
             .position(|parameter| parameter.text == receiver)?;
         let argument = call.positional.get(parameter).or_else(|| {
             call.keywords
@@ -209,11 +248,24 @@ impl<'a> Graph<'a> {
                 row.body
                     .partition_point(|statement| position(statement.at) < position(call.before)),
             )?;
-            if !matches!(&call_statement.kind,
-                StatementKind::Evaluate(Expression { at, kind: ExpressionKind::Call { function, .. }, .. })
-                if position(call_statement.at) == position(call.before)
-                    && position(*at) == position(call.at)
-                    && matches!(function.kind, ExpressionKind::Name(_)))
+            let expression = match &call_statement.kind {
+                StatementKind::Evaluate(expression) => expression,
+                _ if receiver_offset == 1 => fresh_assignment(call_statement)?.1,
+                _ => return None,
+            };
+            let ExpressionKind::Call { function, .. } = &expression.kind else {
+                return None;
+            };
+            let plain_callee = match &function.kind {
+                ExpressionKind::Name(_) => true,
+                ExpressionKind::Member(receiver, _) if receiver_offset == 1 => {
+                    matches!(receiver.kind, ExpressionKind::Name(_))
+                }
+                _ => false,
+            };
+            if position(call_statement.at) != position(call.before)
+                || position(expression.at) != position(call.at)
+                || !plain_callee
             {
                 return None;
             }
@@ -406,7 +458,9 @@ impl<'a> Graph<'a> {
                             _ => None,
                         },
                     };
-                    let bound = call.arguments_bound && !call.implicit_receiver && !call.verified;
+                    let bound = call.arguments_bound
+                        && call.implicit_receiver == site.bound_wrapper
+                        && !call.verified;
                     (
                         call.caller,
                         call.at,
@@ -425,6 +479,15 @@ impl<'a> Graph<'a> {
                 .take_while(|&&(target, _, _)| target == owner)
                 .any(|&(_, kind, _)| !matches!(kind, "direct_call" | "type_reference"));
             for (caller, at, conditional, input) in calls {
+                if site.bound_wrapper {
+                    let class = self.scopes[self.symbols[owner].scope]
+                        .owner
+                        .expect("bound source provider wrapper is a method");
+                    if !self.plain_default_provider(class, (caller, at), &invalidated) {
+                        complete = false;
+                        continue;
+                    }
+                }
                 let Some((target, class)) = input.and_then(|input| {
                     self.source_provider_target(site, input, (caller, at), &invalidated)
                 }) else {

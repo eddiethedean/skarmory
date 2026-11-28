@@ -1341,6 +1341,40 @@ fn source_dispatch_proves_a_string_parameter_from_a_literal_forwarded_argument()
 }
 
 #[test]
+fn bound_source_dispatch_uses_only_receivers_from_live_calls() {
+    let source = concat!(
+        "from typing import Protocol\n",
+        "class Handler(Protocol):\n",
+        "    def handle(self, payload: str) -> str: ...\n",
+        "class Live:\n",
+        "    def handle(self, payload: str) -> str: return payload.upper()\n",
+        "class Dormant:\n",
+        "    def handle(self, payload: str) -> str: return payload.lower()\n",
+        "class Processor:\n",
+        "    def dispatch(self, handler: Handler) -> str: return handler.handle('welcome')\n",
+        "processor = Processor()\n",
+        "result = processor.dispatch(Live())\n",
+        "handler = Live()\n",
+        "named = processor.dispatch(handler)\n",
+        "keyword = processor.dispatch(handler=Live())\n",
+        "registry = {'dormant': Dormant}\n",
+        "def stale(): return processor.dispatch(Dormant())\n",
+    );
+    let root = project(&[("service.py", source)]);
+    let report = scan(root.path(), &["--json", "--confidence", "0"], 0);
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    let unused = names(&report, "unused_functions");
+    assert!(unused.contains(&"Dormant.handle"), "{report}");
+    assert!(unused.contains(&"stale"), "{report}");
+    assert!(!unused.contains(&"Live.handle"), "{report}");
+
+    let dynamic = format!("{source}Live().handle(13)\n");
+    let root = project(&[("service.py", &dynamic)]);
+    let report = scan(root.path(), &["--json", "--confidence", "0"], 2);
+    assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+}
+
+#[test]
 fn constructor_receiver_alias_replaces_the_method_of_a_fresh_instance() {
     let source = concat!(
         "def called(): return 1\n",
