@@ -158,6 +158,7 @@ enum Value {
     Scalar,
     ConstantFunction,
     NullaryConstantFunction,
+    EmptyListFunction,
     IdentityFunction,
     IdentityDefaultFunction(Box<Value>),
     BoundIdentityFunction(SymbolId),
@@ -2776,7 +2777,8 @@ impl<'a> Graph<'a> {
                             return Value::Callable(Invocation::ordinary(replacement));
                         }
                         metaclasses::ClassCreation::Unknown => return Value::Unknown,
-                        metaclasses::ClassCreation::Rewrite { .. } => {}
+                        metaclasses::ClassCreation::Rewrite { .. }
+                        | metaclasses::ClassCreation::PassiveSubclassLookup { .. } => {}
                     }
                 }
                 if self.phase03
@@ -3712,7 +3714,17 @@ impl<'a> Graph<'a> {
                 }
                 let member = self
                     .class_member_at(class, name, depth, Some(access))
-                    .unwrap_or(Value::Unknown);
+                    .unwrap_or_else(|| {
+                        if name == "__subclasses__" && matches!(base, Value::Callable(_)) {
+                            self.metaclass_subclass_lookup(class, access, depth)
+                        } else {
+                            Value::Unknown
+                        }
+                    });
+                if matches!(base, Value::Instance(_)) && matches!(member, Value::EmptyListFunction)
+                {
+                    return Value::Unknown;
+                }
                 if self.phase03
                     && matches!(base, Value::Instance(_))
                     && matches!(&member, Value::Callable(invocation)
@@ -5123,6 +5135,9 @@ impl<'a> Graph<'a> {
                 Value::ConstantFunction => Value::Scalar,
                 Value::NullaryConstantFunction if arguments.is_empty() && keywords.is_empty() => {
                     Value::Scalar
+                }
+                Value::EmptyListFunction if arguments.is_empty() && keywords.is_empty() => {
+                    Value::Sequence(Vec::new())
                 }
                 Value::IdentityFunction if arguments.len() == 1 && keywords.is_empty() => {
                     recurse(self, &arguments[0])
@@ -6827,7 +6842,10 @@ impl<'a> Graph<'a> {
                         ExpressionKind::DeferredLambda(_)
                             | ExpressionKind::DeferredBoolLambda
                             | ExpressionKind::DeferredCallbackLambda
-                    ) {
+                    ) && !(self.phase03
+                        && self.modeled_framework_write(scope, before)
+                        && subclass_discovery::empty_list_lambda(expr))
+                    {
                         self.report_unmodeled_deferred_value(
                             scope,
                             expr.at,
@@ -6894,7 +6912,7 @@ impl<'a> Graph<'a> {
                     Value::Provider(name)
                         if self.empty_flask_context_pop(&name, arguments, keywords) => {}
                     Value::ConstantFunction => {}
-                    Value::NullaryConstantFunction
+                    Value::NullaryConstantFunction | Value::EmptyListFunction
                         if arguments.is_empty() && keywords.is_empty() => {}
                     Value::DeferredLambda => {
                         self.report_unmodeled_deferred_value(scope, expr.at, &callee)
@@ -12239,9 +12257,32 @@ impl<'a> Graph<'a> {
         initialization_edges: &[Vec<ScopeId>],
     ) -> Vec<Edge> {
         let mut exports = Vec::new();
+        let mut package_surfaces = Vec::new();
         for file in 0..self.files.len() {
             let initialization_imports = OnceCell::new();
-            if let Some(all) = self.local(file, "__all__", END) {
+            let all = self.local(file, "__all__", END);
+            let edit = self.files[file]
+                .facts
+                .named_export_edit
+                .as_ref()
+                .filter(|edit| {
+                    all.is_some_and(|all| {
+                        position(self.symbols[all].name.at) == position(edit.binding)
+                    })
+                });
+            if self.phase03
+                && self.files[file].is_package
+                && (all.is_none() || edit.is_some())
+                && self.bounded_package_public_surface(file, edit.map(|edit| edit.read))
+            {
+                package_surfaces.push(Export {
+                    scope: file,
+                    at: Location { line: 1, column: 1 },
+                    kind: "public_export",
+                    value: Value::Module(file),
+                });
+            }
+            if let Some(all) = all {
                 let value = self.binding(all, END, 0);
                 if let Value::Sequence(export_names) = value {
                     for export in export_names {
@@ -12260,6 +12301,20 @@ impl<'a> Graph<'a> {
                             initialization_edges,
                             initialization_imports: &initialization_imports,
                         };
+                        if self.phase03
+                            && !self.files[file].is_package
+                            && edit.is_some_and(|edit| edit.names.contains(&export))
+                            && !self.exposed_export_lists.contains(&file)
+                            && !self.scopes[file].open_wildcard
+                            && self.local(file, "__getattr__", END).is_none()
+                            && self.local(file, &export, END).is_none()
+                            && !self.has_module_binding_write(file, "__all__")
+                            && !self.has_module_binding_write(file, &export)
+                        {
+                            // The append itself succeeds even when the attribute
+                            // is absent. A real star import still checks each name.
+                            continue;
+                        }
                         let value = self.external_member(file, &export, access, mode);
                         match value {
                             Value::Unknown => self.issue(
@@ -12336,6 +12391,7 @@ impl<'a> Graph<'a> {
             }
         }
         self.retain_exports(exports, initialization_edges, "certain");
+        self.retain_exports(package_surfaces, initialization_edges, "possible");
 
         let mut roots = Vec::new();
         for id in 0..self.symbols.len() {
@@ -12488,6 +12544,35 @@ impl<'a> Graph<'a> {
             }
         }
         roots
+    }
+
+    fn bounded_package_public_surface(&self, file: ScopeId, named_read: Option<Location>) -> bool {
+        self.scopes[file].body.iter().all(|statement| match &statement.kind {
+            StatementKind::Evaluate(value) => {
+                matches!(value.kind, ExpressionKind::Text(_))
+                    || named_read.is_some_and(|at| position(at) == position(statement.at))
+            }
+            StatementKind::Assign { names, value: Some(value), annotation: None } => {
+                names.len() == 1 && (closures::inert_default(value)
+                    || named_read.is_some() && matches!(&value.kind, ExpressionKind::Sequence { items, .. }
+                        if items.iter().all(closures::inert_default)))
+            }
+            StatementKind::Define(definition) => {
+                definition.kind == DefinitionKind::Function
+                    && !definition.is_generator
+                    && closures::passive_definition(definition)
+                    && matches!(body_without_docstring(definition), [Statement {
+                        kind: StatementKind::Return(Some(value)), ..
+                    }] if closures::inert_default(value)
+                        || matches!(&value.kind, ExpressionKind::Name(name)
+                            if self.local(file, name, END).is_some_and(|id| {
+                                matches!(self.symbols[id].binding, Binding::Variable(Some(value), _)
+                                    if closures::inert_default(value))
+                                    && !self.has_module_binding_write(file, name)
+                            })))
+            }
+            _ => false,
+        })
     }
 
     fn verification_evidence(
@@ -15237,6 +15322,70 @@ print(choose(True))
         );
         assert!(report.issues.is_empty(), "{:?}", report.issues);
         assert_eq!(names(&report, Category::Import), ["floor"]);
+    }
+
+    #[test]
+    fn named_export_edits_preserve_reads_and_selected_package_exports() {
+        let source = "def keep(): return 1\ndef extra(): return 2\n\
+                      def _private(): return 3\nname = 'missing'\n__all__ = ['keep']\n\
+                      __all__.append(name)\n";
+        let package_source = source.replace("'missing'", "'extra'");
+        let package = |source| AnalyzedFile {
+            facts: skarmory_python::phase02::extract_with_project_wildcards(source).unwrap(),
+            ..module("pkg/__init__.py", "pkg", "")
+        };
+        let report = analyze_phase03(&[package(&package_source)], &[]);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert_eq!(names(&report, Category::Function), ["_private"]);
+        assert!(!names(&report, Category::Variable).contains(&"name"));
+
+        let regular = |source| AnalyzedFile {
+            facts: skarmory_python::phase02::extract_with_project_wildcards(source).unwrap(),
+            ..module("app.py", "app", "")
+        };
+        let report = analyze_phase03(&[regular(source)], &[]);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert_eq!(names(&report, Category::Function), ["_private", "extra"]);
+        let report = analyze_phase03(
+            &[
+                regular(source),
+                AnalyzedFile {
+                    facts: skarmory_python::phase02::extract_with_project_wildcards(
+                        "from app import *\n",
+                    )
+                    .unwrap(),
+                    ..module("use_app.py", "use_app", "")
+                },
+            ],
+            &[],
+        );
+        assert!(!report.issues.is_empty(), "unbound star-import member");
+    }
+
+    #[test]
+    fn ordered_subclass_replacement_keeps_an_empty_result_and_bindings() {
+        for replacement in [
+            "Base.__subclasses__ = lambda: []",
+            "setattr(Base, '__subclasses__', lambda: [])",
+        ] {
+            let source = format!("class Base: pass\n{replacement}\nBase.__subclasses__()\n");
+            let report = analyze_phase03(&[module("app.py", "app", &source)], &[]);
+            assert!(report.issues.is_empty(), "{:?}", report.issues);
+            assert!(
+                report
+                    .evidence
+                    .iter()
+                    .all(|edge| edge.kind != "subclass_discovery")
+            );
+
+            for unusable in [
+                source.replace("Base.__subclasses__()", "Base().__subclasses__()"),
+                source.replace("lambda: []", "lambda value: []"),
+            ] {
+                let report = analyze_phase03(&[module("app.py", "app", &unusable)], &[]);
+                assert!(!report.issues.is_empty(), "{unusable}");
+            }
+        }
     }
 
     #[test]

@@ -14,6 +14,10 @@ pub(super) enum ClassCreation {
         member: String,
         replacement: SymbolId,
     },
+    PassiveSubclassLookup {
+        metaclass: SymbolId,
+        method: SymbolId,
+    },
     Unknown,
 }
 
@@ -76,6 +80,22 @@ impl Graph<'_> {
             return;
         }
 
+        if let Some(creation @ ClassCreation::PassiveSubclassLookup { .. }) = &select_inherited
+            && explicit.is_none()
+            && let [base] = definition.bases.as_slice()
+            && let ExpressionKind::Name(name) = &base.kind
+            && let Some(local) = self.local(scope, name, at)
+            && let Binding::Import(import) = self.symbols[local].binding
+            && let Some(member) = &import.member
+            && let Some(module) = self.import_module(scope, import)
+            && self
+                .initialized_subclass_base_position(scope, &module, member, import)
+                .is_some()
+        {
+            self.metaclasses.insert(id, creation.clone());
+            return;
+        }
+
         let creation = if scope == self.scopes[scope].file
             && !self.binding_depends_on_branch(id, END)
             && closed_namespace(definition)
@@ -121,10 +141,11 @@ impl Graph<'_> {
             {
                 return None;
             }
-            let ClassCreation::Rewrite { metaclass, .. } = inherited? else {
-                return None;
-            };
-            metaclass
+            match inherited? {
+                ClassCreation::Rewrite { metaclass, .. } => metaclass,
+                passive @ ClassCreation::PassiveSubclassLookup { .. } => return Some(passive),
+                _ => return None,
+            }
         };
         let Binding::Definition(meta, body) = self.symbols[metaclass].binding else {
             return None;
@@ -139,6 +160,12 @@ impl Graph<'_> {
             || !self.genuine_type_name(scope, meta.name.at, base)
         {
             return None;
+        }
+        if let Some(method) = subclass_discovery::passive_subclass_method(meta) {
+            return Some(ClassCreation::PassiveSubclassLookup {
+                metaclass,
+                method: self.local(body, &method.name.text, END)?,
+            });
         }
         let [
             Statement {
@@ -273,7 +300,12 @@ impl Graph<'_> {
                 })
     }
 
-    fn genuine_type_name(&self, scope: ScopeId, at: Location, expression: &Expression) -> bool {
+    pub(super) fn genuine_type_name(
+        &self,
+        scope: ScopeId,
+        at: Location,
+        expression: &Expression,
+    ) -> bool {
         matches!(&expression.kind, ExpressionKind::Name(name) if name == "type")
             && matches!(
                 self.lexical_binding(scope, "type", at, true),
@@ -289,6 +321,9 @@ impl Graph<'_> {
                 && self
                     .module_member_write("builtins", "super", site)
                     .is_some()
+            || matches!(creation, ClassCreation::PassiveSubclassLookup { metaclass, .. }
+                if self.source_class_may_change(*metaclass, site)
+                    || self.has_unmodeled_class_write(*metaclass))
         {
             return Some(ClassCreation::Unknown);
         }
@@ -305,6 +340,25 @@ impl Graph<'_> {
             return None;
         };
         (member == name).then_some(replacement)
+    }
+
+    pub(super) fn metaclass_subclass_lookup(
+        &mut self,
+        class: SymbolId,
+        access: (ScopeId, Location),
+        depth: usize,
+    ) -> Value {
+        let Some(ClassCreation::PassiveSubclassLookup { metaclass, method }) =
+            self.metaclass_creation(class)
+        else {
+            return Value::Unknown;
+        };
+        if self.source_class_may_change(metaclass, access)
+            || self.has_unmodeled_class_write(metaclass)
+        {
+            return Value::Unknown;
+        }
+        self.binding(method, END, depth + 1)
     }
 
     pub(super) fn apply_metaclass(&mut self, scope: ScopeId, class: SymbolId, at: Location) {
@@ -332,7 +386,7 @@ impl Graph<'_> {
                 "unresolved_metaclass",
                 "class creation depends on a metaclass outside the bounded model",
             ),
-            None => {}
+            Some(ClassCreation::PassiveSubclassLookup { .. }) | None => {}
         }
     }
 }

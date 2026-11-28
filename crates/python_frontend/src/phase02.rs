@@ -1,6 +1,6 @@
 //! Serializable source facts for the bounded Python 3.11 compatibility profile.
 
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 use ruff_python_ast::{
@@ -104,6 +104,15 @@ pub struct ModuleFacts {
     pub explicit_lazy_table_access: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_named_condition: Option<Location>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named_export_edit: Option<NamedExportEdit>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct NamedExportEdit {
+    pub binding: Location,
+    pub read: Location,
+    pub names: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -686,6 +695,7 @@ fn extract_module(source: &str, project_wildcards: bool) -> Result<ModuleFacts, 
         || (syntax.body.len() == 1
             && matches!(&syntax.body[0], Stmt::Expr(node) if node.value.is_string_literal_expr()));
     let named_condition = Cell::new(None);
+    let named_export_edit = RefCell::new(None);
     let body = Lowering(
         &lines,
         SyntaxScope::Module,
@@ -694,6 +704,7 @@ fn extract_module(source: &str, project_wildcards: bool) -> Result<ModuleFacts, 
         project_wildcards,
         None,
         None,
+        &named_export_edit,
     )
     .suite(&syntax.body, 0)?;
     let mut noqa = NoqaImportAliases {
@@ -712,6 +723,7 @@ fn extract_module(source: &str, project_wildcards: bool) -> Result<ModuleFacts, 
         body,
         explicit_lazy_table_access: table_references.0,
         first_named_condition: named_condition.get(),
+        named_export_edit: named_export_edit.into_inner(),
         empty,
         inline_ignores,
         noqa_f401_imports: noqa.aliases,
@@ -853,6 +865,7 @@ struct Lowering<'a>(
     bool,
     Option<&'a str>,
     Option<&'a FunctionBindings<'a>>,
+    &'a RefCell<Option<NamedExportEdit>>,
 );
 
 struct FunctionBindings<'a> {
@@ -1451,6 +1464,102 @@ impl Lowering<'_> {
         Ok(true)
     }
 
+    fn fold_named_public_export_edit(
+        &self,
+        result: &mut Vec<Statement>,
+        statement: &Stmt,
+        depth: usize,
+    ) -> Result<bool, FrontendError> {
+        let Stmt::Expr(node) = statement else {
+            return Ok(false);
+        };
+        let Expr::Call(call) = node.value.as_ref() else {
+            return Ok(false);
+        };
+        let Expr::Attribute(attribute) = call.func.as_ref() else {
+            return Ok(false);
+        };
+        let [argument @ Expr::Name(name)] = call.arguments.args.as_ref() else {
+            return Ok(false);
+        };
+        if !call.arguments.keywords.is_empty()
+            || !matches!(attribute.value.as_ref(), Expr::Name(target) if target.id.as_str() == "__all__")
+            || name.id.as_str() == "__all__"
+            || self.7.borrow().is_some()
+        {
+            return Ok(false);
+        }
+        let [.., source, export] = result.as_mut_slice() else {
+            return Ok(false);
+        };
+        let StatementKind::Assign {
+            names: source_names,
+            value: Some(value),
+            annotation: None,
+        } = &source.kind
+        else {
+            return Ok(false);
+        };
+        if !matches!(source_names.as_slice(), [binding] if binding.text == name.id.as_str()) {
+            return Ok(false);
+        }
+        let names = match (&value.kind, attribute.attr.as_str()) {
+            (ExpressionKind::Text(text), "append") => vec![text.clone()],
+            (ExpressionKind::Sequence { items, .. }, "extend") => {
+                let Some(names) = items
+                    .iter()
+                    .map(|item| match &item.kind {
+                        ExpressionKind::Text(text) => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return Ok(false);
+                };
+                names
+            }
+            _ => return Ok(false),
+        };
+        let StatementKind::Assign {
+            names: targets,
+            value:
+                Some(Expression {
+                    kind: ExpressionKind::Sequence { items, list: true },
+                    ..
+                }),
+            annotation: None,
+        } = &mut export.kind
+        else {
+            return Ok(false);
+        };
+        let [target] = targets.as_slice() else {
+            return Ok(false);
+        };
+        if target.text != "__all__"
+            || !items
+                .iter()
+                .all(|item| matches!(item.kind, ExpressionKind::Text(_)))
+        {
+            return Ok(false);
+        }
+        let read = self.expression(argument, depth)?;
+        let at = self.0.locate(statement.start());
+        items.extend(names.iter().cloned().map(|name| Expression {
+            at: read.at,
+            kind: ExpressionKind::Text(name),
+        }));
+        self.7.replace(Some(NamedExportEdit {
+            binding: target.at,
+            read: at,
+            names,
+        }));
+        result.push(Statement {
+            at,
+            kind: StatementKind::Evaluate(read),
+        });
+        Ok(true)
+    }
+
     fn suite(&self, statements: &[Stmt], depth: usize) -> Result<Vec<Statement>, FrontendError> {
         let mut result: Vec<Statement> = Vec::new();
         let mut allows_future_import = depth == 0;
@@ -1491,7 +1600,8 @@ impl Lowering<'_> {
             if self.4
                 && depth == 0
                 && self.1 == SyntaxScope::Module
-                && self.fold_public_export_edit(&mut result, statement, next, folded)?
+                && (self.fold_public_export_edit(&mut result, statement, next, folded)?
+                    || self.fold_named_public_export_edit(&mut result, statement, next)?)
             {
                 folded_export_position = Some(result.len());
                 continue;
@@ -1547,6 +1657,7 @@ impl Lowering<'_> {
                         self.4,
                         self.5,
                         Some(&bindings),
+                        self.7,
                     );
                     let mut global_reads = Vec::new();
                     let body = if !is_async
@@ -1760,6 +1871,7 @@ impl Lowering<'_> {
                             self.4,
                             (self.4 && !class.is_empty()).then_some(class),
                             None,
+                            self.7,
                         )
                         .suite(&node.body, next)?,
                         body_coverage_lines: Vec::new(),
@@ -1946,7 +2058,9 @@ impl Lowering<'_> {
                     let target = self.binding_name(target.id.as_str(), target)?;
                     let mut locals = self.2.clone();
                     locals.insert(target.text.clone(), target.at);
-                    let body = Self(self.0, self.1, locals, self.3, self.4, self.5, self.6);
+                    let body = Self(
+                        self.0, self.1, locals, self.3, self.4, self.5, self.6, self.7,
+                    );
                     StatementKind::LiteralReceiverLoop {
                         target,
                         values: values.iter().map(expression).collect::<Result<_, _>>()?,
@@ -2510,6 +2624,7 @@ impl Lowering<'_> {
             self.4,
             self.5,
             self.6,
+            self.7,
         );
         child.2.extend(local_targets);
         let iterators = generators

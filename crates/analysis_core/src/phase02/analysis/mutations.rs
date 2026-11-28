@@ -112,7 +112,10 @@ fn proof_provider_members() -> impl Iterator<Item = (&'static str, &'static [&'s
         ("sys.stdout", &["write"]),
         ("sys.stderr", &["write"]),
         ("linecache", &["getline"]),
-        ("builtins", &["open", "str", "print", "classmethod"]),
+        (
+            "builtins",
+            &["open", "str", "print", "classmethod", "setattr", "type"],
+        ),
         ("builtins", deprecation::WARNING_CATEGORIES),
         ("warnings", deprecation::WARNING_DISPATCH_MEMBERS),
         ("typing_extensions", &["deprecated"]),
@@ -1393,8 +1396,13 @@ impl<'a> Graph<'a> {
         } else {
             false
         };
+        let replaces_subclass_lookup = member == "__subclasses__"
+            && !conditional
+            && matches!(&receiver, ReceiverKey::Class(class) if self.plain_subclass_base(*class))
+            && value.is_some_and(subclass_discovery::empty_list_lambda);
         if !changes_lazy_lookup
             && !changes_truth_hook
+            && !replaces_subclass_lookup
             && !self.modeled_mutation_member(&receiver, member)
         {
             if let ReceiverKey::Class(class) = receiver {
@@ -1442,7 +1450,9 @@ impl<'a> Graph<'a> {
         };
         // A write to a provider or hook invalidates the corresponding proof.
         // Unless the replacement is modeled, later dispatch stays unresolved.
-        let value = if let Some(replacement) = login_replacement.or(warning_replacement) {
+        let value = if replaces_subclass_lookup {
+            MemberWriteValue::Replacement(Value::EmptyListFunction)
+        } else if let Some(replacement) = login_replacement.or(warning_replacement) {
             MemberWriteValue::Replacement(replacement)
         } else if changes_lazy_lookup
             || changes_truth_hook

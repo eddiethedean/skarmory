@@ -81,6 +81,36 @@ impl Graph<'_> {
         {
             return None;
         }
+        let (metaclass, initializer) = match self.scopes[base].body {
+            [
+                Statement {
+                    kind: StatementKind::Define(meta),
+                    ..
+                },
+                Statement {
+                    kind: StatementKind::Define(class),
+                    ..
+                },
+                ..,
+            ] if class
+                .metaclass
+                .as_ref()
+                .is_some_and(|name| named(name, &meta.name.text)) =>
+            {
+                let [base_type] = meta.bases.as_slice() else {
+                    return None;
+                };
+                if passive_subclass_method(meta).is_none()
+                    || !plain_class_header(meta)
+                    || meta.metaclass.is_some()
+                    || !self.genuine_type_name(base, meta.name.at, base_type)
+                {
+                    return None;
+                }
+                (true, &self.scopes[base].body[1..])
+            }
+            body => (false, body),
+        };
         let [
             Statement {
                 kind: StatementKind::Define(class),
@@ -91,13 +121,13 @@ impl Graph<'_> {
                 ..
             },
             tail @ ..,
-        ] = self.scopes[base].body
+        ] = initializer
         else {
             return None;
         };
         if class.name.text != member
             || !plain_class_header(class)
-            || class.metaclass.is_some()
+            || class.metaclass.is_some() != metaclass
             || !class.bases.is_empty()
             || load.level != 0
             || self
@@ -106,10 +136,16 @@ impl Graph<'_> {
             || self
                 .module_member_write("builtins", "classmethod", (base, class.name.at))
                 .is_some()
+            || self
+                .module_member_write("builtins", "setattr", (base, END))
+                .is_some()
+            || self
+                .module_member_write("builtins", "type", (base, END))
+                .is_some()
             || load.member.is_some()
             || load.local.text == member
             || self.import_module(base, load).as_deref() != Some(extension_module)
-            || !closed_subclass_lookup(class, tail)
+            || !closed_subclass_lookup(class, tail, metaclass)
         {
             return None;
         }
@@ -143,10 +179,11 @@ impl Graph<'_> {
         if name != "__subclasses__" {
             return false;
         }
-        let ExpressionKind::Name(name) = &receiver.kind else {
+        let ExpressionKind::Name(receiver_name) = &receiver.kind else {
             return false;
         };
-        let LexicalBinding::Found(id) = self.lexical_binding(call.scope, name, call.before, true)
+        let LexicalBinding::Found(id) =
+            self.lexical_binding(call.scope, receiver_name, call.before, true)
         else {
             return false;
         };
@@ -189,7 +226,7 @@ impl Graph<'_> {
             && (binding.scope != owner.file || !self.has_module_binding_write(owner.file, name))
     }
 
-    fn plain_subclass_base(&self, id: SymbolId) -> bool {
+    pub(super) fn plain_subclass_base(&self, id: SymbolId) -> bool {
         matches!(self.symbols[id].binding, Binding::Definition(definition, _)
             if definition.kind == DefinitionKind::Class
                 && closures::passive_definition(definition))
@@ -458,8 +495,49 @@ fn named(expression: &Expression, name: &str) -> bool {
     matches!(&expression.kind, ExpressionKind::Name(actual) if actual == name)
 }
 
-fn closed_subclass_lookup(class: &Definition, tail: &[Statement]) -> bool {
+fn closed_subclass_lookup(class: &Definition, tail: &[Statement], metaclass: bool) -> bool {
     let member = "__subclasses__";
+    let Some((call, changes)) = tail.split_last() else {
+        return false;
+    };
+    if !matches!(&call.kind, StatementKind::Evaluate(Expression {
+        kind: ExpressionKind::Call { function, arguments, keywords }, ..
+    }) if arguments.is_empty() && keywords.is_empty()
+        && matches!(&function.kind, ExpressionKind::Member(receiver, name)
+            if name == member && named(receiver, &class.name.text)))
+    {
+        return false;
+    }
+    if metaclass {
+        return class.body.is_empty() && changes.is_empty();
+    }
+    if class.body.is_empty() {
+        let [change] = changes else {
+            return false;
+        };
+        return match &change.kind {
+            StatementKind::WriteAttribute {
+                receiver,
+                member: name,
+                value: Some(value),
+            } => name == member && named(receiver, &class.name.text) && empty_list_lambda(value),
+            StatementKind::Evaluate(Expression {
+                kind:
+                    ExpressionKind::Call {
+                        function,
+                        arguments,
+                        keywords,
+                    },
+                ..
+            }) if named(function, "setattr") && keywords.is_empty() => {
+                matches!(arguments.as_slice(), [receiver, name, value]
+                    if named(receiver, &class.name.text)
+                        && matches!(&name.kind, ExpressionKind::Text(name) if name == member)
+                        && empty_list_lambda(value))
+            }
+            _ => false,
+        };
+    }
     let [
         Statement {
             kind: StatementKind::Define(method),
@@ -469,21 +547,38 @@ fn closed_subclass_lookup(class: &Definition, tail: &[Statement]) -> bool {
     else {
         return false;
     };
+    changes.is_empty()
+        && matches!(method.decorators.as_slice(), [decorator] if named(decorator, "classmethod"))
+        && empty_subclass_method(method)
+}
+
+pub(super) fn passive_subclass_method(meta: &Definition) -> Option<&Definition> {
+    let [
+        Statement {
+            kind: StatementKind::Define(method),
+            ..
+        },
+    ] = meta.body.as_slice()
+    else {
+        return None;
+    };
+    (method.decorators.is_empty() && empty_subclass_method(method)).then_some(method)
+}
+
+fn empty_subclass_method(method: &Definition) -> bool {
     method.kind == DefinitionKind::Function
-        && method.name.text == member
-        && method.positional_parameter_count == 1
+        && method.name.text == "__subclasses__"
+        && !method.is_generator
+        && method.simple_positional_parameters
         && method.parameters.len() == 1
         && method.defaults.is_empty()
         && method.annotations.is_empty()
-        && matches!(method.decorators.as_slice(), [decorator] if named(decorator, "classmethod"))
         && matches!(method.body.as_slice(), [Statement {
             kind: StatementKind::Return(Some(value)), ..
         }] if matches!(&value.kind, ExpressionKind::Sequence { items, list: true } if items.is_empty()))
-        && matches!(tail, [Statement {
-            kind: StatementKind::Evaluate(Expression {
-                kind: ExpressionKind::Call { function, arguments, keywords }, ..
-            }), ..
-        }] if arguments.is_empty() && keywords.is_empty()
-            && matches!(&function.kind, ExpressionKind::Member(receiver, name)
-                if name == member && named(receiver, &class.name.text)))
+}
+
+pub(super) fn empty_list_lambda(value: &Expression) -> bool {
+    matches!(&value.kind, ExpressionKind::DeferredLambda(result)
+        if matches!(&result.kind, ExpressionKind::Sequence { items, list: true } if items.is_empty()))
 }
