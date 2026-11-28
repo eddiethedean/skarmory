@@ -5136,6 +5136,15 @@ impl<'a> Graph<'a> {
                         self.with_explicit_receiver(invocation, arguments, keywords, recurse),
                     )
                 }
+                Value::Callable(invocation)
+                    if self.is_bound_metaclass_subclass_lookup(invocation) =>
+                {
+                    if arguments.is_empty() && keywords.is_empty() {
+                        Value::Sequence(Vec::new())
+                    } else {
+                        Value::Unknown
+                    }
+                }
                 Value::Callable(invocation) if self.phase03 => {
                     if arguments.is_empty() && keywords.is_empty() {
                         if let Some(callback) = self.returned_local_callable(invocation) {
@@ -8368,6 +8377,17 @@ impl<'a> Graph<'a> {
             keywords,
         } = call;
         let id = invocation.target;
+        if self.is_bound_metaclass_subclass_lookup(invocation)
+            && (!positional.is_empty() || !keywords.is_empty())
+        {
+            self.scope_issue(
+                scope,
+                at,
+                "unresolved_call",
+                "the bounded metaclass subclass lookup accepts no explicit arguments",
+            );
+            return;
+        }
         if self.skip_changed_command_body(scope, id, at, "direct_call") {
             return;
         }
@@ -12382,7 +12402,7 @@ impl<'a> Graph<'a> {
             if let Some(all) = all {
                 let value = self.binding(all, END, 0);
                 if let Value::Sequence(export_names) = value {
-                    for export in export_names {
+                    for (index, export) in export_names.into_iter().enumerate() {
                         let Value::Text(export) = export else {
                             self.issue(
                                 file,
@@ -12400,7 +12420,7 @@ impl<'a> Graph<'a> {
                         };
                         if self.phase03
                             && !self.files[file].is_package
-                            && edit.is_some_and(|edit| edit.names.contains(&export))
+                            && edit.is_some_and(|edit| index >= edit.first_added)
                             && !self.exposed_export_lists.contains(&file)
                             && !self.scopes[file].open_wildcard
                             && self.local(file, "__getattr__", END).is_none()
@@ -15447,6 +15467,14 @@ print(choose(True))
         let report = analyze_phase03(&[regular(source)], &[]);
         assert!(report.issues.is_empty(), "{:?}", report.issues);
         assert_eq!(names(&report, Category::Function), ["_private", "extra"]);
+        let duplicate = source.replace("['keep']", "['missing']");
+        let report = analyze_phase03(&[regular(&duplicate)], &[]);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == "unresolved_export")
+        );
         let report = analyze_phase03(
             &[
                 regular(source),
@@ -15486,6 +15514,33 @@ print(choose(True))
                 let report = analyze_phase03(&[module("app.py", "app", &unusable)], &[]);
                 assert!(!report.issues.is_empty(), "{unusable}");
             }
+        }
+    }
+
+    #[test]
+    fn passive_metaclass_lookup_binds_the_class_without_explicit_arguments() {
+        let setup = "class Meta(type):\n    def __subclasses__(cls): return []\n\
+                     class Base(metaclass=Meta): pass\n\
+                     lookup = Base.__subclasses__\n";
+        for (call, complete) in [
+            ("lookup()", true),
+            ("lookup(object())", false),
+            ("Base.__subclasses__(cls=Base)", false),
+        ] {
+            let source = format!("{setup}{call}\n");
+            let report = analyze_phase03(&[module("app.py", "app", &source)], &[]);
+            assert_eq!(
+                report.issues.is_empty(),
+                complete,
+                "{call}: {:?}",
+                report.issues
+            );
+            assert!(
+                report
+                    .evidence
+                    .iter()
+                    .all(|edge| edge.kind != "subclass_discovery")
+            );
         }
     }
 

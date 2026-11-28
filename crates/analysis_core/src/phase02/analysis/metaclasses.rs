@@ -358,7 +358,19 @@ impl Graph<'_> {
         {
             return Value::Unknown;
         }
-        self.binding(method, END, depth + 1)
+        match self.binding(method, END, depth + 1) {
+            Value::Callable(invocation) => {
+                Value::Callable(invocation.bind_receiver(Receiver::Bound(class)))
+            }
+            _ => Value::Unknown,
+        }
+    }
+
+    pub(super) fn is_bound_metaclass_subclass_lookup(&self, invocation: Invocation) -> bool {
+        matches!(invocation.receiver, Receiver::Bound(class)
+            if matches!(self.metaclasses.get(&class),
+                Some(ClassCreation::PassiveSubclassLookup { method, .. })
+                    if *method == invocation.target))
     }
 
     pub(super) fn apply_metaclass(&mut self, scope: ScopeId, class: SymbolId, at: Location) {

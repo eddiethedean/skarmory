@@ -112,7 +112,7 @@ pub struct ModuleFacts {
 pub struct NamedExportEdit {
     pub binding: Location,
     pub read: Location,
-    pub names: Vec<String>,
+    pub first_added: usize,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1544,14 +1544,15 @@ impl Lowering<'_> {
         }
         let read = self.expression(argument, depth)?;
         let at = self.0.locate(statement.start());
-        items.extend(names.iter().cloned().map(|name| Expression {
+        let first_added = items.len();
+        items.extend(names.into_iter().map(|name| Expression {
             at: read.at,
             kind: ExpressionKind::Text(name),
         }));
         self.7.replace(Some(NamedExportEdit {
             binding: target.at,
             read: at,
-            names,
+            first_added,
         }));
         result.push(Statement {
             at,
