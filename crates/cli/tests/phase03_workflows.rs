@@ -72,6 +72,46 @@ fn names<'a>(report: &'a Value, section: &str) -> Vec<&'a str> {
 }
 
 #[test]
+fn stdlib_clock_logging_and_mock_patch_keep_only_read_imports() {
+    let tests = concat!(
+        "import logging\n",
+        "import time\n",
+        "from unittest import mock\n",
+        "from pkg.mod import json\n",
+        "def test_imports():\n",
+        "    logging.info(time.time())\n",
+        "    with mock.patch('pkg.mod.os'):\n",
+        "        assert json\n",
+    );
+    let source = "import json\nimport logging\nimport os\nimport time\n";
+    let run = |tests: &str, status| {
+        let root = project(&[
+            ("pkg/__init__.py", ""),
+            ("pkg/mod.py", source),
+            ("tests/test_mod.py", tests),
+        ]);
+        scan(root.path(), &["--confidence", "0"], status)
+    };
+    let report = run(tests, 0);
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    let unused: Vec<_> = items(&report, "unused_imports")
+        .iter()
+        .filter(|item| item["file"] == "pkg/mod.py")
+        .map(|item| item["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(unused, ["logging", "time"], "{report}");
+
+    for invalid in [
+        tests.replace("pkg.mod.os", "pkg.mod.missing"),
+        tests.replace("assert json", "print(json)"),
+        tests.replace("time.time()", "time.time(5)"),
+    ] {
+        let report = run(&invalid, 2);
+        assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+    }
+}
+
+#[test]
 fn phase03_configured_entrypoints_match_methods_and_short_qualified_names() {
     let root = project(&[
         (

@@ -116,6 +116,11 @@ fn proof_provider_members() -> impl Iterator<Item = (&'static str, &'static [&'s
             &["__class_getitem__", "__init_subclass__"],
         ),
         ("typing.Protocol", &["__init_subclass__"]),
+        ("time", &["time"]),
+        (
+            "unittest.mock",
+            &["patch", "MagicMock", "_patch", "_get_target"],
+        ),
         ("sys", &["platform", "stdout", "stderr", "_getframe"]),
         ("sys.stdout", &["write"]),
         ("sys.stderr", &["write"]),

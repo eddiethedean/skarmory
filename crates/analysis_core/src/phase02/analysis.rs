@@ -59,6 +59,7 @@ mod logging_calls;
 mod logging_config;
 mod mcp_tools;
 mod metaclasses;
+mod mock_import_patch;
 mod module_import_timing;
 mod mutations;
 mod provider_factory;
@@ -5022,6 +5023,20 @@ impl<'a> Graph<'a> {
                 keywords,
             } => match self.call_target_identity(scope, function, before, depth + 1) {
                 Value::Provider(name)
+                    if self.bounded_time_read(
+                        &name,
+                        CallArguments {
+                            scope,
+                            before,
+                            at: expression.at,
+                            positional: arguments,
+                            keywords,
+                        },
+                    ) =>
+                {
+                    Value::Scalar
+                }
+                Value::Provider(name)
                     if name == typing_generics::TYPE_VAR
                         && self.bounded_type_variable(CallArguments {
                             scope,
@@ -6945,6 +6960,10 @@ impl<'a> Graph<'a> {
                 match callee {
                     Value::Provider(name)
                         if self.empty_flask_context_pop(&name, arguments, keywords) => {}
+                    Value::Provider(name)
+                        if self.bounded_time_read(&name, CallArguments {
+                            scope, before, at: expr.at, positional: arguments, keywords,
+                        }) => {}
                     Value::ConstantFunction => {}
                     Value::NullaryConstantFunction | Value::EmptyListFunction
                         if arguments.is_empty() && keywords.is_empty() => {}
@@ -9957,15 +9976,17 @@ impl<'a> Graph<'a> {
                     if self.phase03 && self.walk_literal_json_file_write(scope, items, body, at) {
                         continue;
                     }
-                    for (expression, _) in items {
-                        self.walk(scope, expression, at);
-                        if !matches!(self.identity(scope, expression, at, 0), Value::Executor) {
-                            self.scope_issue(
-                                scope,
-                                expression.at,
-                                "unresolved_context_manager",
-                                "context manager is outside the bounded model",
-                            );
+                    if !self.phase03 || !self.walk_stdlib_import_patch(scope, items, body, at) {
+                        for (expression, _) in items {
+                            self.walk(scope, expression, at);
+                            if !matches!(self.identity(scope, expression, at, 0), Value::Executor) {
+                                self.scope_issue(
+                                    scope,
+                                    expression.at,
+                                    "unresolved_context_manager",
+                                    "context manager is outside the bounded model",
+                                );
+                            }
                         }
                     }
                     if self.suite(scope, body) {

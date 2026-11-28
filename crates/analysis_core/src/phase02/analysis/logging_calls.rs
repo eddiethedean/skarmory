@@ -42,16 +42,54 @@ impl Graph<'_> {
             Value::Provider(name) if name == "logging.getLogger" => {
                 self.bounded_logger_name(call.scope, call.before, call.positional, call.keywords)
             }
-            Value::StdlibLoggerInfo => literal_message(call),
-            Value::Provider(name) if name == "logging.info" => literal_message(call),
+            Value::StdlibLoggerInfo => self.bounded_log_message(call),
+            Value::Provider(name) if name == "logging.info" => self.bounded_log_message(call),
             _ => false,
         };
         if operation {
             self.logging_calls.operations.push((call.scope, call.at));
-        } else if !self.preserves_default_logging(callee, call) {
+        } else if !matches!(callee, Value::Provider(name) if self.bounded_time_read(name, call))
+            && !self.preserves_default_logging(callee, call)
+        {
             self.logging_calls.open_scopes.insert(call.scope);
         }
         operation
+    }
+
+    pub(super) fn bounded_time_read(&self, provider: &str, call: CallArguments<'_>) -> bool {
+        let access = (call.scope, call.before);
+        self.phase03
+            && provider == "time.time"
+            && call.positional.is_empty()
+            && call.keywords.is_empty()
+            && !self.modules.contains_key("time")
+            && self.imported_module_write("time", access).is_none()
+            && self.module_member_write("time", "time", access).is_none()
+    }
+
+    fn bounded_log_message(&mut self, call: CallArguments<'_>) -> bool {
+        let [message] = call.positional else {
+            return false;
+        };
+        if !call.keywords.is_empty() {
+            return false;
+        }
+        if matches!(message.kind, ExpressionKind::Text(_)) {
+            return true;
+        }
+        let ExpressionKind::Call {
+            function,
+            arguments,
+            keywords,
+        } = &message.kind
+        else {
+            return false;
+        };
+        matches!(self.probe_identity(call.scope, function, call.before), Value::Provider(name)
+        if self.bounded_time_read(&name, CallArguments {
+            scope: call.scope, before: call.before, at: message.at,
+            positional: arguments, keywords,
+        }))
     }
 
     fn preserves_default_logging(&mut self, callee: &Value, call: CallArguments<'_>) -> bool {
@@ -94,6 +132,8 @@ impl Graph<'_> {
                     .split_ascii_whitespace()
                     .any(|name| name == root)
                     && root != "os"
+                    && root != "json"
+                    && root != "unittest"
             })
             && self.symbols.iter().all(|symbol| {
                 let Binding::Import(import) = symbol.binding else {
@@ -103,6 +143,11 @@ impl Graph<'_> {
                     || (import.level == 0
                         && import.module == "logging"
                         && matches!(import.member.as_deref(), None | Some("getLogger" | "info")))
+                    || (import.level == 0
+                        && (matches!(import.module.as_str(), "json" | "os" | "time")
+                            && import.member.is_none()
+                            || import.module == "unittest"
+                                && import.member.as_deref() == Some("mock")))
                     || self
                         .import_module(self.scopes[symbol.scope].file, import)
                         .is_some_and(|module| self.modules.contains_key(module.as_str()))
@@ -135,9 +180,4 @@ fn can_change_logging(value: Value) -> bool {
         }
         _ => false,
     }
-}
-
-fn literal_message(call: CallArguments<'_>) -> bool {
-    call.keywords.is_empty()
-        && matches!(call.positional, [message] if matches!(message.kind, ExpressionKind::Text(_)))
 }
