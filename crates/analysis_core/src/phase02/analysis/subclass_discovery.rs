@@ -17,6 +17,79 @@ struct Discovery {
 }
 
 impl Graph<'_> {
+    pub(super) fn initialized_subclass_base_position(
+        &self,
+        extension: ScopeId,
+        module: &str,
+        member: &str,
+        import: &Import,
+    ) -> Option<Location> {
+        let &base = self.modules.get(module)?;
+        let extension_module = &self.files[extension].module;
+        let project = self.discovery?;
+        if import.level != 0
+            || base == extension
+            || !project.root_flat_module_unambiguous(&self.files[base].path, module)
+            || !project.root_flat_module_unambiguous(&self.files[extension].path, extension_module)
+        {
+            return None;
+        }
+        let [
+            Statement {
+                kind: StatementKind::Import(early),
+                ..
+            },
+            Statement {
+                kind: StatementKind::Define(child),
+                ..
+            },
+        ] = self.scopes[extension].body
+        else {
+            return None;
+        };
+        let [parent] = child.bases.as_slice() else {
+            return None;
+        };
+        if !std::ptr::eq(import, early)
+            || !plain_class_header(child)
+            || child.metaclass.is_some()
+            || !child.body.is_empty()
+            || !named(parent, &import.local.text)
+        {
+            return None;
+        }
+        let [
+            Statement {
+                kind: StatementKind::Define(class),
+                ..
+            },
+            Statement {
+                kind: StatementKind::Import(load),
+                ..
+            },
+            tail @ ..,
+        ] = self.scopes[base].body
+        else {
+            return None;
+        };
+        if class.name.text != member
+            || !plain_class_header(class)
+            || class.metaclass.is_some()
+            || !class.bases.is_empty()
+            || load.level != 0
+            || load.member.is_some()
+            || load.local.text == member
+            || self.import_module(base, load).as_deref() != Some(extension_module)
+            || !closed_subclass_lookup(class, tail)
+        {
+            return None;
+        }
+        // The extension reads a class already published by the base module.
+        // Entering through the extension also works because the remainder of
+        // the base initializer does not inspect the unfinished extension.
+        Some(load.local.at)
+    }
+
     pub(super) fn record_subclass_lookup(
         &mut self,
         function: &Expression,
@@ -338,4 +411,44 @@ impl Graph<'_> {
                 _ => false,
             })
     }
+}
+
+fn plain_class_header(definition: &Definition) -> bool {
+    definition.kind == DefinitionKind::Class
+        && definition.decorators.is_empty()
+        && definition.table_keyword.is_none()
+}
+
+fn named(expression: &Expression, name: &str) -> bool {
+    matches!(&expression.kind, ExpressionKind::Name(actual) if actual == name)
+}
+
+fn closed_subclass_lookup(class: &Definition, tail: &[Statement]) -> bool {
+    let member = "__subclasses__";
+    let [
+        Statement {
+            kind: StatementKind::Define(method),
+            ..
+        },
+    ] = class.body.as_slice()
+    else {
+        return false;
+    };
+    method.kind == DefinitionKind::Function
+        && method.name.text == member
+        && method.positional_parameter_count == 1
+        && method.parameters.len() == 1
+        && method.defaults.is_empty()
+        && method.annotations.is_empty()
+        && matches!(method.decorators.as_slice(), [decorator] if named(decorator, "classmethod"))
+        && matches!(method.body.as_slice(), [Statement {
+            kind: StatementKind::Return(Some(value)), ..
+        }] if matches!(&value.kind, ExpressionKind::Sequence { items, list: true } if items.is_empty()))
+        && matches!(tail, [Statement {
+            kind: StatementKind::Evaluate(Expression {
+                kind: ExpressionKind::Call { function, arguments, keywords }, ..
+            }), ..
+        }] if arguments.is_empty() && keywords.is_empty()
+            && matches!(&function.kind, ExpressionKind::Member(receiver, name)
+                if name == member && named(receiver, &class.name.text)))
 }

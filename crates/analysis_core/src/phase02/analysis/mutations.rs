@@ -84,7 +84,7 @@ pub(super) const JSON_ENCODER_GLOBALS: &[&str] = &[
 fn proof_provider_members() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
     const MODULE_MEMBERS: &[(&str, &[&str])] = &[
         ("typing", &["cast", "Any"]),
-        ("sys", &["platform", "stdout", "stderr"]),
+        ("sys", &["platform", "stdout", "stderr", "_getframe"]),
         ("sys.stdout", &["write"]),
         ("sys.stderr", &["write"]),
         ("linecache", &["getline"]),

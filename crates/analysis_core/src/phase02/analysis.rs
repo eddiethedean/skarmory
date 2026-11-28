@@ -46,6 +46,7 @@ mod drf;
 mod fastapi;
 mod field_dispatch;
 mod flask;
+mod frame_locals;
 mod frameworks;
 mod gin;
 mod gunicorn;
@@ -724,6 +725,7 @@ pub(super) fn analyze_with_verification(
         transparent_guarded_definitions: BTreeSet::new(),
         subclassed: BTreeSet::new(),
         subclass_lookups: Vec::new(),
+        caller_frame_reads: Vec::new(),
         instance_receivers: BTreeMap::new(),
         class_invocations: Vec::new(),
         atexit_receivers: BTreeMap::new(),
@@ -1001,6 +1003,7 @@ struct Graph<'a> {
     transparent_guarded_definitions: BTreeSet<SymbolId>,
     subclassed: BTreeSet<SymbolId>,
     subclass_lookups: Vec<subclass_discovery::Lookup>,
+    caller_frame_reads: Vec<frame_locals::Read>,
     instance_receivers: BTreeMap<SymbolId, SymbolId>,
     class_invocations: Vec<ClassInvocation>,
     atexit_receivers: BTreeMap<ScopeId, Vec<(Edge, SymbolId)>>,
@@ -1802,6 +1805,7 @@ impl<'a> Graph<'a> {
         {
             return self
                 .initialized_peer_reexport_position(file, module, member, import)
+                .or_else(|| self.initialized_subclass_base_position(file, module, member, import))
                 .or_else(|| self.flask_blueprint_import_position(file, module, member));
         }
         None
@@ -8829,7 +8833,11 @@ impl<'a> Graph<'a> {
     }
 
     fn suite(&mut self, scope: ScopeId, body: &[Statement]) -> bool {
-        let warning = (self.phase03 && std::ptr::eq(body, self.scopes[scope].body))
+        let full_phase03_body = self.phase03 && std::ptr::eq(body, self.scopes[scope].body);
+        if full_phase03_body && self.record_caller_frame_read(scope) {
+            return true;
+        }
+        let warning = full_phase03_body
             .then(|| self.leading_deprecation_warning(scope))
             .flatten();
         for statement in body {
@@ -12737,6 +12745,7 @@ impl<'a> Graph<'a> {
             self.report_stdlib_logging_calls(&reach);
             self.retain_source_class_fields(&mut reach);
             self.retain_discovered_subclasses(&mut reach);
+            self.retain_caller_frame_reads(&reach);
             self.report_django_widget_data_gets(&reach);
             self.report_flask_parameter_hooks(&reach);
         }

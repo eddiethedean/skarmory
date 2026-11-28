@@ -1572,3 +1572,90 @@ fn diff_gate_uses_the_base_configuration() {
     assert_eq!(compared["gate"]["verdict"], "failed");
     assert_eq!(names(&compared, "unused_functions"), ["dead"]);
 }
+
+#[test]
+fn source_subclass_lookup_allows_a_cycle_with_a_published_base() {
+    let extension = "from base import Plugin\nclass Extension(Plugin): pass\n";
+    let custom_method = "class Plugin:\n    @classmethod\n    def __subclasses__(cls): return []\n";
+    let root = project(&[
+        (
+            "base.py",
+            &format!("{custom_method}import extension\nPlugin.__subclasses__()\n"),
+        ),
+        ("extension.py", extension),
+    ]);
+    let cache = tempfile::tempdir().unwrap();
+    let serial = scan(
+        root.path(),
+        &["--json", "--confidence", "0", "--workers", "1"],
+        0,
+    );
+    assert_eq!(serial["coverage"]["status"], "complete", "{serial}");
+    assert_eq!(names(&serial, "unused_classes"), ["Extension"], "{serial}");
+    for hits in [0, 2] {
+        let cached = scan(
+            root.path(),
+            &[
+                "--json",
+                "--confidence",
+                "0",
+                "--workers",
+                "4",
+                "--cache-dir",
+                cache.path().to_str().unwrap(),
+            ],
+            0,
+        );
+        assert_eq!(cached["coverage"], serial["coverage"]);
+        assert_eq!(cached["unused_classes"], serial["unused_classes"]);
+        assert_eq!(cached["dead_code_evidence"], serial["dead_code_evidence"]);
+        assert_eq!(cached["cache"]["hits"], hits);
+    }
+
+    for source in [
+        format!("import extension\n{custom_method}Plugin.__subclasses__()\n"),
+        format!(
+            "{custom_method}import extension\nextension.Extension()\nPlugin.__subclasses__()\n"
+        ),
+    ] {
+        fs::write(root.path().join("base.py"), source).unwrap();
+        let report = scan(root.path(), &["--json", "--confidence", "0"], 2);
+        assert!(
+            items(&report["coverage"], "issues")
+                .iter()
+                .any(|issue| issue["kind"] == "cyclic_imports"),
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn caller_frame_lookup_reads_only_a_bound_literal_key() {
+    let source = "import sys\n\
+                  def read_flag():\n    frame = sys._getframe(1)\n    return frame.f_locals.get('kept', False)\n\
+                  def run():\n    kept = True\n    spare = False\n    return read_flag()\n\
+                  print(run())\n";
+    let root = project(&[("app.py", source)]);
+    let flags = ["--json", "--confidence", "0"];
+    let report = scan(root.path(), &flags, 0);
+    assert_eq!(names(&report, "unused_variables"), ["spare"], "{report}");
+
+    fs::write(
+        root.path().join("app.py"),
+        format!("{source}\nread_flag()\n"),
+    )
+    .unwrap();
+    let unknown_caller = scan(root.path(), &flags, 2);
+    assert!(
+        items(&unknown_caller["coverage"], "issues")
+            .iter()
+            .any(|issue| {
+                issue["kind"] == "unresolved_call"
+                    && issue["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("caller frame read")
+            }),
+        "{unknown_caller}"
+    );
+}
