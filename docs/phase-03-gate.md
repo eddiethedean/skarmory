@@ -233,7 +233,7 @@ to fresh local names. An overwrite can release an object and run its finalizer.
 
 The inventory accounts for all 80 cases in the pinned
 `test_method_reachability.py` and `test_method_reachability_safety.py` suites.
-All 80 pass on frozen Skylos. The unchanged assertions qualify 63 cases on
+All 80 pass on frozen Skylos. The unchanged assertions qualify 64 cases on
 the installed Skarmory SDK and two on the native CLI in the local macOS
 ARM64 CPython 3.11 replay. CI checks that the frozen pytest IDs match the
 SDK and CLI inventory entries and replays the mapped cases on Linux.
@@ -276,6 +276,9 @@ instances. The analyzer can also follow an explicit receiver passed to an
 unbound source method, a fresh method replacement written through a constructor
 alias, and an immediate call through a closed source descriptor. Returning a
 bounded list of fresh receivers records possible use of their public methods.
+An ordered terminal assignment can copy a bound method between two fresh
+instances. The copied method still receives its original instance. A known
+source method can also read a required key from a literal dictionary argument.
 
 File-only scans and directory scans with effective additional exclusions
 abstain from reporting unrooted, statically referenced methods and their
@@ -299,7 +302,7 @@ retains an unused function in a selected file, and removes one outside it.
 The changed-file report uses
 the same abstention for unrooted groups as the other partial reports.
 [Projection control issue](https://github.com/eddiethedean/skarmory/issues/172)
-The remaining 15 method cases have diagnostic receipts and block publication.
+The remaining 14 method cases have diagnostic receipts and block publication.
 
 Explicit `bool()` calls and `assert` reuse the native truth-test model.
 The analyzer follows `__bool__` when present and falls back to `__len__`
@@ -311,7 +314,7 @@ model leaves coverage incomplete.
 The frozen reference checks all 101 cases in `test_dead_code_local_bindings.py`,
 `test_dead_code_import_evidence.py`, and `test_provider_method_precision.py`.
 The inventory preserves the original assertions, fixture setup and grep modes.
-The installed-wheel replay qualifies 12 local-binding cases, 31 import-evidence
+The installed-wheel replay qualifies 15 local-binding cases, 34 import-evidence
 cases, and 34 provider-method cases. Imports read in bounded quoted type
 annotations count as uses, including imports on each feasible conditional
 path. The analyzer skips `Literal` values and `Annotated` metadata when
@@ -378,14 +381,14 @@ actual target from a literal.
 
 Diagnostics retain incomplete coverage, failed assertions, and cases where
 the native report cannot establish the evidence required by the assertion.
-The remaining 24 cases carry no release credit.
+The remaining 18 cases carry no release credit.
 
 ### Dead-code proof regressions
 
 All 63 frozen cases in `test_dead_code_proof_regressions.py` pass on Skylos.
-The installed Skarmory SDK qualifies 47 public analysis cases with the
-original assertions. Seven internal lazy-export cases qualify against the
-native engine. The analyzer can match a type-only import to the exact name
+The installed Skarmory SDK qualifies 50 public analysis cases with the
+original assertions. Seven internal lazy-export and two deprecation cases
+qualify against the native engine. The analyzer can match a type-only import to the exact name
 and provider returned by a bounded lazy getter, including a getter that
 loads the provider into a local temporary. The bounded guards verify a
 literal name or membership in a stable literal `__all__`. Provider mutations
@@ -411,8 +414,10 @@ A bounded call to builtin `__subclasses__` retains directly derived classes
 from modules loaded before that call. Dormant callers, conditional imports that
 do not execute, and declarations reached only after the call supply no
 discovery evidence. In a bounded import cycle, an extension can import a base
-class published before the cycle. The base module's own `__subclasses__`
-classmethod uses ordinary method dispatch. The diagnostics record the seven
+class published before the cycle. A source classmethod or a passive metaclass
+can override `__subclasses__`. A straight-line direct assignment or genuine
+`setattr` can also replace it with a nullary function returning an empty list.
+These calls provide no builtin discovery evidence. The diagnostics record the four
 remaining SDK cases. The workflow checks the complete frozen case list against
 the SDK, CLI, and engine inventory entries.
 
@@ -435,10 +440,10 @@ and misses after source edits or repeated scans of external configuration.
 
 The frozen workflow runs 38 reviewed cases from `test/test_analyzer.py` by
 their class-qualified pytest IDs. They cover package surfaces, source
-selection, suppressions, and reachability. Thirty-two qualify through the
+selection, suppressions, and reachability. Thirty-six qualify through the
 installed SDK, including four cases for `# noqa: F401`. The native
 frontend associates that directive with the Python import aliases it covers,
-and the Rust report retains each suppression as evidence. Five cases have
+and the Rust report retains each suppression as evidence. One case has
 diagnostic receipts and one still requires a candidate port. The
 malformed-configuration replay verifies that the installed SDK warns about
 unusable legacy fields in a discovered `pyproject.toml` and still reports
@@ -457,10 +462,12 @@ receiver at each supported direct or forwarded callsite.
 
 The frontend folds consecutive literal additions to a fresh `__all__` list
 into the declared export list. This covers list `+=` with a literal list or
-tuple of names and literal `append` and `extend` calls. Aliased and otherwise
-unresolved edits remain outside that proof. The implicit-package-surface case
-remains blocked because treating all public declarations as exports would
-also keep unrelated package-level application factory lookalikes live.
+tuple of names and bounded `append` and `extend` calls. The call can read
+a named literal from an adjacent assignment. A real star import still
+checks that every resulting export exists. Passive package initializers
+with no export list or a bounded named edit can supply possible public
+references to source declarations. That proof requires a closed initializer
+and does not cover application factories that call other code.
 Configured entrypoints distinguish methods from functions and support the
 class-qualified method name. A decorator or base selector can match the last
 component of its resolved name.

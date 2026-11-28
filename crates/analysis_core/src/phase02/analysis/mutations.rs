@@ -128,7 +128,13 @@ fn proof_provider_members() -> impl Iterator<Item = (&'static str, &'static [&'s
         (
             "builtins",
             &[
-                "open", "str", "print", "classmethod", "setattr", "type", "globals",
+                "open",
+                "str",
+                "print",
+                "classmethod",
+                "setattr",
+                "type",
+                "globals",
             ],
         ),
         ("builtins", deprecation::WARNING_CATEGORIES),

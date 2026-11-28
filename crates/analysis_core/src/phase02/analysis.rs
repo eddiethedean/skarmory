@@ -15481,7 +15481,7 @@ print(choose(True))
 
             for unusable in [
                 source.replace("Base.__subclasses__()", "Base().__subclasses__()"),
-                source.replace("lambda: []", "lambda value: []"),
+                source.replace("lambda: []", "lambda: [1]"),
             ] {
                 let report = analyze_phase03(&[module("app.py", "app", &unusable)], &[]);
                 assert!(!report.issues.is_empty(), "{unusable}");

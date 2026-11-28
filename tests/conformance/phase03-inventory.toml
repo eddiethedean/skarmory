@@ -19967,10 +19967,8 @@ assertions = ["test/test_method_reachability.py:256"]
 prerequisites = ["test/test_method_reachability.py:19", "installed-sdk", "runtime-trace-disabled", "grep-verification"]
 provenance = "The pinned test/test_method_reachability.py:16-24 helpers write the test's inline project and call the SDK."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-blocker = "Instance method replacement reports unresolved_attribute_write."
 
 [[cases]]
 id = "test/test_method_reachability.py::test_dynamic_class_boundaries_preserve_possible_entry_methods[escape]"
@@ -20143,10 +20141,8 @@ assertions = ["test/test_dead_code_local_bindings.py:201", "test/test_dead_code_
 prerequisites = ["test/test_dead_code_local_bindings.py:17", "installed-sdk", "grep-verification"]
 provenance = "Pinned inline Python local-binding fixtures written by the original _write helper."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "Installed SDK coverage is incomplete (unresolved_call) in a.py."
 
 [[cases]]
 id = "test/test_dead_code_local_bindings.py::test_branch_imports_read_by_a_nested_function_are_used"
@@ -20169,10 +20165,8 @@ assertions = ["test/test_dead_code_local_bindings.py:252", "test/test_dead_code_
 prerequisites = ["test/test_dead_code_local_bindings.py:17", "installed-sdk", "grep-verification"]
 provenance = "Pinned inline Python local-binding fixtures written by the original _write helper."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "Installed SDK coverage is incomplete (unresolved_call) in a.py."
 
 [[cases]]
 id = "test/test_dead_code_local_bindings.py::test_attribute_access_does_not_keep_a_local_but_keeps_a_class_attribute"
@@ -20271,10 +20265,8 @@ assertions = ["test/test_dead_code_local_bindings.py:624"]
 prerequisites = ["test/test_dead_code_local_bindings.py:17", "installed-sdk", "grep-verification"]
 provenance = "Pinned inline Python local-binding fixtures written by the original _write helper."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "Installed SDK coverage is incomplete (unsupported_construct) in main.py."
 
 [[cases]]
 id = "test/test_dead_code_local_bindings.py::test_module_variable_imported_over_several_lines_stays_used"
@@ -20297,10 +20289,8 @@ assertions = ["test/test_dead_code_import_evidence.py:50", "test/test_dead_code_
 prerequisites = ["test/test_dead_code_import_evidence.py:14", "test/test_dead_code_import_evidence.py:18", "installed-sdk", "grep-verification"]
 provenance = "Original pinned pytest case and inline project written by test/test_dead_code_import_evidence.py:13-14 using test/fixture_paths.py::write_fixture."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-blocker = "Reachable logging/time calls and unittest.mock.patch context management are unresolved."
 
 [[cases]]
 id = "test/test_dead_code_import_evidence.py::test_an_import_after_the_functions_that_use_it_is_used"
@@ -20349,10 +20339,8 @@ assertions = ["test/test_dead_code_import_evidence.py:135", "test/test_dead_code
 prerequisites = ["test/test_dead_code_import_evidence.py:14", "test/test_dead_code_import_evidence.py:18", "installed-sdk", "grep-verification"]
 provenance = "Original pinned pytest case and inline project written by test/test_dead_code_import_evidence.py:13-14 using test/fixture_paths.py::write_fixture."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-blocker = "The local dictionary assignment and globals()[\"json\"] lookup leave coverage incomplete."
 
 [[cases]]
 id = "test/test_dead_code_import_evidence.py::test_a_qualified_name_in_a_comment_or_prose_does_not_keep_an_import"
@@ -20525,10 +20513,8 @@ assertions = ["test/test_dead_code_import_evidence.py:492"]
 prerequisites = ["test/test_dead_code_import_evidence.py:14", "test/test_dead_code_import_evidence.py:18", "installed-sdk", "grep-verification"]
 provenance = "Original pinned pytest case and inline project written by test/test_dead_code_import_evidence.py:13-14 using test/fixture_paths.py::write_fixture."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-blocker = "TypeVar invocation and the Generic base and subscript leave coverage incomplete."
 
 [[cases]]
 id = "test/test_dead_code_import_evidence.py::test_fallbacks_do_not_rescue_an_import_that_is_never_read[try-prefix]"
@@ -21833,10 +21819,8 @@ assertions = ["test/test_dead_code_proof_regressions.py:353"]
 prerequisites = ["test/test_dead_code_proof_regressions.py:20", "test/test_dead_code_proof_regressions.py:22", "installed-sdk", "grep-verification-disabled"]
 provenance = "Pinned inline Python project written by the original _scan helper at lines 18–23."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "The installed SDK reports incomplete coverage (cyclic_imports) at .."
 
 [[cases]]
 id = "test/test_dead_code_proof_regressions.py::test_replaced_subclass_method_is_not_discovery[setattr(Plugin, \"__subclasses__\", lambda: [])]"
@@ -21847,10 +21831,8 @@ assertions = ["test/test_dead_code_proof_regressions.py:353"]
 prerequisites = ["test/test_dead_code_proof_regressions.py:20", "test/test_dead_code_proof_regressions.py:22", "installed-sdk", "grep-verification-disabled"]
 provenance = "Pinned inline Python project written by the original _scan helper at lines 18–23."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "The installed SDK reports incomplete coverage (cyclic_imports) at .."
 
 [[cases]]
 id = "test/test_dead_code_proof_regressions.py::test_custom_metaclass_cannot_fabricate_builtin_discovery"
@@ -21861,10 +21843,8 @@ assertions = ["test/test_dead_code_proof_regressions.py:373"]
 prerequisites = ["test/test_dead_code_proof_regressions.py:20", "test/test_dead_code_proof_regressions.py:22", "installed-sdk", "grep-verification-disabled"]
 provenance = "Pinned inline Python project written by the original _scan helper at lines 18–23."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "The installed SDK reports incomplete coverage (cyclic_imports) at .."
 
 [[cases]]
 id = "test/test_dead_code_proof_regressions.py::test_unrelated_dead_import_does_not_load_subclass"
@@ -22689,10 +22669,8 @@ assertions = ["test/test_analyzer.py:1196", "test/test_analyzer.py:1197", "test/
 prerequisites = ["test/test_analyzer.py:1169", "installed-sdk", "grep-verification-disabled", "runtime-trace-disabled"]
 provenance = "Original pinned fixture and assertions at test/test_analyzer.py:1166-1198."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "The installed SDK reports incomplete coverage because the dynamic __all__ mutation has an unresolved call in pkg/__init__.py."
 
 [[cases]]
 id = "test/test_analyzer.py::TestAnalyze::test_dynamic_all_preserves_observed_exports_in_regular_module"
@@ -22703,10 +22681,8 @@ assertions = ["test/test_analyzer.py:1226", "test/test_analyzer.py:1227"]
 prerequisites = ["test/test_analyzer.py:1201", "installed-sdk", "grep-verification-disabled", "runtime-trace-disabled"]
 provenance = "Original pinned fixture and assertions at test/test_analyzer.py:1200-1227."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "The installed SDK reports incomplete coverage because the dynamic __all__ mutation has an unresolved call in app.py."
 
 [[cases]]
 id = "test/test_analyzer.py::TestAnalyze::test_external_init_reexport_does_not_rescue_unrelated_local_name"
@@ -22729,10 +22705,8 @@ assertions = ["test/test_analyzer.py:1282", "test/test_analyzer.py:1283"]
 prerequisites = ["test/test_analyzer.py:1261", "installed-sdk", "grep-verification-disabled", "runtime-trace-disabled"]
 provenance = "Original pinned fixture and assertions at test/test_analyzer.py:1258-1283."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "Implicit initializer exports are outside the current public-surface model. Retaining every public declaration would also hide the unused package-level create_app in the separate native Flask control."
 
 [[cases]]
 id = "test/test_analyzer.py::TestAnalyze::test_package_subdir_scan_keeps_absolute_imports_live"
@@ -22962,10 +22936,8 @@ assertions = ["test/test_analyzer.py:3920", "test/test_analyzer.py:3921", "test/
 prerequisites = ["test/test_analyzer.py:3893", "installed-sdk", "grep-verification-disabled"]
 provenance = "Original pinned fixture and assertions at test/test_analyzer.py:3891-3923."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "The installed SDK reports incomplete coverage because the method parameter's subscript is outside the bounded literal mapping model."
 
 [[cases]]
 id = "test/test_analyzer.py::TestIgnorePragmas::test_analyze_protocol_methods_only_live_for_reachable_implementers"
