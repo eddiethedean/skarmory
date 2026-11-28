@@ -729,6 +729,32 @@ fn phase03_package_exports_keep_explicit_edits_authoritative() {
 }
 
 #[test]
+fn phase03_unused_methods_report_the_class_and_simple_name() {
+    let project = project(&[(
+        "helper.py",
+        "class Helper:\n    def run(self): return self._helper()\n    def _helper(self): return 1\n    def live(self): return 2\nHelper().live()\n",
+    )]);
+    let report = scan(project.path(), &["--json", "--confidence", "0"], 0);
+    let methods: Vec<_> = items(&report, "unused_functions")
+        .iter()
+        .map(|item| {
+            (
+                item["name"].as_str().unwrap(),
+                item["simple_name"].as_str().unwrap(),
+                item["full_name"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            ("Helper.run", "run", "helper.Helper.run"),
+            ("Helper._helper", "_helper", "helper.Helper._helper"),
+        ]
+    );
+}
+
+#[test]
 fn strict_filters_keep_a_new_unused_method_when_its_class_is_outside_the_report() {
     let root = project(&[("model.py", "class Dormant:\n    pass\n")]);
     let baseline = ".skylos/baseline.json";
@@ -746,7 +772,8 @@ fn strict_filters_keep_a_new_unused_method_when_its_class_is_outside_the_report(
     ] {
         let report = scan(root.path(), &["--strict", filters[0], filters[1]], 1);
         assert_eq!(report["gate"]["verdict"], "failed");
-        assert_eq!(names(&report, "unused_functions"), ["old_method"]);
+        assert_eq!(names(&report, "unused_functions"), ["Dormant.old_method"]);
+        assert_eq!(report["unused_functions"][0]["simple_name"], "old_method");
         assert!(items(&report, "unused_classes").is_empty());
         assert!(items(&report, "suppressed").is_empty());
     }
@@ -809,7 +836,8 @@ fn impact_compares_method_identities_before_grouping() {
         1,
     );
     assert_eq!(selected["gate"]["verdict"], "failed");
-    assert_eq!(names(&selected, "unused_functions"), ["old_method"]);
+    assert_eq!(names(&selected, "unused_functions"), ["Dormant.old_method"]);
+    assert_eq!(selected["unused_functions"][0]["simple_name"], "old_method");
     assert_eq!(
         selected["unused_functions"][0]["change_status"],
         "introduced"

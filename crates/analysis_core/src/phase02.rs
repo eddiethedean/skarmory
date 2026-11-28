@@ -656,6 +656,17 @@ impl Report {
             if let Some(retained) = &mut self.dead_code_evidence {
                 retained.record_unreachable_methods(&self.categories.unused_functions);
             }
+            for method in &mut self.categories.unused_functions {
+                if method.method_owner.is_some()
+                    && let Some(full_name) = &method.full_name
+                    && let Some((owner, name)) = full_name.rsplit_once('.')
+                    && let Some((_, class)) = owner.rsplit_once('.')
+                {
+                    // The pinned Phase 0.3 JSON labels methods by their
+                    // immediate class while keeping the simple name and identity.
+                    method.name = Some(format!("{class}.{name}"));
+                }
+            }
         }
     }
 
