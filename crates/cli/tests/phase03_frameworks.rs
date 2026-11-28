@@ -15902,8 +15902,21 @@ fn module_binding_timing_preserves_possible_early_reads() {
     let root = project.path();
     fs::write(root.join("source.py"), "def original(x): return x\n").unwrap();
     fs::write(root.join("main.py"), "from mod import use\nuse()\n").unwrap();
+    fs::write(
+        root.join("mod.py"),
+        "from source import original as work\ndef reader(): return work(1)\nreader()\ndef work(x): return x * 2\ndef use(): return reader()\n",
+    )
+    .unwrap();
+    let report = scan(root);
+    assert!(findings(&report, "unused_imports").is_empty(), "{report}");
+    for target in ["source.original", "mod.work"] {
+        assert_eq!(
+            evidence_certainties(&report, target, "direct_call"),
+            ["possible"],
+            "{report}"
+        );
+    }
     for (before, after, reader_line) in [
-        ("", "reader()\n", 2),
         ("", "invoke(reader)\n", 2),
         (
             "class Trigger:\n    def __del__(self):\n        print(reader())\ntrigger = Trigger()\n",
