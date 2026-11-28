@@ -1231,7 +1231,20 @@ impl<'a> Graph<'a> {
                         self.bind(scope, &import.local, Binding::Import(import));
                     }
                 }
-                StatementKind::Assign { names, value, .. } => {
+                StatementKind::Assign {
+                    names,
+                    value,
+                    annotation,
+                } => {
+                    // At module scope an annotation without a value updates
+                    // __annotations__ but never installs the annotated name.
+                    if self.phase03
+                        && scope == self.scopes[scope].file
+                        && value.is_none()
+                        && annotation.is_some()
+                    {
+                        continue;
+                    }
                     for name in names {
                         self.bind(scope, name, Binding::Variable(value.as_ref(), statement.at));
                     }
@@ -2294,7 +2307,14 @@ impl<'a> Graph<'a> {
                     format!("{module:?} has no selected binding for {member:?}"),
                 ),
                 ModuleMember::Binding(id, _)
-                    if self.binding_depends_on_branch(id, before.unwrap_or(END)) =>
+                    if self.binding_depends_on_branch(id, before.unwrap_or(END))
+                        && !(self.phase03
+                            && self.finite_conditional_bindings(id, before.unwrap_or(END))
+                                .is_some_and(|bindings| !bindings.has_unbound_path
+                                    && bindings.selected.iter().all(|&id| {
+                                        matches!(self.symbols[id].binding, Binding::Definition(definition, _)
+                                            if closures::passive_definition(definition))
+                                    }))) =>
                 {
                     // A from-import reads the member even if the local alias
                     // is used only by an external collector such as pytest.
@@ -9968,6 +9988,11 @@ impl<'a> Graph<'a> {
                 }
                 if is_identity_decorator(definition) {
                     return self.local_identity_decorator(Value::Callable(invocation), decorator);
+                } else if self.phase03
+                    && matches!(decorator.kind, ExpressionKind::Name(_))
+                    && self.initializer_decorator_preserves_definition(scope, target, invocation)
+                {
+                    return true;
                 } else if self.phase03
                     && !matches!(decorator.kind, ExpressionKind::Call { .. })
                     && self
