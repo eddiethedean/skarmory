@@ -156,3 +156,39 @@ fn a_new_class_method_can_publish_its_bound_receiver() {
         );
     }
 }
+
+#[test]
+fn an_installed_descriptor_can_publish_its_captured_receiver() {
+    let source = format!(
+        "{RECEIVER}Alias = Worker\nfrom bridge import Publisher\nAlias.publish = Publisher()\nWorker().publish()\n"
+    );
+    let descriptor = "published = []\nfrom functools import partial as capture\nclass Publisher:\n    def __get__(self, instance, owner): return capture(published.append, instance)\n";
+    let (code, report) = scan(&source, descriptor, true);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    assert!(
+        publication_evidence(&report, "worker.Worker.start"),
+        "{report}"
+    );
+    assert!(
+        publication_evidence(&report, "worker.Worker.finish"),
+        "{report}"
+    );
+    for provider in [
+        descriptor.replace("functools", "unknown_provider"),
+        descriptor.replace("append, instance", "append, owner"),
+        descriptor.replace(
+            "    def __get__",
+            "    def __init__(self): pass\n    def __get__",
+        ),
+        descriptor.replace("    def __get__", "    @staticmethod\n    def __get__"),
+    ] {
+        let (code, report) = scan(&source, &provider, true);
+        assert_eq!(code, 2, "{report}");
+        assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+        assert!(
+            !publication_evidence(&report, "worker.Worker.start"),
+            "{report}"
+        );
+    }
+}

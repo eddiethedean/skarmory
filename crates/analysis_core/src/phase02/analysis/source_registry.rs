@@ -5,6 +5,11 @@ use super::*;
 const STORE: &str = "registry_store";
 pub(super) const PUBLICATION: &str = "registry_publication";
 
+// CPython 3.11 imports used when loading functools.partial. Pin the
+// accelerator as well as the fallback module's import roots.
+const PARTIAL_IMPORT_NAMES: &str = "_collections _collections_abc _functools _operator _thread \
+    abc collections functools itertools keyword operator reprlib types";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ListOperation {
     Append,
@@ -14,6 +19,7 @@ enum ListOperation {
 struct Writer<'a> {
     target: SymbolId,
     scope: ScopeId,
+    partial: Option<&'a Expression>,
     receiver: &'a Expression,
     argument: &'a Expression,
     at: Location,
@@ -117,6 +123,7 @@ impl<'a> Graph<'a> {
         Some(Writer {
             target,
             scope,
+            partial: None,
             receiver,
             argument,
             at: *at,
@@ -125,12 +132,15 @@ impl<'a> Graph<'a> {
     }
 
     pub(super) fn defer_source_registry_writer(&mut self, scope: ScopeId) -> bool {
-        let Some(writer) = self.scopes[scope]
-            .owner
-            .and_then(|owner| self.source_registry_writer(owner))
-        else {
+        let Some(writer) = self.scopes[scope].owner.and_then(|owner| {
+            self.source_registry_writer(owner)
+                .or_else(|| self.source_registry_descriptor(owner))
+        }) else {
             return false;
         };
+        if let Some(partial) = writer.partial {
+            self.walk(scope, partial, writer.at);
+        }
         self.walk(scope, writer.receiver, writer.at);
         self.walk(scope, writer.argument, writer.at);
         self.source_registry_writers
@@ -320,11 +330,21 @@ impl<'a> Graph<'a> {
             || !arguments.is_empty()
             || !keywords.is_empty()
             || !matches!(alias.kind, ExpressionKind::Name(_))
-            || !matches!(callback.kind, ExpressionKind::Name(_))
         {
             return None;
         }
-        let writer = self.imported_registry_writer(scope, callback, store.at)?;
+        let writer = match callback.kind {
+            ExpressionKind::Name(_) => self.imported_registry_writer(scope, callback, store.at)?,
+            ExpressionKind::Call { .. } => {
+                let descriptor = self.plain_provider_constructor(scope, callback, store.at)?;
+                let Binding::Definition(_, body) = self.symbols[descriptor].binding else {
+                    return None;
+                };
+                let getter = self.local(body, "__get__", END)?;
+                self.source_registry_descriptor(getter)?
+            }
+            _ => return None,
+        };
         let class = self.plain_provider_constructor(scope, receiver, last.at)?;
         let symbol = &self.symbols[class];
         let Binding::Definition(definition, class_scope) = symbol.binding else {
@@ -348,6 +368,130 @@ impl<'a> Graph<'a> {
             receiver,
             store_at: store.at,
             call_at: call.at,
+        })
+    }
+
+    fn source_registry_descriptor(&self, target: SymbolId) -> Option<Writer<'a>> {
+        let symbol = &self.symbols[target];
+        let Binding::Definition(getter, scope) = symbol.binding else {
+            return None;
+        };
+        if !self.terminal_proofs
+            || self.files.len() != 2
+            || getter.name.text != "__get__"
+            || !field_dispatch::plain_method(getter, 3)
+            || !getter.annotations.is_empty()
+        {
+            return None;
+        }
+        let file = self.scopes[scope].file;
+        let [
+            Statement {
+                kind:
+                    StatementKind::Assign {
+                        names,
+                        value:
+                            Some(Expression {
+                                kind: ExpressionKind::Sequence { items, list: true },
+                                ..
+                            }),
+                        annotation: None,
+                    },
+                ..
+            },
+            Statement {
+                kind: StatementKind::Import(import),
+                ..
+            },
+            Statement {
+                kind: StatementKind::Define(descriptor),
+                ..
+            },
+        ] = self.scopes[file].body
+        else {
+            return None;
+        };
+        let [storage] = names.as_slice() else {
+            return None;
+        };
+        if !items.is_empty()
+            || storage.text.starts_with('_')
+            || import.level != 0
+            || import.module != "functools"
+            || import.member.as_deref() != Some("partial")
+            || import.wildcard_member
+            || import.local.text.starts_with("__")
+            || descriptor.kind != DefinitionKind::Class
+            || descriptor.name.text.starts_with("__")
+            || !descriptor.decorators.is_empty()
+            || !descriptor.bases.is_empty()
+            || descriptor.has_class_keywords()
+            || !matches!(body_without_docstring(descriptor), [Statement { kind: StatementKind::Define(method), .. }]
+                if std::ptr::eq(method, getter))
+            || [storage, &import.local, &descriptor.name]
+                .iter()
+                .any(|name| {
+                    !self.scopes[file]
+                        .names
+                        .get(name.text.as_str())
+                        .is_some_and(|ids| ids.len() == 1)
+                        || getter
+                            .parameters
+                            .iter()
+                            .any(|parameter| parameter.text == name.text)
+                })
+            || !self.discovery.is_some_and(|project| {
+                PARTIAL_IMPORT_NAMES
+                    .split_ascii_whitespace()
+                    .all(|name| project.top_level_module_absent(name))
+            })
+        {
+            return None;
+        }
+        let [
+            Statement {
+                kind:
+                    StatementKind::Return(Some(Expression {
+                        kind:
+                            ExpressionKind::Call {
+                                function,
+                                arguments,
+                                keywords,
+                            },
+                        ..
+                    })),
+                at,
+            },
+        ] = body_without_docstring(getter)
+        else {
+            return None;
+        };
+        let [destination, argument] = arguments.as_slice() else {
+            return None;
+        };
+        let ExpressionKind::Member(receiver, member) = &destination.kind else {
+            return None;
+        };
+        // Descriptor binding supplies the fresh receiver as the second
+        // parameter. partial immediately captures that instance and the
+        // bound builtin list method. The terminal zero-argument call then
+        // uses those exact objects, with no further lookup of either name.
+        if !keywords.is_empty()
+            || member != "append"
+            || !matches!(&function.kind, ExpressionKind::Name(name) if *name == import.local.text)
+            || !matches!(&receiver.kind, ExpressionKind::Name(name) if *name == storage.text)
+            || !matches!(&argument.kind, ExpressionKind::Name(name) if *name == getter.parameters[1].text)
+        {
+            return None;
+        }
+        Some(Writer {
+            target,
+            scope,
+            partial: Some(function),
+            receiver,
+            argument,
+            at: *at,
+            operation: ListOperation::Append,
         })
     }
 
