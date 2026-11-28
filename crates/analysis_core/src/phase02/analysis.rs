@@ -772,6 +772,7 @@ pub(super) fn analyze_with_verification(
         has_format_hooks: false,
         has_iteration_hooks: false,
         iteration_locals: Vec::new(),
+        literal_loop_targets: BTreeSet::new(),
         grep_verify: verification.is_some(),
         dynamic_references: BTreeSet::new(),
         grep_import_declarations: BTreeMap::new(),
@@ -1051,6 +1052,7 @@ struct Graph<'a> {
     has_format_hooks: bool,
     has_iteration_hooks: bool,
     iteration_locals: Vec<([usize; 2], Value)>,
+    literal_loop_targets: BTreeSet<(ScopeId, &'a str)>,
     grep_verify: bool,
     dynamic_references: BTreeSet<(ScopeId, SymbolId, usize, usize)>,
     grep_import_declarations: BTreeMap<SymbolId, SymbolId>,
@@ -1299,6 +1301,7 @@ impl<'a> Graph<'a> {
                     self.bind(scope, path, Binding::Variable(Some(last), statement.at));
                 }
                 StatementKind::LiteralReceiverLoop { target, values, .. } => {
+                    self.literal_loop_targets.insert((scope, &target.text));
                     self.bind(
                         scope,
                         target,
@@ -1498,6 +1501,25 @@ impl<'a> Graph<'a> {
         let file = &self.files[self.scopes[scope].file];
         self.scope_issues
             .push((scope, Issue::new(kind, &file.path, message).at(at)));
+    }
+
+    fn unresolved_loop_target(
+        &mut self,
+        scope: ScopeId,
+        binding_scope: ScopeId,
+        name: &str,
+        at: Location,
+    ) -> bool {
+        if scope == binding_scope || !self.literal_loop_targets.contains(&(binding_scope, name)) {
+            return false;
+        }
+        self.scope_issue(
+            scope,
+            at,
+            "unresolved_loop_target",
+            "a read outside the loop's module scope may observe an intermediate target value",
+        );
+        true
     }
 
     fn uncertain(&mut self, scope: ScopeId, at: Location, message: &str) {
@@ -2973,6 +2995,11 @@ impl<'a> Graph<'a> {
             ModuleMemberAccess::Export { at, .. } => (access.0, at),
             _ => access,
         };
+        if let Some(&file) = self.modules.get(module)
+            && self.unresolved_loop_target(scope, file, member, at)
+        {
+            return Value::Unknown;
+        }
         if let Some(&file) = self.modules.get(module)
             && let Some(write) = self.module_global_write(file, member, before, access)
         {
@@ -4674,6 +4701,9 @@ impl<'a> Graph<'a> {
                         return self.expression_value(scope, value, at, depth + 1, evaluation);
                     }
                     let binding_scope = self.symbols[id].scope;
+                    if self.unresolved_loop_target(scope, binding_scope, name, expression.at) {
+                        return Value::Unknown;
+                    }
                     if !lazy && let Some(write) = self.closure_cell_read(scope, expression) {
                         self.read.insert(id);
                         let replacement = self.identity(

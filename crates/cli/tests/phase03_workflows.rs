@@ -1417,6 +1417,19 @@ fn literal_receiver_loop_calls_each_member_and_leaves_the_last_target_bound() {
     let report = scan(root.path(), &["--json", "--confidence", "0"], 0);
     assert_eq!(report["coverage"]["status"], "complete", "{report}");
     assert_eq!(names(&report, "unused_functions"), ["First.later"]);
+
+    let deferred = source.replace(
+        "def run(self): return 1",
+        "def run(self): return receiver.later()",
+    );
+    let root = project(&[("worker.py", &deferred)]);
+    let report = scan(root.path(), &["--json", "--confidence", "0"], 2);
+    assert!(
+        items(&report["coverage"], "issues")
+            .iter()
+            .any(|issue| issue["kind"] == "unresolved_loop_target"),
+        "{report}"
+    );
 }
 
 #[test]
