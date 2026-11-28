@@ -4,12 +4,17 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from phase03_factory import (
+    CHOICE_CALL,
+    CHOICE_METHODS,
+    CHOICE_MODULES,
     FACTORY_CASES,
+    FACTORY_CHOICE_CASES,
     FACTORY_METHOD,
     PROXY_CASES,
     PROXY_OWNER,
     PROXY_TARGET,
     TARGET,
+    verify_bounded_factory,
     verify_dormant_proxy,
     verify_factory_method,
 )
@@ -32,6 +37,45 @@ def report(executes=False, *, factory=False):
 
 
 class FactoryMethodProofTests(unittest.TestCase):
+    def test_bounded_factory_requires_distinct_targets_in_literal_controls(self):
+        case_id, (confidence, verify) = next(iter(FACTORY_CHOICE_CASES.items()))
+        options = {"conf": confidence, "grep_verify": verify, "grep_cache": False}
+
+        def choice_report(targets):
+            result = report()
+            result["selected_paths"] = list(CHOICE_MODULES)
+            result["analysis_summary"]["grep_verify"]["enabled"] = verify
+            result["analysis_summary"]["dead_code_liveness"]["rescued"] = [
+                {"name": target, "reason": FACTORY_METHOD} for target in targets
+            ]
+            result["dead_code_evidence"]["symbols"] = [
+                {"qualified_name": target, "evidence": [
+                    {"kind": kind} for kind in ("direct_call", FACTORY_METHOD)
+                ]} for target in targets
+            ]
+            return result
+
+        with TemporaryDirectory() as directory:
+            project = Path(directory)
+            (project / "pkg").mkdir()
+            (project / "pkg/__init__.py").touch()
+            (project / "pkg/providers.py").write_text("class First: pass\n", encoding="utf-8")
+            (project / "pkg/pipeline.py").write_text(f"{CHOICE_CALL}\n", encoding="utf-8")
+
+            def scan(control, settings):
+                self.assertEqual(settings, options)
+                self.assertEqual((control / "pkg/providers.py").read_bytes(),
+                                 (project / "pkg/providers.py").read_bytes())
+                expression = (control / "pkg/pipeline.py").read_text(encoding="utf-8").strip()
+                selector = expression.removeprefix('RESULT = run("').removesuffix('")')
+                return json.dumps(choice_report([CHOICE_METHODS[selector]]))
+
+            candidate = choice_report(CHOICE_METHODS.values())
+            self.assertTrue(verify_bounded_factory(case_id, project, options, candidate, scan))
+            self.assertFalse(verify_bounded_factory(
+                case_id, project, options, candidate, lambda *_: json.dumps(candidate),
+            ))
+
     def test_original_and_paired_controls_must_disagree_on_execution(self):
         case_id = next(case for case, executes in FACTORY_CASES.items() if not executes)
         options = {"conf": 0, "grep_verify": False, "grep_cache": False}

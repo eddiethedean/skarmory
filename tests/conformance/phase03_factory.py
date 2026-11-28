@@ -37,6 +37,24 @@ DEFERRED_CASES = {
     for kind in ("coroutine", "generator")
 }
 METHOD_CASES = FACTORY_CASES.keys() | DEFERRED_CASES
+CONDITIONAL_FACTORY_CASE = (
+    f"{SOURCE}::test_expression_bodies_keep_eager_provider_calls_without_inventing_dead_arms"
+    "[make_provider().inspect_payload() if choose() else None-True]"
+)
+FACTORY_CHOICE_CASES = {
+    f"{SOURCE}::test_factory_choices_consume_only_their_possible_provider_methods[{verify}-{confidence}]": (
+        confidence, verify,
+    )
+    for confidence in (0, 80)
+    for verify in (False, True)
+}
+BOUNDED_FACTORY_CASES = FACTORY_CHOICE_CASES.keys() | {CONDITIONAL_FACTORY_CASE}
+CHOICE_MODULES = ("pkg/__init__.py", "pkg/pipeline.py", "pkg/providers.py")
+CHOICE_CALL = 'RESULT = run("first" if __debug__ else "second")'
+CHOICE_METHODS = {
+    selector: f"pkg.providers.{selector.title()}.schedule_dates" for selector in ("first", "second")
+}
+UNRELATED_METHOD = "pkg.providers.Unrelated.schedule_dates"
 PROXY_CASES = {
     f"{SOURCE}::test_legacy_proxy_call_requires_an_executing_owner[{verify}-{confidence}]": (
         confidence, verify,
@@ -107,13 +125,61 @@ def _proxy_called(report):
     )
 
 
+def verify_bounded_factory(case_id, path, options, report, scan):
+    if case_id == CONDITIONAL_FACTORY_CASE:
+        return verify_factory_method(case_id, path, options, report, scan)
+    confidence, verify = FACTORY_CHOICE_CASES[case_id]
+    if options != {"conf": confidence, "grep_verify": verify, "grep_cache": False}:
+        return False
+    if not _matches_choices(report, verify, set(CHOICE_METHODS.values())):
+        return False
+
+    # Keep the factory and provider classes. Pin one literal selector
+    # per control so the other provider must lose its source dispatch evidence.
+    original = Path(path)
+    pipeline = (original / "pkg/pipeline.py").read_bytes()
+    choice_call = CHOICE_CALL.encode()
+    if pipeline.count(choice_call) != 1:
+        return False
+    with TemporaryDirectory(prefix="skarmory-factory-choice-control-") as directory:
+        project = Path(directory)
+        (project / "pkg").mkdir()
+        for source in ("pkg/providers.py", "pkg/__init__.py"):
+            (project / source).write_bytes((original / source).read_bytes())
+        for selector, target in CHOICE_METHODS.items():
+            call = f'RESULT = run("{selector}")'.encode()
+            (project / "pkg/pipeline.py").write_bytes(pipeline.replace(choice_call, call))
+            control = json.loads(scan(project, options))
+            if not _matches_choices(control, verify, {target}):
+                return False
+    return True
+
+
+def _matches_choices(report, verify, targets):
+    if (report["coverage"]["status"] != "complete"
+            or tuple(report["selected_paths"]) != CHOICE_MODULES
+            or report["analysis_summary"]["grep_verify"]["enabled"] is not verify):
+        return False
+    relevant = {*CHOICE_METHODS.values(), UNRELATED_METHOD}
+    called = {row["qualified_name"] for row in report["dead_code_evidence"]["symbols"]
+              if row["qualified_name"] in relevant
+              and any(event["kind"] == "direct_call" for event in row["evidence"])}
+    proved = {row["qualified_name"] for row in report["dead_code_evidence"]["symbols"]
+              if row["qualified_name"] in relevant
+              and any(event["kind"] == FACTORY_METHOD for event in row["evidence"])}
+    rescued = {row["name"] for row in report["analysis_summary"]["dead_code_liveness"]["rescued"]
+               if row["name"] in relevant and row["reason"] == FACTORY_METHOD}
+    return called == proved == rescued == targets
+
+
 def verify_factory_method(case_id, path, options, report, scan):
-    factory = case_id in FACTORY_CASES
-    if case_id not in METHOD_CASES:
+    conditional = case_id == CONDITIONAL_FACTORY_CASE
+    factory = conditional or case_id in FACTORY_CASES
+    if not conditional and case_id not in METHOD_CASES:
         return False
     if options != {"conf": 0, "grep_verify": False, "grep_cache": False}:
         return False
-    executes = FACTORY_CASES.get(case_id, False)
+    executes = conditional or FACTORY_CASES.get(case_id, False)
     if not _matches(report, factory=factory, executes=executes):
         return False
 
