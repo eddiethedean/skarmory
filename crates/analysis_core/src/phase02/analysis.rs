@@ -19338,12 +19338,16 @@ def use(value: Literal["Parameter"] = None):
     return value
 "#;
         let run = |text: &str| {
+            let consumer = AnalyzedFile {
+                facts: skarmory_python::phase02::extract_with_project_wildcards(text).unwrap(),
+                ..module("pkg/mod.py", "pkg.mod", "")
+            };
             analyze_phase03(
                 &[
                     module("main.py", "main", "from pkg.mod import use\nuse()\n"),
                     module("pkg/__init__.py", "pkg", ""),
                     module("pkg/core.py", "pkg.core", "class Parameter: pass\n"),
-                    module("pkg/mod.py", "pkg.mod", text),
+                    consumer,
                 ],
                 &[],
             )
@@ -19359,6 +19363,18 @@ def use(value: Literal["Parameter"] = None):
         let report = run(literal);
         assert!(report.findings.iter().any(|finding| {
             finding.category == Category::Import && finding.name == "Parameter"
+        }));
+
+        let replaced = source.replace(
+            "def use",
+            "def replace(cls, value): return str\n\
+             setattr(Literal, '__class_getitem__', classmethod(replace))\n\
+             def use",
+        );
+        let report = run(&replaced);
+        assert!(report.issues.iter().any(|issue| {
+            issue.kind == "unresolved_subscript"
+                && issue.message == "generic annotation can depend on a changed class subscript"
         }));
 
         for invalid in [

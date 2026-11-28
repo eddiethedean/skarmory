@@ -42,19 +42,32 @@ impl Graph<'_> {
         let [base] = definition.bases.as_slice() else {
             return false;
         };
-        !invocation.verified
-            && definition.kind == DefinitionKind::Class
-            && passive_generic_declaration(definition)
-            && self.unchanged_typing_generic_providers(access)
-            && !self.source_class_may_change(invocation.target, access)
-            && !self.has_unmodeled_class_write(invocation.target)
-            && self
-                .class_discovery_writes(invocation.target, access.0)
-                .is_empty()
-            && matches!(
+        if invocation.verified
+            || definition.kind != DefinitionKind::Class
+            || !passive_generic_declaration(definition)
+            || !matches!(
                 self.probe_identity(source.scope, base, definition.name.at),
                 Value::TypingGenericAlias
             )
+        {
+            return false;
+        }
+        if !self.unchanged_typing_generic_providers(access)
+            || self.source_class_may_change(invocation.target, access)
+            || self.has_unmodeled_class_write(invocation.target)
+            || !self
+                .class_discovery_writes(invocation.target, access.0)
+                .is_empty()
+        {
+            self.scope_issue(
+                access.0,
+                access.1,
+                "unresolved_subscript",
+                "generic annotation can depend on a changed class subscript",
+            );
+            return false;
+        }
+        true
     }
 
     fn unchanged_typing_generic_providers(&self, access: (ScopeId, Location)) -> bool {
