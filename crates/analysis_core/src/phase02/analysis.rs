@@ -13056,7 +13056,6 @@ impl<'a> Graph<'a> {
                         | "code_reference"
                         | cog::OUTPUT
                         | "metaclass_creation"
-                        | source_registry::NAMESPACE_BINDING
                         | "generator_creation"
                         | "flask_factory_failed_call"
                         | "flask_initializer_failed_call"
@@ -14694,6 +14693,7 @@ fn is_deferred_possible_edge(kind: &str) -> bool {
             kind,
             django_checks::CALLBACK
                 | source_registry::PUBLICATION
+                | source_registry::NAMESPACE_BINDING
                 | celery::LOGGING_CALLBACK
                 | django_forms::VALIDATION_HOOK
                 | "logging_factory"

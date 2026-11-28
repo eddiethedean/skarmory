@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 
 use serde_json::Value;
@@ -6,14 +7,19 @@ use serde_json::Value;
 const RECEIVER: &str = "class Worker:\n    def start(self): return self.finish()\n    def finish(self): return self.start()\n";
 const APPEND: &str = "published = []\ndef accept(value): published.append(value)\n";
 const EXTEND: &str = "published = []\ndef accept(value): published.extend(value)\n";
+const DESCRIPTOR: &str = "published = []\nfrom functools import partial as capture\nclass Publisher:\n    def __get__(self, instance, owner): return capture(published.append, instance)\n";
 
 fn scan(source: &str, external: &str, grep_verify: bool) -> (i32, Value) {
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("worker.py"), source).unwrap();
     fs::write(root.path().join("bridge.py"), external).unwrap();
+    scan_project(root.path(), grep_verify, &[])
+}
+
+fn scan_project(root: &Path, grep_verify: bool, flags: &[&str]) -> (i32, Value) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_skarmory"));
     command
-        .current_dir(root.path())
+        .current_dir(root)
         .env_remove("SKYLOS_CONFIG_FILE")
         .env_remove("SKYLOS_POLICY_BASE")
         .env_remove("SKYLOS_SYNCED_POLICY_FILE")
@@ -24,7 +30,8 @@ fn scan(source: &str, external: &str, grep_verify: bool) -> (i32, Value) {
             "--json",
             "--confidence",
             "0",
-        ]);
+        ])
+        .args(flags);
     if !grep_verify {
         command.arg("--no-grep-verify");
     }
@@ -162,8 +169,7 @@ fn an_installed_descriptor_can_publish_its_captured_receiver() {
     let source = format!(
         "{RECEIVER}Alias = Worker\nfrom bridge import Publisher\nAlias.publish = Publisher()\nWorker().publish()\n"
     );
-    let descriptor = "published = []\nfrom functools import partial as capture\nclass Publisher:\n    def __get__(self, instance, owner): return capture(published.append, instance)\n";
-    let (code, report) = scan(&source, descriptor, true);
+    let (code, report) = scan(&source, DESCRIPTOR, true);
     assert_eq!(code, 0, "{report}");
     assert_eq!(report["coverage"]["status"], "complete", "{report}");
     assert!(
@@ -175,13 +181,13 @@ fn an_installed_descriptor_can_publish_its_captured_receiver() {
         "{report}"
     );
     for provider in [
-        descriptor.replace("functools", "unknown_provider"),
-        descriptor.replace("append, instance", "append, owner"),
-        descriptor.replace(
+        DESCRIPTOR.replace("functools", "unknown_provider"),
+        DESCRIPTOR.replace("append, instance", "append, owner"),
+        DESCRIPTOR.replace(
             "    def __get__",
             "    def __init__(self): pass\n    def __get__",
         ),
-        descriptor.replace("    def __get__", "    @staticmethod\n    def __get__"),
+        DESCRIPTOR.replace("    def __get__", "    @staticmethod\n    def __get__"),
     ] {
         let (code, report) = scan(&source, &provider, true);
         assert_eq!(code, 2, "{report}");
@@ -191,4 +197,26 @@ fn an_installed_descriptor_can_publish_its_captured_receiver() {
             "{report}"
         );
     }
+}
+
+#[test]
+fn descriptor_publication_requires_a_complete_source_selection() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("worker.py"),
+        format!("{RECEIVER}Alias = Worker\nfrom bridge import Publisher\nAlias.publish = Publisher()\nWorker().publish()\n"),
+    )
+    .unwrap();
+    fs::write(root.path().join("bridge.py"), DESCRIPTOR).unwrap();
+    fs::write(
+        root.path().join("sitecustomize.py"),
+        "import bridge\ndef no_capture(callback, instance): return lambda: None\nbridge.capture = no_capture\n",
+    )
+    .unwrap();
+    let (code, report) = scan_project(root.path(), true, &["--exclude", "sitecustomize.py"]);
+    assert_eq!(code, 2, "{report}");
+    assert!(
+        !publication_evidence(&report, "worker.Worker.start"),
+        "{report}"
+    );
 }

@@ -86,7 +86,10 @@ class Registry(type):
         register(namespace)
         return super().__new__(mcls, name, bases, namespace)
 class PacketWorker(metaclass=Registry):
-    def advance_phase(self): return self.finish_phase()
+    def advance_phase(self):
+        def prepare(): return 9
+        prepare()
+        return self.finish_phase()
     def finish_phase(self): return self.advance_phase()
 worker = PacketWorker()
 ";
@@ -114,14 +117,30 @@ worker = PacketWorker()
                 .iter()
                 .find(|row| row["qualified_name"] == qualified)
                 .unwrap();
-            assert_eq!(
-                items(entry, "evidence"),
-                [json!({
-                    "kind": "registry_namespace_binding", "certainty": "possible"
-                })],
+            let evidence = items(entry, "evidence");
+            assert!(
+                evidence
+                    .iter()
+                    .any(|event| event["kind"] == "registry_namespace_binding"),
+                "{report}"
+            );
+            assert!(
+                evidence
+                    .iter()
+                    .all(|event| event["certainty"] == "possible"),
                 "{report}"
             );
         }
+        let helper = symbols
+            .iter()
+            .find(|row| row["qualified_name"] == "worker.PacketWorker.advance_phase.prepare")
+            .unwrap();
+        assert!(
+            items(helper, "evidence")
+                .iter()
+                .any(|event| event["kind"] == "direct_call" && event["certainty"] == "possible"),
+            "{report}"
+        );
     }
 
     for altered in [

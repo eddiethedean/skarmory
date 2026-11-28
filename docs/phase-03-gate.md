@@ -310,8 +310,9 @@ dormant calls, and unknown providers have independent negative controls.
 A publisher installed on the class can receive and retain the original
 instance through normal method binding or through a source descriptor that
 captures it with `functools.partial`. A source metaclass can publish its exact
-class namespace before delegating to `type.__new__`. The retained methods have
-possible reachability through the registry.
+class namespace before delegating to `type.__new__`. The retained methods and
+their callees have possible reachability through the registry. These proofs
+require full source selection.
 
 Explicit `bool()` calls and `assert` reuse the native truth-test model.
 The analyzer follows `__bool__` when present and falls back to `__len__`

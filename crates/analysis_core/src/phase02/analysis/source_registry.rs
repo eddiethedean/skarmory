@@ -42,7 +42,8 @@ impl<'a> Graph<'a> {
             return None;
         };
         let file = self.scopes[scope].file;
-        if !self.terminal_proofs
+        if !self.full_phase03_sources
+            || !self.terminal_proofs
             || self.files.len() != 2
             || symbol.scope != file
             || !field_dispatch::plain_method(definition, 1)
@@ -407,7 +408,8 @@ impl<'a> Graph<'a> {
         let Binding::Definition(getter, scope) = symbol.binding else {
             return None;
         };
-        if !self.terminal_proofs
+        if !self.full_phase03_sources
+            || !self.terminal_proofs
             || self.files.len() != 2
             || getter.name.text != "__get__"
             || !field_dispatch::plain_method(getter, 3)

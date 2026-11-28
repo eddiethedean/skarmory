@@ -478,17 +478,18 @@ impl Graph<'_> {
                     })
                     .collect();
                 for member in members {
-                    self.edge(
+                    self.invoke(
                         scope,
-                        member,
+                        Invocation::ordinary(member).bind_receiver(Receiver::Bound(class)),
                         source_registry::NAMESPACE_BINDING,
                         "possible",
+                        at,
                     );
                 }
                 self.uncertain(
                     scope,
                     at,
-                    "a registered class namespace exposes its method declarations",
+                    "a registered class namespace exposes methods to external callers",
                 );
             }
             Some(ClassCreation::Rewrite {
