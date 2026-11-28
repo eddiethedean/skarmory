@@ -50,6 +50,7 @@ mod frame_locals;
 mod frameworks;
 mod gin;
 mod gunicorn;
+mod instance_replacement;
 mod lazy_tables;
 mod lazy_type_imports;
 mod literal_text;
@@ -9637,7 +9638,8 @@ impl<'a> Graph<'a> {
                     let fresh_field_write = self.phase03
                         && (self.is_fresh_field_initializer(scope, statement)
                             || self.modeled_aliased_method_store(scope, statement)
-                            || self.defer_constructor_hook_store(scope, statement));
+                            || self.defer_constructor_hook_store(scope, statement)
+                            || self.source_instance_replacement_store(scope, statement));
                     let form_field_write =
                         self.phase03 && self.modeled_django_instance_field_write(scope, statement);
                     let command_write =
@@ -9765,7 +9767,8 @@ impl<'a> Graph<'a> {
                     if !self.phase03
                         || !(self.discarded_generator_call(scope, value, at)
                             || self.walk_flask_globals_update(scope, value, at)
-                            || self.walk_flask_login_mock_start(scope, value, at))
+                            || self.walk_flask_login_mock_start(scope, value, at)
+                            || self.walk_source_instance_replacement(scope, statement))
                     {
                         self.walk(scope, value, at);
                     }
@@ -19311,6 +19314,54 @@ class Second:
             "{:?}",
             report.issues
         );
+    }
+
+    #[test]
+    fn phase03_instance_method_replacement_keeps_the_donor_bound() {
+        let source = r#"class First:
+    def perform(self):
+        return 1
+class Second:
+    def replacement(self):
+        return 2
+left = First()
+right = Second()
+left.perform = right.replacement
+left.perform()
+"#;
+        let report = analyze_phase03(&[module("main.py", "main", source)], &[]);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert!(report.evidence.iter().any(|edge| {
+            edge.full_name == "main.Second.replacement"
+                && edge.kind == "direct_call"
+                && edge.certainty == "certain"
+        }));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.full_name == "main.First.perform")
+        );
+
+        for unresolved in [
+            source.replace("left.perform()", "left.perform()\nother = left"),
+            source.replace("class First:", "class First:\n    __slots__ = ()"),
+            source.replace(
+                "return 2",
+                "setattr(First, '__del__', Second.replacement)\n        return 2",
+            ),
+        ] {
+            let report = analyze_phase03(&[module("main.py", "main", &unresolved)], &[]);
+            assert!(
+                report
+                    .issues
+                    .iter()
+                    .any(|issue| issue.kind == "unresolved_attribute_write")
+            );
+            assert!(!report.evidence.iter().any(|edge| {
+                edge.full_name == "main.Second.replacement" && edge.kind == "direct_call"
+            }));
+        }
     }
 
     #[test]
