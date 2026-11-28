@@ -65,6 +65,10 @@ PROXY_CASES = {
 PROXY_OWNER = "commands.retired_shell"
 PROXY_TARGET = "app.App.make_shell_context"
 PROXY_PATHS = ("app.py", "commands.py")
+ACTIVE_PROXY_CASE = f"{SOURCE}::test_unresolved_proxy_rescue_remains_uncertainty_without_source_call"
+ACTIVE_PROXY_METHOD = "source_proxy_method"
+ACTIVE_PROXY_TARGETS = {b"app": PROXY_TARGET, b"other": "commands.other_shell_context"}
+ACTIVE_PROXY_CHOICE = b"proxy(app if __debug__ else other)"
 RECEIVER_ESCAPE_CASES = {
     f"{SOURCE}::test_proven_provider_call_retains_alive_evidence_with_receiver_escape[{wrapped}]": control
     for wrapped, control in (
@@ -194,6 +198,53 @@ def _proxy_called(report):
         and any(edge["kind"] == "direct_call" for edge in item["evidence"])
         for item in report["dead_code_evidence"]["symbols"]
     )
+
+
+def verify_active_proxy(path, options, report, scan):
+    if options != {"conf": 80, "grep_verify": False, "grep_cache": False}:
+        return False
+    if not _proxy_report(report, False, coverage="complete"):
+        return False
+    targets = set(ACTIVE_PROXY_TARGETS.values())
+    rescued = {
+        row["name"] for row in report["analysis_summary"]["dead_code_liveness"]["rescued"]
+        if row["reason"] == ACTIVE_PROXY_METHOD
+    }
+    witnessed = {
+        row["qualified_name"] for row in report["dead_code_evidence"]["symbols"]
+        if row.get("classification") == "uncertain"
+        and row["evidence"] == [{"kind": ACTIVE_PROXY_METHOD, "certainty": "possible"}]
+    }
+    if rescued != targets or not targets <= witnessed:
+        return False
+
+    # Each control still calls through a genuine proxy. Pin its referent
+    # independently and require only that method to gain definite execution.
+    original = Path(path)
+    commands = (original / "commands.py").read_bytes()
+    if commands.count(ACTIVE_PROXY_CHOICE) != 1:
+        return False
+    with TemporaryDirectory(prefix="skarmory-active-proxy-control-") as directory:
+        project = Path(directory)
+        (project / "app.py").write_bytes((original / "app.py").read_bytes())
+        for selected, target in ACTIVE_PROXY_TARGETS.items():
+            choice = b"proxy(" + selected + b")"
+            (project / "commands.py").write_bytes(commands.replace(ACTIVE_PROXY_CHOICE, choice))
+            control = json.loads(scan(project, options))
+            if not _proxy_report(control, False, coverage="complete"):
+                return False
+            called = {
+                row["qualified_name"] for row in control["dead_code_evidence"]["symbols"]
+                if row["qualified_name"] in targets
+                and {"kind": "direct_call", "certainty": "certain"} in row["evidence"]
+            }
+            possible = any(
+                row["reason"] == ACTIVE_PROXY_METHOD
+                for row in control["analysis_summary"]["dead_code_liveness"]["rescued"]
+            )
+            if called != {target} or possible:
+                return False
+    return True
 
 
 def verify_bounded_factory(case_id, path, options, report, scan):

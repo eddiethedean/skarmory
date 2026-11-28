@@ -45,10 +45,12 @@ from phase03_dependencies import (
 from phase03_engine import (
     CLICK_CASE, CLICK_OMITTED, ENGINE_CASES, INCLUDE_SOURCE, TRACED_ENGINE_CASES, engine_case,
 )
-from phase03_factory import BOUNDED_FACTORY_CASES, PROXY_CASES, RECEIVER_ESCAPE_CASES
+from phase03_factory import ACTIVE_PROXY_CASE, BOUNDED_FACTORY_CASES, PROXY_CASES, RECEIVER_ESCAPE_CASES
 from phase03_factory import METHOD_CASES as FACTORY_METHOD_CASES
 from phase03_factory import PREREQUISITE as FACTORY_METHOD_EXECUTION
-from phase03_factory import verify_bounded_factory, verify_dormant_proxy, verify_factory_method, verify_receiver_escape
+from phase03_factory import (
+    verify_active_proxy, verify_bounded_factory, verify_dormant_proxy, verify_factory_method, verify_receiver_escape,
+)
 from phase03_framework import framework_report, patch_framework_analysis
 from phase03_provider_runtime import (
     PREREQUISITES as PROVIDER_RUNTIME_PREREQUISITES,
@@ -310,7 +312,7 @@ def port_cases(args):
         if required_runtime and getattr(args, "provider_runtime_python", None) is None:
             raise ValueError(f"{key}: --provider-runtime-python is required")
         provider_control = (
-            key.startswith(JSON_PROVIDER_CASE) or key in PROXY_CASES
+            key.startswith(JSON_PROVIDER_CASE) or key in PROXY_CASES or key == ACTIVE_PROXY_CASE
             or key in BOUNDED_FACTORY_CASES or key in RECEIVER_ESCAPE_CASES
         )
         if provider_control and PROVIDER_METHOD_EVIDENCE not in case["prerequisites"]:
@@ -762,6 +764,13 @@ def pytest_worker(args):
                         lambda project, settings: scan_candidate(args.sdk_python, project, settings),
                     ):
                         pytest.fail("the dormant proxy control did not distinguish an active source call")
+                    self.provider_method_proofs.add(key)
+                if key == ACTIVE_PROXY_CASE:
+                    if not verify_active_proxy(
+                        path, options, report,
+                        lambda project, settings: scan_candidate(args.sdk_python, project, settings),
+                    ):
+                        pytest.fail("native proxy evidence did not distinguish possible and definite execution")
                     self.provider_method_proofs.add(key)
                 if key in BOUNDED_FACTORY_CASES:
                     if not verify_bounded_factory(

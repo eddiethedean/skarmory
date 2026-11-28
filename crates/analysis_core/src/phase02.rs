@@ -29,6 +29,7 @@ mod wildcards;
 pub mod workflow;
 
 const SOURCE_FACTORY_METHOD: &str = "source_factory_method";
+const SOURCE_PROXY_METHOD: &str = "source_proxy_method";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Profile {
@@ -541,16 +542,17 @@ impl RetainedEvidence {
                         };
                         Some(SymbolDecision { reason_tags: [tag] })
                     });
-                    let published = evidence.iter().any(|event| {
-                        event.kind == "registry_publication" && event.certainty == "possible"
+                    let uncertain = evidence.iter().any(|event| {
+                        matches!(event.kind, "registry_publication" | SOURCE_PROXY_METHOD)
+                            && event.certainty == "possible"
                     });
                     let classification = if evidence.iter().any(|event| {
                         event.certainty == "certain"
                             && (matches!(event.kind, "top_level_execution" | "reachable_from_root")
-                                || published && matches!(event.kind, "direct_call" | "trace_hit"))
+                                || uncertain && matches!(event.kind, "direct_call" | "trace_hit"))
                     }) {
                         Some("alive")
-                    } else if published {
+                    } else if uncertain {
                         Some("uncertain")
                     } else {
                         None
@@ -1644,7 +1646,12 @@ fn scan_selected(
         rescued: analysis
             .evidence
             .iter()
-            .filter(|event| matches!(event.kind, "package_entrypoint" | SOURCE_FACTORY_METHOD))
+            .filter(|event| {
+                matches!(
+                    event.kind,
+                    "package_entrypoint" | SOURCE_FACTORY_METHOD | SOURCE_PROXY_METHOD
+                )
+            })
             .map(|event| LivenessRescue {
                 full_name: event.full_name.clone(),
                 name: event.full_name.clone(),

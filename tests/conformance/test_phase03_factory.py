@@ -4,6 +4,9 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from phase03_factory import (
+    ACTIVE_PROXY_CHOICE,
+    ACTIVE_PROXY_METHOD,
+    ACTIVE_PROXY_TARGETS,
     CHOICE_CALL,
     CHOICE_METHODS,
     CHOICE_MODULES,
@@ -15,6 +18,7 @@ from phase03_factory import (
     PROXY_TARGET,
     RECEIVER_ESCAPE_CASES,
     TARGET,
+    verify_active_proxy,
     verify_bounded_factory,
     verify_dormant_proxy,
     verify_factory_method,
@@ -39,6 +43,57 @@ def report(executes=False, *, factory=False):
 
 
 class FactoryMethodProofTests(unittest.TestCase):
+    def test_active_proxy_requires_possible_rescue_and_distinct_definite_controls(self):
+        options = {"conf": 80, "grep_verify": False, "grep_cache": False}
+        possible = {
+            "coverage": {"status": "complete"},
+            "selected_paths": ["app.py", "commands.py"],
+            "analysis_summary": {
+                "grep_verify": {"enabled": False},
+                "dead_code_liveness": {"rescued": [
+                    {"name": target, "reason": ACTIVE_PROXY_METHOD}
+                    for target in ACTIVE_PROXY_TARGETS.values()
+                ]},
+            },
+            "dead_code_evidence": {"symbols": [
+                {"qualified_name": target, "classification": "uncertain",
+                 "evidence": [{"kind": ACTIVE_PROXY_METHOD, "certainty": "possible"}]}
+                for target in ACTIVE_PROXY_TARGETS.values()
+            ]},
+        }
+        with TemporaryDirectory() as directory:
+            project = Path(directory)
+            (project / "app.py").write_bytes(b"provider")
+            original = b"current_app = " + ACTIVE_PROXY_CHOICE + b"\n"
+            (project / "commands.py").write_bytes(original)
+            choices = []
+
+            def scan(control, settings):
+                self.assertEqual(options, settings)
+                self.assertNotEqual(project, control)
+                source = (control / "commands.py").read_bytes()
+                choice = next(value for value in ACTIVE_PROXY_TARGETS
+                              if source == b"current_app = proxy(" + value + b")\n")
+                choices.append(choice)
+                return json.dumps({
+                    **possible,
+                    "analysis_summary": {
+                        **possible["analysis_summary"], "dead_code_liveness": {"rescued": []},
+                    },
+                    "dead_code_evidence": {"symbols": [{
+                        "qualified_name": ACTIVE_PROXY_TARGETS[choice],
+                        "evidence": [{"kind": "direct_call", "certainty": "certain"}],
+                    }]},
+                })
+
+            self.assertTrue(verify_active_proxy(project, options, possible, scan))
+            self.assertEqual(choices, list(ACTIVE_PROXY_TARGETS))
+            self.assertFalse(verify_active_proxy(project, options, possible, lambda *_: json.dumps(possible)))
+            possible["dead_code_evidence"]["symbols"][0]["evidence"].append(
+                {"kind": "top_level_execution", "certainty": "certain"}
+            )
+            self.assertFalse(verify_active_proxy(project, options, possible, scan))
+
     def test_receiver_escape_requires_publication_distinct_from_independent_execution(self):
         options = {"conf": 80, "grep_verify": False, "grep_cache": False}
         published = ("registry_publication", "possible")

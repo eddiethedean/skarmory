@@ -17,7 +17,7 @@ use skarmory_python::phase02::{
 use super::config::{CONFIGURED_ENTRYPOINT, Entrypoint, EntrypointSuppression, FastapiRouterMode};
 use super::{
     Analysis, AnalyzedFile, Category, DefinitionContext, Evidence, Finding, SOURCE_FACTORY_METHOD,
-    WEAK_HELPER_FUNCTION,
+    SOURCE_PROXY_METHOD, WEAK_HELPER_FUNCTION,
 };
 use super::{external_classes, package_entrypoints, runtime_evidence};
 use crate::Issue;
@@ -79,6 +79,7 @@ mod terminal;
 mod traitlets;
 mod typing_generics;
 mod wagtail;
+mod weakref_proxy;
 
 pub(super) use django_templates::TemplateProject;
 pub(super) use gin::GinProject;
@@ -6862,6 +6863,9 @@ impl<'a> Graph<'a> {
                 arguments,
                 keywords,
             } => {
+                if self.phase03 && self.walk_weakref_proxy_call(scope, expr, before) {
+                    return;
+                }
                 if self.phase03
                     && arguments.is_empty()
                     && keywords.is_empty()
@@ -14709,6 +14713,7 @@ fn is_deferred_possible_edge(kind: &str) -> bool {
         || matches!(
             kind,
             django_checks::CALLBACK
+                | SOURCE_PROXY_METHOD
                 | source_registry::PUBLICATION
                 | source_registry::NAMESPACE_BINDING
                 | celery::LOGGING_CALLBACK

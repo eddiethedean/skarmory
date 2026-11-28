@@ -117,6 +117,127 @@ fn a_named_initializer_reads_imports_bound_after_its_functions() {
 }
 
 #[test]
+fn stable_weakref_referents_keep_possible_execution_and_coverage_separate() {
+    let app = "class App:\n    def make_shell_context(self):\n        def render(): return {}\n        return render()\napp = App()\n";
+    let commands = concat!(
+        "from app import app\nfrom weakref import proxy\n",
+        "def other_shell_context(self): return {'provider': 'other'}\n",
+        "class Other:\n    make_shell_context = other_shell_context\n",
+        "class Unrelated:\n    def make_shell_context(self): return None\n",
+        "other = Other()\n",
+        "current_app = proxy(app if __debug__ else other)\n",
+        "RESULT = current_app.make_shell_context()\n",
+    );
+    let root = project(&[("app.py", app), ("commands.py", commands)]);
+    let args = ["--json", "--confidence", "0", "--workers", "1"];
+    let report = scan(root.path(), &args, 0);
+    let evidence = |report: &Value, target, kind, certainty| {
+        items(&report["dead_code_evidence"], "symbols")
+            .iter()
+            .any(|row| {
+                row["qualified_name"] == target
+                    && items(row, "evidence")
+                        .contains(&json!({"kind": kind, "certainty": certainty}))
+            })
+    };
+    let selected = "app.App.make_shell_context";
+    let alternate = "commands.other_shell_context";
+    let unrelated = "commands.Unrelated.make_shell_context";
+    for target in [selected, alternate] {
+        assert!(
+            evidence(&report, target, "source_proxy_method", "possible"),
+            "{report}"
+        );
+        assert!(
+            !evidence(&report, target, "direct_call", "certain"),
+            "{report}"
+        );
+    }
+    assert!(
+        !evidence(&report, unrelated, "source_proxy_method", "possible"),
+        "{report}"
+    );
+    assert!(
+        evidence(
+            &report,
+            "app.App.make_shell_context.render",
+            "direct_call",
+            "possible",
+        ),
+        "{report}"
+    );
+
+    let cache = tempfile::tempdir().unwrap();
+    let cached_args = [
+        "--json",
+        "--confidence",
+        "0",
+        "--workers",
+        "2",
+        "--cache-dir",
+        cache.path().to_str().unwrap(),
+    ];
+    for hits in [0, 2] {
+        let mut cached = scan(root.path(), &cached_args, 0);
+        assert_eq!(cached["cache"]["hits"], hits);
+        cached.as_object_mut().unwrap().remove("cache");
+        assert_eq!(cached, report);
+    }
+
+    let path = root.path().join("commands.py");
+    let definition = "current_app = proxy(app if __debug__ else other)";
+    for (replacement, called, inactive) in [
+        ("current_app = proxy(app)", selected, alternate),
+        ("current_app = proxy(other)", alternate, selected),
+    ] {
+        fs::write(&path, commands.replace(definition, replacement)).unwrap();
+        let known = scan(root.path(), &args, 0);
+        assert!(
+            evidence(&known, called, "direct_call", "certain"),
+            "{known}"
+        );
+        for target in [called, inactive] {
+            assert!(
+                !evidence(&known, target, "source_proxy_method", "possible"),
+                "{known}"
+            );
+        }
+        assert!(
+            !evidence(&known, inactive, "direct_call", "certain"),
+            "{known}"
+        );
+    }
+
+    for replacement in [
+        "current_app = proxy(Other())",
+        "current_app = proxy(app, other_shell_context)",
+        "current_app = proxy(other)\nother = None",
+        "current_app = proxy(other)\nOther.make_shell_context = None",
+    ] {
+        fs::write(&path, commands.replace(definition, replacement)).unwrap();
+        let invalid = scan(root.path(), &args, 2);
+        for target in [selected, alternate] {
+            assert!(
+                !evidence(&invalid, target, "source_proxy_method", "possible"),
+                "{invalid}"
+            );
+        }
+    }
+
+    fs::write(&path, commands).unwrap();
+    fs::write(
+        root.path().join("weakref.py"),
+        "def proxy(value): return None\n",
+    )
+    .unwrap();
+    let shadowed = scan(root.path(), &["--exclude", "weakref.py"], 2);
+    assert!(
+        !evidence(&shadowed, selected, "source_proxy_method", "possible"),
+        "{shadowed}"
+    );
+}
+
+#[test]
 fn a_metaclass_can_store_the_original_namespace_before_class_allocation() {
     let worker = r"
 from external import register
