@@ -198,6 +198,76 @@ fn cog_coverage_distinguishes_source_calls_and_module_shadows() {
     );
 }
 
+const TERMINAL_LITERAL_LOOKUP: &str = concat!(
+    "import importlib as loader\n",
+    "def evaluate(info):\n",
+    "    target = loader.import_module('data.providers')\n",
+    "    return getattr(target, 'numbers').sqrt(9), info['unused']\n",
+    "evaluate({'other': 'value'})\n",
+);
+
+#[test]
+fn literal_module_lookup_reads_the_sqrt_provider_before_the_missing_key() {
+    let root = project(&[
+        ("data/__init__.py", ""),
+        (
+            "data/providers.py",
+            "import math as numbers\nimport os as unused\n",
+        ),
+        ("app.py", TERMINAL_LITERAL_LOOKUP),
+    ]);
+    let report = scan_with_grep(root.path(), &["--confidence", "0"], 0, true);
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    assert_eq!(names(&report, "unused_imports"), ["os"], "{report}");
+    assert!(
+        !names(&report, "unused_functions").contains(&"evaluate"),
+        "{report}"
+    );
+
+    let report = scan(root.path(), &["--confidence", "0"], 2);
+    assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+}
+
+#[test]
+fn literal_module_lookup_rejects_unproved_operands_and_import_initializers() {
+    for (source, init, provider) in [
+        (
+            TERMINAL_LITERAL_LOOKUP.replace("'other': 'value'", "'unused': 'value'"),
+            "",
+            "import math as numbers\nimport os as unused\n",
+        ),
+        (
+            TERMINAL_LITERAL_LOOKUP.replace("info['unused']", "info[input()]"),
+            "",
+            "import math as numbers\nimport os as unused\n",
+        ),
+        (
+            TERMINAL_LITERAL_LOOKUP.to_owned(),
+            "input()\n",
+            "import math as numbers\nimport os as unused\n",
+        ),
+        (
+            TERMINAL_LITERAL_LOOKUP.to_owned(),
+            "",
+            "import math as numbers\nimport os as unused\nnumbers.sqrt = input()\n",
+        ),
+    ] {
+        let root = project(&[
+            ("data/__init__.py", init),
+            ("data/providers.py", provider),
+            ("app.py", &source),
+        ]);
+        let report = scan_with_grep(root.path(), &["--confidence", "0"], 2, true);
+        assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+        assert!(
+            items(&report["coverage"], "issues")
+                .iter()
+                .any(|row| { row["path"] == "app.py" && row["kind"] == "unresolved_subscript" }),
+            "{report}"
+        );
+    }
+}
+
 #[test]
 fn stdlib_clock_logging_and_mock_patch_keep_only_read_imports() {
     let tests = concat!(

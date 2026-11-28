@@ -1,0 +1,252 @@
+//! An import and literal module lookup preceding a known missing dictionary key.
+
+use super::*;
+
+impl Graph<'_> {
+    pub(super) fn terminal_literal_module_lookup(
+        &mut self,
+        scope: ScopeId,
+        statement: &Statement,
+    ) -> bool {
+        if !self.full_phase03_sources || !self.grep_verify {
+            return false;
+        }
+        let body = self.scopes[scope].body;
+        let [import, define, call] = without_docstring(body) else {
+            return false;
+        };
+        let StatementKind::Define(definition) = &define.kind else {
+            return false;
+        };
+        let StatementKind::Evaluate(call_expression) = &call.kind else {
+            return false;
+        };
+        let Some((callee, [argument])) = positional_call(call_expression) else {
+            return false;
+        };
+        if !std::ptr::eq(call, statement)
+            || !plain_import(import, &["importlib"])
+            || !matches!(&callee.kind, ExpressionKind::Name(name) if name == &definition.name.text)
+            || !field_dispatch::plain_method(definition, 1)
+            || !definition.annotations.is_empty()
+        {
+            return false;
+        }
+        let Some(lookup) = Lookup::parse(definition) else {
+            return false;
+        };
+        if !missing_literal_key(argument, lookup.key) {
+            return false;
+        }
+        let Some((target, parents)) = self.passive_lookup_target(scope, lookup.module) else {
+            return false;
+        };
+        let owner = self.by_location[&(scope, definition.name.at.line, definition.name.at.column)];
+        let Binding::Definition(_, body_scope) = self.symbols[owner].binding else {
+            return false;
+        };
+        let provider = |value, expected| matches!(value, Value::Provider(name) if name == expected);
+        if !provider(
+            self.probe_identity(body_scope, lookup.loader, lookup.assignment),
+            "importlib.import_module",
+        ) || !provider(
+            self.probe_identity(body_scope, lookup.getter, lookup.returned),
+            "builtins.getattr",
+        ) {
+            return false;
+        }
+        let Some(member) = self.local(target, lookup.member, END) else {
+            return false;
+        };
+        if !matches!(self.symbols[member].binding, Binding::Import(import) if import.module == "math")
+        {
+            return false;
+        }
+
+        // All initializers and both operands up to the KeyError are known.
+        // Record the ordinary invocation and the declaration reads that ran.
+        self.walk(scope, call_expression, statement.at);
+        self.walk(body_scope, lookup.loader, lookup.assignment);
+        self.read.insert(member);
+        for name in [lookup.local, &definition.parameters[0]] {
+            self.read
+                .insert(self.by_location[&(body_scope, name.at.line, name.at.column)]);
+        }
+        self.scopes[body_scope].imports.extend(parents);
+        self.scopes[body_scope].imports.push(target);
+        self.terminal_module_lookup_bodies.insert(body_scope);
+        true
+    }
+
+    fn passive_lookup_target(
+        &self,
+        caller: ScopeId,
+        name: &str,
+    ) -> Option<(ScopeId, Vec<ScopeId>)> {
+        let project = self.discovery?;
+        let (package, module) = name.rsplit_once('.')?;
+        let target = *self.modules.get(name)?;
+        if target == caller
+            || !project
+                .root_flat_module_unambiguous(&self.files[caller].path, &self.files[caller].module)
+            || !project.package_source_unambiguous(package, module, Some(&self.files[target].path))
+            || ["importlib", "math", "os"]
+                .iter()
+                .any(|provider| !project.top_level_module_absent(provider))
+        {
+            return None;
+        }
+        let parents: Vec<_> = name
+            .match_indices('.')
+            .map(|(end, _)| self.lazy_import_parent(name, end))
+            .collect::<Option<_>>()?;
+        if !self.scopes[target]
+            .body
+            .iter()
+            .all(|statement| text_statement(statement) || plain_import(statement, &["math", "os"]))
+            || self.files.iter().enumerate().any(|(file, source)| {
+                file != caller && file != target && !source.facts.body.iter().all(text_statement)
+            })
+        {
+            // No other selected module can call or change the wrapper, import
+            // the target partially, or observe the imported module's namespace.
+            return None;
+        }
+        Some((target, parents))
+    }
+}
+
+struct Lookup<'a> {
+    assignment: Location,
+    returned: Location,
+    local: &'a Name,
+    loader: &'a Expression,
+    module: &'a str,
+    getter: &'a Expression,
+    member: &'a str,
+    key: &'a str,
+}
+
+impl<'a> Lookup<'a> {
+    fn parse(definition: &'a Definition) -> Option<Self> {
+        let [assignment, returned] = body_without_docstring(definition) else {
+            return None;
+        };
+        let StatementKind::Assign {
+            names,
+            value: Some(value),
+            annotation: None,
+        } = &assignment.kind
+        else {
+            return None;
+        };
+        let [local] = names.as_slice() else {
+            return None;
+        };
+        let (loader, [module]) = positional_call(value)? else {
+            return None;
+        };
+        let ExpressionKind::Text(module) = &module.kind else {
+            return None;
+        };
+        let StatementKind::Return(Some(expression)) = &returned.kind else {
+            return None;
+        };
+        let ExpressionKind::Sequence { items, list: false } = &expression.kind else {
+            return None;
+        };
+        let [operation, lookup] = items.as_slice() else {
+            return None;
+        };
+        let (operation, [operand]) = positional_call(operation)? else {
+            return None;
+        };
+        let ExpressionKind::Member(receiver, operation) = &operation.kind else {
+            return None;
+        };
+        // A nonnegative i64 converts to a finite double and cannot run
+        // user-defined conversion code or fail sqrt's domain check.
+        if operation != "sqrt" || !matches!(operand.kind, ExpressionKind::Scalar(Some(n)) if n >= 0)
+        {
+            return None;
+        }
+        let (getter, [object, member]) = positional_call(receiver)? else {
+            return None;
+        };
+        let ExpressionKind::Text(member) = &member.kind else {
+            return None;
+        };
+        let ExpressionKind::Subscript {
+            value: mapping,
+            index,
+        } = &lookup.kind
+        else {
+            return None;
+        };
+        let ExpressionKind::Text(key) = &index.kind else {
+            return None;
+        };
+        let parameter = &definition.parameters[0].text;
+        if &local.text == parameter
+            || !matches!(&object.kind, ExpressionKind::Name(name) if name == &local.text)
+            || !matches!(&mapping.kind, ExpressionKind::Name(name) if name == parameter)
+        {
+            return None;
+        }
+        Some(Self {
+            assignment: assignment.at,
+            returned: returned.at,
+            local,
+            loader,
+            module,
+            getter,
+            member,
+            key,
+        })
+    }
+}
+
+fn positional_call(expression: &Expression) -> Option<(&Expression, &[Expression])> {
+    match &expression.kind {
+        ExpressionKind::Call {
+            function,
+            arguments,
+            keywords,
+        } if keywords.is_empty() => Some((function, arguments)),
+        _ => None,
+    }
+}
+
+fn missing_literal_key(argument: &Expression, name: &str) -> bool {
+    let ExpressionKind::Dictionary(items) = &argument.kind else {
+        return false;
+    };
+    let (pairs, remainder) = items.as_chunks::<2>();
+    remainder.is_empty()
+        && pairs.iter().all(|[key, value]| {
+            matches!(&key.kind, ExpressionKind::Text(key) if key != name)
+                && closures::inert_default(value)
+        })
+}
+
+fn plain_import(statement: &Statement, modules: &[&str]) -> bool {
+    matches!(&statement.kind, StatementKind::Import(import)
+        if import.level == 0 && import.member.is_none() && modules.contains(&import.module.as_str()))
+}
+
+fn text_statement(statement: &Statement) -> bool {
+    matches!(
+        statement.kind,
+        StatementKind::Evaluate(Expression {
+            kind: ExpressionKind::Text(_),
+            ..
+        })
+    )
+}
+
+fn without_docstring(body: &[Statement]) -> &[Statement] {
+    match body {
+        [first, remainder @ ..] if text_statement(first) => remainder,
+        _ => body,
+    }
+}

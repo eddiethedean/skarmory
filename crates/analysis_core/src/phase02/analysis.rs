@@ -55,6 +55,7 @@ mod instance_replacement;
 mod lazy_tables;
 mod lazy_type_imports;
 mod literal_mapping;
+mod literal_module_lookup;
 mod literal_text;
 mod local_namespaces;
 mod local_stdlib;
@@ -804,13 +805,14 @@ pub(super) fn analyze_with_verification(
         dynamic_references: BTreeSet::new(),
         grep_import_declarations: BTreeMap::new(),
         phase03,
-        bounded_deprecation: phase03 && !framework.partial_sources,
+        full_phase03_sources: phase03 && !framework.partial_sources,
         logging_calls: logging_calls::Calls::default(),
         guarded_import_members: BTreeMap::new(),
         terminal_proofs: entrypoints.is_empty()
             && package_entrypoints.is_none_or(|snapshot| snapshot.entries.is_empty())
             && runtime.is_none_or(|snapshot| snapshot.observations.is_empty()),
         failed_terminal_modules: BTreeSet::new(),
+        terminal_module_lookup_bodies: BTreeSet::new(),
         failed_flask_provider_initializers: BTreeMap::new(),
         failed_flask_import_initializers: BTreeMap::new(),
         flask_initializer_probe_cutoffs: BTreeMap::new(),
@@ -1091,11 +1093,12 @@ struct Graph<'a> {
     dynamic_references: BTreeSet<(ScopeId, SymbolId, usize, usize)>,
     grep_import_declarations: BTreeMap<SymbolId, SymbolId>,
     phase03: bool,
-    bounded_deprecation: bool,
+    full_phase03_sources: bool,
     logging_calls: logging_calls::Calls,
     guarded_import_members: BTreeMap<String, BTreeSet<String>>,
     terminal_proofs: bool,
     failed_terminal_modules: BTreeSet<ScopeId>,
+    terminal_module_lookup_bodies: BTreeSet<ScopeId>,
     failed_flask_provider_initializers: BTreeMap<ScopeId, Location>,
     failed_flask_import_initializers: BTreeMap<ScopeId, Location>,
     flask_initializer_probe_cutoffs: BTreeMap<ScopeId, Location>,
@@ -9452,7 +9455,8 @@ impl<'a> Graph<'a> {
     fn suite(&mut self, scope: ScopeId, body: &[Statement]) -> bool {
         let full_phase03_body = self.phase03 && std::ptr::eq(body, self.scopes[scope].body);
         if full_phase03_body
-            && (self.record_caller_frame_read(scope)
+            && (self.terminal_module_lookup_bodies.contains(&scope)
+                || self.record_caller_frame_read(scope)
                 || self.walk_module_subclass_discovery(scope).is_some())
         {
             return true;

@@ -11,7 +11,7 @@ pub(super) struct Calls {
 
 impl Graph<'_> {
     pub(super) fn index_logging_calls(&mut self) {
-        self.logging_calls.enabled = self.bounded_deprecation
+        self.logging_calls.enabled = self.full_phase03_sources
             && self.terminal_proofs
             && self.symbols.iter().any(|symbol| {
                 matches!(symbol.binding, Binding::Import(import)

@@ -60,7 +60,7 @@ impl Graph<'_> {
         member: &str,
     ) -> bool {
         let file = self.scopes[scope].file;
-        if !self.bounded_deprecation
+        if !self.full_phase03_sources
             || self.scopes[scope].open_wildcard
             || self.scopes[file].open_wildcard
             || self.modules.contains_key(module)
