@@ -1953,6 +1953,90 @@ fn source_dispatch_proves_a_string_parameter_from_a_literal_forwarded_argument()
 }
 
 #[test]
+fn factory_provider_wrappers_check_returned_value_lifetimes() {
+    let source = r#"def cleanup(): print('cleanup')
+class Resource:
+    def __del__(self): cleanup()
+class Local:
+    def run(self): return Resource()
+class Other:
+    def run(self): return 0
+def make(name):
+    if name == 'local': return Local()
+    return Other()
+def dispatch(name):
+    return make(name).run()
+"#;
+    for call in ["dispatch('local')", "resource = dispatch('local')"] {
+        let root = project(&[("app.py", &format!("{source}{call}\n"))]);
+        let report = scan(root.path(), &["--json", "--confidence", "90"], 2);
+        assert!(
+            report["coverage"]["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|issue| { issue["kind"] == "unresolved_finalizer" }),
+            "{report}"
+        );
+        assert!(items(&report, "unused_functions").is_empty(), "{report}");
+    }
+
+    let standalone = format!("{source}def make_direct(): return Local()\nmake_direct().run()\n");
+    let root = project(&[("app.py", &standalone)]);
+    let report = scan(root.path(), &["--json", "--confidence", "90"], 2);
+    assert_eq!(report["coverage"]["status"], "incomplete");
+}
+
+#[test]
+fn factory_provider_wrappers_resolve_safe_returned_arguments() {
+    let source = r#"class Local:
+    def run(self, value): return value
+class Other:
+    @staticmethod
+    def run(value): return value
+def make(name):
+    if name == 'local': return Local()
+    return Other()
+def dispatch(name):
+    return make(name).run(name)
+def dispatch_literal(name):
+    return make(name).run('literal')
+dispatch('local' if __debug__ else 'other')
+dispatch_literal('other')
+"#;
+    for grep in [false, true] {
+        let root = project(&[("app.py", source)]);
+        let report = scan_with_grep(root.path(), &["--json", "--confidence", "0"], 0, grep);
+        assert_eq!(report["coverage"]["status"], "complete", "{report}");
+        assert!(items(&report, "unused_functions").is_empty(), "{report}");
+    }
+    let nonselector = r#"def cleanup(): print('cleanup')
+class Resource:
+    def __del__(self): cleanup()
+class Local:
+    def run(self, value): return value
+class Other:
+    def run(self, value): return value
+def make(name):
+    if name == 'local': return Local()
+    return Other()
+def dispatch(name, value):
+    return make(name).run(value)
+dispatch('local', Resource())
+"#;
+    let root = project(&[("app.py", nonselector)]);
+    let report = scan(root.path(), &["--json", "--confidence", "90"], 2);
+    assert!(
+        report["coverage"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| { issue["kind"] == "unresolved_finalizer" }),
+        "{report}"
+    );
+}
+
+#[test]
 fn bound_source_dispatch_uses_only_receivers_from_live_calls() {
     let source = concat!(
         "from typing import Protocol\n",

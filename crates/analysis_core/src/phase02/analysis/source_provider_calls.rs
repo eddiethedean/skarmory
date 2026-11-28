@@ -24,7 +24,7 @@ pub(super) struct SourceProviderCall<'a> {
     at: Location,
     receiver: ProviderReceiver<'a>,
     member: &'a str,
-    supplied: usize,
+    supplied: &'a [Expression],
     literal_text_argument: bool,
     bound_wrapper: bool,
 }
@@ -298,7 +298,7 @@ impl<'a> Graph<'a> {
                 at: returned.at,
                 receiver,
                 member,
-                supplied: supplied.len(),
+                supplied,
                 bound_wrapper,
                 literal_text_argument: matches!(
                     supplied,
@@ -698,8 +698,13 @@ impl<'a> Graph<'a> {
                     let unpacked = self
                         .unpacked_source_provider_calls
                         .contains(&(caller, position(at)));
-                    if (shutdown || unpacked || site.bound_wrapper && !literal_text_dispatch)
+                    let factory = matches!(site.receiver, ProviderReceiver::Factory { .. });
+                    if (shutdown
+                        || unpacked
+                        || factory
+                        || site.bound_wrapper && !literal_text_dispatch)
                         && !self.source_provider_returns_scalar(target, &invalidated, 0)
+                        && !self.factory_returns_scalar_argument(site, target, receiver.is_some())
                     {
                         self.scope_issue(
                             caller,
@@ -709,6 +714,8 @@ impl<'a> Graph<'a> {
                                 "the shutdown provider call may return a value with an unmodeled finalizer"
                             } else if unpacked {
                                 "the unpacked provider call may return a value with an unmodeled finalizer"
+                            } else if factory {
+                                "the factory provider call may return a value with an unmodeled finalizer"
                             } else {
                                 "the bound provider call may return a value with an unmodeled finalizer"
                             },
@@ -731,7 +738,6 @@ impl<'a> Graph<'a> {
                     } else {
                         "direct_call"
                     };
-                    let factory = matches!(site.receiver, ProviderReceiver::Factory { .. });
                     for kind in [Some(kind), factory.then_some(SOURCE_FACTORY_METHOD)]
                         .into_iter()
                         .flatten()
@@ -753,6 +759,43 @@ impl<'a> Graph<'a> {
             }
         }
         self.source_provider_invalidated = Some(invalidated);
+    }
+
+    fn factory_returns_scalar_argument(
+        &self,
+        site: SourceProviderCall<'_>,
+        target: SymbolId,
+        bound_receiver: bool,
+    ) -> bool {
+        let ProviderReceiver::Factory { selector, .. } = site.receiver else {
+            return false;
+        };
+        let Binding::Definition(method, _) = self.symbols[target].binding else {
+            return false;
+        };
+        let [
+            Statement {
+                kind:
+                    StatementKind::Return(Some(Expression {
+                        kind: ExpressionKind::Name(returned),
+                        ..
+                    })),
+                ..
+            },
+        ] = body_without_docstring(method)
+        else {
+            return false;
+        };
+        method
+            .parameters
+            .iter()
+            .skip(usize::from(bound_receiver))
+            .zip(site.supplied)
+            .any(|(parameter, argument)| {
+                &parameter.text == returned
+                    && (closures::inert_default(argument)
+                        || matches!(&argument.kind, ExpressionKind::Name(name) if name == selector))
+            })
     }
 
     pub(super) fn source_provider_returns_scalar(
@@ -878,7 +921,7 @@ impl<'a> Graph<'a> {
         {
             return None;
         }
-        if field_dispatch::plain_method(method, site.supplied + 1)
+        if field_dispatch::plain_method(method, site.supplied.len() + 1)
             && !self.receiver_conflicts(invocation.bind_receiver(Receiver::Bound(class)))
         {
             return Some((invocation.target, Some(class)));
@@ -888,7 +931,7 @@ impl<'a> Graph<'a> {
             && !method.is_generator
             && method.simple_positional_parameters
             && method.defaults.is_empty()
-            && method.parameters.len() == site.supplied
+            && method.parameters.len() == site.supplied.len()
             && let [decorator] = method.decorators.as_slice()
             && let method_scope = self.symbols[invocation.target].scope
             && self.scopes[method_scope].owner == Some(class)
