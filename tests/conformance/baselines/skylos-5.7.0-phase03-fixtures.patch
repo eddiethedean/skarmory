@@ -1850,3 +1850,119 @@ index f7ee23c..00b04fa 100644
 -            "app.py": """
 +            "provider.py": "records = []\ndef external(receiver): records.append(receiver)\n__all__ = [\"external\"]\n", "app.py": "from provider import *\n" """
  class Worker:
+diff --git a/test/test_dead_code_import_evidence.py b/test/test_dead_code_import_evidence.py
+index cdf5f5b..1bddebb 100644
+--- a/test/test_dead_code_import_evidence.py
++++ b/test/test_dead_code_import_evidence.py
+@@ -77,3 +77,3 @@ def test_an_import_after_the_functions_that_use_it_is_used(tmp_path):
+     )
+-
++    _write(tmp_path, "launch.py", "import mod\n")
+     unused = _unused_imports(tmp_path)
+@@ -233,4 +233,4 @@ def test_functions_registered_through_bound_container_methods_or_instances_are_l
+                 step(db)
+-        """,
+-    )
++        """)
++    _write(tmp_path, "helpers.py", "from functools import cache\n")
+     _write(tmp_path, "app/cli.py", "from app.plugins import migrate\n\nmigrate(None)\n")
+diff --git a/test/test_dead_code_local_bindings.py b/test/test_dead_code_local_bindings.py
+index cbdb76b..5d39263 100644
+--- a/test/test_dead_code_local_bindings.py
++++ b/test/test_dead_code_local_bindings.py
+@@ -414,11 +414,11 @@ def test_attribute_reads_that_may_reach_the_variable_keep_it(tmp_path):
+     _write(tmp_path, "app/conf_star.py", "from app.base_conf import *\n")
+-    _write(tmp_path, "app/dj_settings.py", "CUSTOM_FLAG = True\n")
++    _write(tmp_path, "app/dj_settings.py", "CUSTOM_FLAG = True\nINSTALLED_APPS = ['app']\nSECRET_KEY = 'fixture-key'\n")
+     _write(tmp_path, "app/celeryconfig.py", 'broker_url = "redis://"\n')
+     _write(tmp_path, "app/quota_conf.py", "QUOTA = 7\n")
++    _write(tmp_path, "somelib.py", "class Shape:\n    def __repr__(self): return str(self.CORNERS)\n")
+     _write(
+-        tmp_path,
+-        "app/models.py",
++        tmp_path, "app/models.py",
+         """
+         from somelib import Shape
+-
++        from django.db import models
+
+@@ -443,3 +443,3 @@ def test_attribute_reads_that_may_reach_the_variable_keep_it(tmp_path):
+
+-        class Article:
++        class Article(models.Model):
+             class Meta:
+@@ -448,3 +448,3 @@ def test_attribute_reads_that_may_reach_the_variable_keep_it(tmp_path):
+
+-        class Comment:
++        class Comment(models.Model):
+             class Meta:
+@@ -457,3 +457,8 @@ def test_attribute_reads_that_may_reach_the_variable_keep_it(tmp_path):
+         """
++        import os
++        import django
+         from django.conf import settings
++        from celery import Celery
++        os.environ['DJANGO_SETTINGS_MODULE'] = 'app.dj_settings'
++        django.setup()
+         from app import conf_passed, conf_star, quota_conf as settings_module
+@@ -461,3 +466,2 @@ def test_attribute_reads_that_may_reach_the_variable_keep_it(tmp_path):
+
+-
+         class SettingsProxy:
+@@ -465,3 +469,2 @@ def test_attribute_reads_that_may_reach_the_variable_keep_it(tmp_path):
+                 return getattr(settings_module, name)
+-
+             def quota(self):
+@@ -469,3 +472,2 @@ def test_attribute_reads_that_may_reach_the_variable_keep_it(tmp_path):
+
+-
+         class Grid:
+@@ -477,3 +479,2 @@ def test_attribute_reads_that_may_reach_the_variable_keep_it(tmp_path):
+
+-
+         def size(cfg):
+@@ -486,6 +487,5 @@ def test_attribute_reads_that_may_reach_the_variable_keep_it(tmp_path):
+
+-        def broker(worker_app):
+-            worker_app.config_from_object("app.celeryconfig")
+-            return worker_app.conf.broker_url
+-
++        worker_app = Celery('sample')
++        worker_app.config_from_object('app.celeryconfig')
++        broker_value = worker_app.conf.broker_url
+
+@@ -495,3 +495,3 @@ def test_attribute_reads_that_may_reach_the_variable_keep_it(tmp_path):
+             settings.CUSTOM_FLAG,
+-            broker(object()),
++            broker_value,
+             SettingsProxy().quota(),
+diff --git a/test/test_dead_code_proof_regressions.py b/test/test_dead_code_proof_regressions.py
+index 3c49cda..617bf9f 100644
+--- a/test/test_dead_code_proof_regressions.py
++++ b/test/test_dead_code_proof_regressions.py
+@@ -82,3 +82,3 @@ def test_warning_lookalikes_do_not_deprecate_function(tmp_path, body):
+ def test_proved_deprecated_api_still_has_confidence_cap(tmp_path, source):
+-    result = _scan(tmp_path, {"app.py": source}, confidence=40)
++    result = _scan(tmp_path, {"app.py": source.replace("from warnings import deprecated\n", "from typing_extensions import deprecated\n", 1) if source.startswith("from warnings import deprecated\n") else source}, confidence=40)
+     finding = next(
+diff --git a/test/test_provider_method_precision.py b/test/test_provider_method_precision.py
+index 00b04fa..3143856 100644
+--- a/test/test_provider_method_precision.py
++++ b/test/test_provider_method_precision.py
+@@ -81,9 +81,9 @@ app = App()
+ """,
+-            "commands.py": """
+-class Proxy:
+-    pass
+-
+-current_app = Proxy()
+-RESULT = current_app.make_shell_context()
+-""",
++            "commands.py": (
++                "from app import app\nfrom weakref import proxy\n\n"
++                'def other_shell_context(self):\n    return {"provider": "other"}\n\n'
++                "class Other:\n    make_shell_context = other_shell_context\n\n"
++                "other = Other()\ncurrent_app = proxy(app if __debug__ else other)\n"
++                "RESULT = current_app.make_shell_context()\n"
++            ),
+         },

@@ -9,6 +9,38 @@ fn scan(project: &Path) -> Value {
     scan_with_settings(project, None, None)
 }
 
+#[test]
+fn framework_option_reads_keep_only_the_selected_bindings() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("worker_settings.py"),
+        "broker_url = 'redis://'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("spare_settings.py"),
+        "broker_url = 'redis://'\n",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("app.py"),
+        concat!(
+            "from celery import Celery\nfrom django.db import models\n",
+            "worker = Celery('worker')\nworker.config_from_object('worker_settings')\n",
+            "connection = worker.conf.broker_url\nprint(connection)\n",
+            "class Article(models.Model):\n    class Meta:\n        ordering = ['-id']\n",
+            "class Plain:\n    class Meta:\n        ordering = ['id']\n",
+        ),
+    )
+    .unwrap();
+    let report = scan(root.path());
+    let unused = findings(&report, "unused_variables");
+    assert!(unused.contains(&"spare_settings.broker_url"), "{report}");
+    assert!(unused.contains(&"app.Plain.Meta.ordering"), "{report}");
+    assert!(!unused.contains(&"worker_settings.broker_url"), "{report}");
+    assert!(!unused.contains(&"app.Article.Meta.ordering"), "{report}");
+}
+
 fn scan_with_settings(project: &Path, settings: Option<&str>, cache: Option<&Path>) -> Value {
     let report = scan_with_exit(project, settings, cache, 0);
     assert_eq!(report["coverage"]["status"], "complete", "{report}");

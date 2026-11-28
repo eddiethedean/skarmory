@@ -89,14 +89,26 @@ jobs:
             --artifact "${wheels[0]}" \
             --candidate-revision "$(git rev-parse HEAD)" \
             --output phase03-evidence/sdk.receipt.json
-          phase03-skylos/.venv/bin/python tests/conformance/run_phase03_seed.py \
-            --upstream phase03-skylos \
-            --inventory tests/conformance/phase03-inventory.toml \
-            --variant "$DEAD_CODE_SDK_VARIANT" \
-            --sdk-python "$sdk_python" \
-            --artifact "${wheels[0]}" \
-            --candidate-revision "$(git rev-parse HEAD)" \
-            --diagnostics --output phase03-evidence/sdk-diagnostics.json
+          diagnostics="$(python - <<'PY'
+          import os
+          import tomllib
+
+          with open('tests/conformance/phase03-inventory.toml', 'rb') as inventory:
+              cases = tomllib.load(inventory)['cases']
+          variant = os.environ['DEAD_CODE_SDK_VARIANT']
+          print(sum(bool(case.get('diagnostic_port')) and variant in case['variants'] for case in cases))
+          PY
+          )"
+          if [[ "$diagnostics" -gt 0 ]]; then
+            phase03-skylos/.venv/bin/python tests/conformance/run_phase03_seed.py \
+              --upstream phase03-skylos \
+              --inventory tests/conformance/phase03-inventory.toml \
+              --variant "$DEAD_CODE_SDK_VARIANT" \
+              --sdk-python "$sdk_python" \
+              --artifact "${wheels[0]}" \
+              --candidate-revision "$(git rev-parse HEAD)" \
+              --diagnostics --output phase03-evidence/sdk-diagnostics.json
+          fi
       - name: Record frozen Python reachability reference results
         working-directory: phase03-skylos-frozen
         env:

@@ -3928,6 +3928,9 @@ impl<'a> Graph<'a> {
             Value::CeleryConfig(object) if name == "update" => {
                 Value::Method(object, ObjectKind::CeleryApp, "conf.update".into())
             }
+            Value::CeleryConfig(object) if name == "broker_url" => {
+                self.celery_broker_option(object, access)
+            }
             Value::Object(
                 site,
                 kind @ (ObjectKind::App
@@ -9669,6 +9672,9 @@ impl<'a> Graph<'a> {
                         }
                         if valid_bases {
                             self.scopes[scope].class_bodies.push(definition_scope);
+                            if self.phase03 {
+                                self.record_django_model_ordering(scope, target, definition, at);
+                            }
                         } else {
                             self.dormant_classes.insert(target);
                         }
@@ -13810,6 +13816,7 @@ impl<'a> Graph<'a> {
                     | "django_converter_regex"
                     | "django_choice_member"
                     | "django_model_form_help_texts"
+                    | "django_model_ordering"
                     | "django_migration_parameter"
                     | django_migrations::DECLARATION
                     | "django_admin_parameter"
@@ -13817,6 +13824,7 @@ impl<'a> Graph<'a> {
                     | "django_command_parameter"
                     | celery_routes::ROUTER_PARAMETER
                     | celery::LOGGING_PARAMETER
+                    | "celery_broker_configuration"
                     | "fastapi_parameter"
                     | gunicorn::DECLARATION
                     | drf::FIELD_DECLARATION

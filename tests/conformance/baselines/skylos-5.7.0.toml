@@ -52,9 +52,9 @@ disabled = "Block the optional skylos_fast import before importing Skylos."
 enabled = "Load the source-built skylos_fast module and require successful native discovery."
 
 [phase03_reference]
-git_revision = "89ad0f6cd004caeed1d741d819e185e888649654"
+git_revision = "979a52c28b3e5df2927b8715d252db31ba49a86b"
 patch = "skylos-5.7.0-phase03-fixtures.patch"
-patch_sha256 = "b35398da085573904a56308098787913ee83216280b9777d9f9f587a359bce74"
+patch_sha256 = "a54443afa65bc9972491ce91f2c1437cd2b638a4458c90e85e1be9ce9511d4f0"
 fixture_license = "skylos-5.7.0-LICENSE.txt"
 
 [[phase03_reference.inline_corrections]]
@@ -98,13 +98,13 @@ runtime = "CPython 3.11 invokes Local.accept during module initialization and Re
 
 [[phase03_reference.fixture_setup_corrections]]
 path = "test/test_provider_method_precision.py"
-lines = [40, 231, 277, 398, 399, 400]
-runtime = "CPython 3.11 preserves the original factory targets on a normal run. An optimized run executes the second factory target and the static wireless method. The supplied chooser also exercises the opposite arms of the original conditional call across normal and optimized runs. CPython imports the real append-only publisher from a provider with a sole explicit export. Both original module entry paths publish the exact bound Worker instance and execute the independent method; the direct and wrapper calls remain distinct."
+lines = [40, 82, 83, 84, 85, 86, 87, 88, 231, 277, 398, 399, 400]
+runtime = "CPython 3.11 preserves the original factory targets on a normal run. An optimized run executes the second factory target and the static wireless method. The supplied chooser also exercises the opposite arms of the original conditional call across normal and optimized runs. CPython imports the real append-only publisher from a provider with a sole explicit export. Both original module entry paths publish the exact bound Worker instance and execute the independent method; the direct and wrapper calls remain distinct. Genuine weakref.proxy forwards to one of two source instances with strong lifetime bindings. Normal and optimized CPython both execute the original call and resolve different referents."
 
 [[phase03_reference.fixture_setup_corrections]]
 path = "test/test_dead_code_proof_regressions.py"
-lines = [166]
-runtime = "CPython 3.11 runs an observable configuration effect before the warning and defines the original candidate afterwards. The frozen fixture raises NameError before the warning."
+lines = [83, 166]
+runtime = "CPython 3.11 runs an observable configuration effect before the warning and defines the original candidate afterwards. The frozen fixture raises NameError before the warning. The CPython 3.11 fixture uses the locked genuine typing_extensions PEP 702 backport because the identical stdlib decorator was introduced in CPython 3.13. The original collected argument and both confidence assertions are preserved."
 
 [[phase03_reference.fixture_setup_corrections]]
 path = "test/test_fastapi_nested_projects.py"
@@ -266,3 +266,13 @@ runtime = "CPython 3.11 uses genuine typing_extensions.override through both dir
 path = "test/test_django_function_view_roots.py"
 lines = [106, 107, 108, 109, 110, 111, 112]
 runtime = "Django 5.2.1 serves the mounted synchronous bridge, which creates an unawaited coroutine. The async body and provider stay dormant. The original mounted async view and a synchronous invocation independently reach the provider."
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_dead_code_import_evidence.py"
+lines = [78, 234, 235]
+runtime = "The named launcher imports the original mod.py unchanged under CPython 3.11 with the locked CPU PyTorch provider. Both eager wrappers execute and return a CPU tensor and JSON text. A direct script run fails at the unbound Torch name. The registry fixture supplies the genuine functools.cache re-export. CPython executes the original list callback, stores the set and SQLite callbacks, and calls the SQLite callback only through a separate explicit apply control."
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_dead_code_local_bindings.py"
+lines = [415, 418, 419, 420, 423, 444, 449, 458, 459, 460, 461, 462, 463, 464, 465, 467, 468, 469, 470, 471, 472, 473, 474, 475, 476, 477, 478, 479, 480, 481, 483, 484, 485, 487, 488, 489, 490, 496]
+runtime = "CPython configures the actual Django application, loads real model Options, reads the Celery broker through the stock configuration object, and prints the real Shape subclass field alongside the original settings and receiver reads. Normal and optimized runs produce the same values."

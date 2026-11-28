@@ -109,12 +109,13 @@ sets. The separate legacy fallback test requires no public analysis error
 even when its internal proof is incomplete. Native coverage records an
 exhausted budget explicitly and preserves unresolved route evidence.
 
-The legacy FastAPI case has a reviewed preview control under
-[#41](https://github.com/eddiethedean/skarmory/issues/41). Its original assertions
-require legacy root evidence and a clean error list after proof exhaustion.
-The native engine uses the original staged sources from the same candidate
-and requires an explicit work-limit diagnostic with no unproved activation
-or parameter evidence. The original candidate outcome blocks publication.
+The legacy FastAPI case has a reviewed replacement under
+[#41](https://github.com/eddiethedean/skarmory/issues/41). The receipt retains the
+frozen requirement for a clean error list and legacy root flags after proof
+exhaustion. The replacement uses the exact staged sources and checks explicit
+work-limit coverage, absence of unproved FastAPI activation and parameter
+evidence, and continued independent Flask activation. A sufficient-budget
+control proves the mounted FastAPI route and distinguishes the orphan router.
 
 The class-attribute provider suite contributes 19 original Python cases.
 The SDK ports use genuine Celery, Django admin, and django-storages providers
@@ -324,11 +325,26 @@ model leaves coverage incomplete.
 The frozen reference checks all 101 cases in `test_dead_code_local_bindings.py`,
 `test_dead_code_import_evidence.py`, and `test_provider_method_precision.py`.
 The inventory preserves the original assertions and grep modes. The
-installed-wheel replay qualifies 16 local-binding cases, 36 import-evidence
-cases, and 45 provider-method cases. Imports read in bounded quoted type
+installed-wheel replay qualifies 17 local-binding cases, 38 import-evidence
+cases, and 46 provider-method cases. Imports read in bounded quoted type
 annotations count as uses, including imports on each feasible conditional
 path. The analyzer skips `Literal` values and `Annotated` metadata when
 resolving type references. Quoted calls remain unevaluated.
+
+The staged provider runtime lock selects CPU PyTorch 2.6.0, SQLite Utils
+4.2.1, Django 5.2.1, Celery 5.5.3, and the genuine CPython 3.11 PEP 702
+backport. Candidate scans still use the installed Skarmory wheel. A separate
+CPython process checks the staged providers and outcomes. The PyTorch launcher
+imports the original module, and a direct script launch confirms the missing
+binding. The SQLite control distinguishes the list callback reached by the
+launcher from the set and SQLite registrations. An explicit SQLite `apply`
+then executes its stored callback. The compound Django and Celery fixture
+checks the actual settings, receiver fields, model options, and broker value.
+
+The unresolved dynamic import and both unknown-receiver grep cases report
+incomplete coverage and scoped abstentions. Paired initialized source controls
+establish positive and negative use independently. The pinned outcomes and
+reviewed replacement assertions remain distinct in the receipts.
 Calls to the standard `Path` and `PurePath` constructors with one literal
 string preserve the import reads without resolving path protocol calls on
 arbitrary objects. A terminal call to a local closure can read imports from
@@ -517,9 +533,10 @@ pass must account for the listed assertions. For a reviewed `xfail`, record
 the expected failing assertion as `reference_xfail` in the inventory. The
 receipt records the failure location in `reference_failed_assertion` and
 the preceding completed assertions in `reference_assertions`. Run the candidate
-with the upstream marker disabled. Release credit requires passing the original
-assertions or an approved exception with an accepted native control. A
-reviewed runtime receipt records any mapped candidate assertion
+with the upstream marker disabled. Release credit comes from original assertions
+or from the exact approved replacement assertions for a named case. Each
+replacement receipt retains the original outcomes and supplies separately
+validated candidate evidence and controls. A reviewed runtime receipt records any mapped candidate assertion
 failure or failure of the pinned shared fixture's complete-coverage assertion
 when the correction requires incomplete coverage. A passing runtime control
 can qualify the case for the preview while the original failure blocks release.

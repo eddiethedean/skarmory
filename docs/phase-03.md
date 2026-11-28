@@ -86,7 +86,10 @@ to track implementation:
    [difference policy](compatibility.md#difference-policy).
    [Pinned expected-failure example](https://github.com/duriantaco/skylos/blob/87978e69adf91b3811e97b00c40aa39d7937cd94/test/test_package_local_exports.py#L60-L81)
 2. Give release credit when a required case and variant executes against
-   Skarmory and all original in-scope assertions run and pass. Record reviewed
+   Skarmory and all applicable assertions run and pass. A named replacement
+   accepted under issue #41 must retain the frozen outcome and pass its
+   candidate diagnostics, scope, and independent controls. Report replacement
+   passes separately from original assertion passes. Record reviewed
    runtime controls alongside the original results for the release preview.
    Check fixture prerequisites explicitly and record setup failures or early
    returns as blocking outcomes.

@@ -1,7 +1,7 @@
 # Reviewed seed for the pinned dead-code release gate.
 # The complete case inventory and remaining ports are still required.
 schema_version = 1
-reference_revision = "89ad0f6cd004caeed1d741d819e185e888649654"
+reference_revision = "979a52c28b3e5df2927b8715d252db31ba49a86b"
 inventory_complete = false
 
 [[variants]]
@@ -9,7 +9,7 @@ id = "linux-x86_64-cp311-python-sdk"
 platform = "linux-x86_64-cp311"
 backend = "python"
 layer = "sdk"
-environment = "CPython 3.11, Skylos uv.lock test extra SHA-256 21dd281b15e9dc0cc872a5e7083bcf16acca0e8ae67e6a9bcb11c416efcbac41"
+environment = "CPython 3.11, Skylos uv.lock test extra SHA-256 21dd281b15e9dc0cc872a5e7083bcf16acca0e8ae67e6a9bcb11c416efcbac41, staged providers lock SHA-256 2e814892c2f519ca889a3347bb814d8f0de8d04b635b0589e63b26a931e557fb"
 artifact = "sdk"
 
 [[variants]]
@@ -18880,7 +18880,7 @@ provenance = "The frozen test forces an exhausted FastAPI proof and checks the p
 variants = ["linux-x86_64-cp311-python-engine"]
 port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-reviewed_exception = { reason = "The original expects an empty error list and legacy root flags after its proof is exhausted. The native control requires explicit incomplete coverage and withholds unproved activation and parameter evidence.", approval = "approved in the issue 43 implementation request", tracking_issue = "https://github.com/eddiethedean/skarmory/issues/41", fixture_sha256 = "2f3d499042471d2b6e69235c68d3cbd6d70832c1d64dd088f6122e58df122e21" }
+reviewed_replacement = { reason = "A bounded proof must expose exhaustion and withhold unproved FastAPI activation and parameters. A sufficient-budget control distinguishes the mounted route, the orphan and the independently declared Flask route.", approval = "approved for Phase 0.3 issue #41", tracking_issue = "https://github.com/eddiethedean/skarmory/issues/41", assertions = ["bounded-initializer-exhaustion", "no-unproved-activation-or-parameters", "sufficient-budget-activation"] }
 
 [[cases]]
 id = "test/test_closure_reachability_safety.py::test_dynamic_closure_boundaries_preserve_live_code[called-nonlocal-receiver-mutator]"
@@ -20188,13 +20188,11 @@ milestone = "0.3"
 languages = ["python"]
 source = "test/test_dead_code_local_bindings.py"
 assertions = ["test/test_dead_code_local_bindings.py:511"]
-prerequisites = ["test/test_dead_code_local_bindings.py:17", "installed-sdk", "grep-verification"]
+prerequisites = ["test/test_dead_code_local_bindings.py:17", "installed-sdk", "grep-verification", "runtime-compound-attribute-reads"]
 provenance = "Pinned inline Python local-binding fixtures written by the original _write helper."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "Installed SDK coverage is incomplete (unresolved_attribute_write, unresolved_call, unresolved_constructor, unresolved_descriptor, unresolved_subclass_hook) in app/models.py, app/use.py."
 
 [[cases]]
 id = "test/test_dead_code_local_bindings.py::test_commented_out_call_does_not_keep_a_function"
@@ -20262,13 +20260,11 @@ milestone = "0.3"
 languages = ["python"]
 source = "test/test_dead_code_import_evidence.py"
 assertions = ["test/test_dead_code_import_evidence.py:80", "test/test_dead_code_import_evidence.py:81"]
-prerequisites = ["test/test_dead_code_import_evidence.py:14", "test/test_dead_code_import_evidence.py:18", "installed-sdk", "grep-verification"]
+prerequisites = ["test/test_dead_code_import_evidence.py:14", "test/test_dead_code_import_evidence.py:18", "installed-sdk", "grep-verification", "runtime-pytorch-initializer"]
 provenance = "Original pinned pytest case and inline project written by test/test_dead_code_import_evidence.py:13-14 using test/fixture_paths.py::write_fixture."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-blocker = "The late torch import remains ambiguous, and torch.zeros and json.dumps calls are unresolved."
 
 [[cases]]
 id = "test/test_dead_code_import_evidence.py::test_a_lazy_module_attribute_import_is_used"
@@ -20336,13 +20332,11 @@ milestone = "0.3"
 languages = ["python"]
 source = "test/test_dead_code_import_evidence.py"
 assertions = ["test/test_dead_code_import_evidence.py:237"]
-prerequisites = ["test/test_dead_code_import_evidence.py:14", "test/test_dead_code_import_evidence.py:187", "installed-sdk", "grep-verification"]
+prerequisites = ["test/test_dead_code_import_evidence.py:14", "test/test_dead_code_import_evidence.py:187", "installed-sdk", "grep-verification", "runtime-sqlite-registry"]
 provenance = "Original pinned pytest case and inline project written by test/test_dead_code_import_evidence.py:13-14 using test/fixture_paths.py::write_fixture."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-blocker = "The migration registry loop is unsupported during extraction."
 
 [[cases]]
 id = "test/test_dead_code_import_evidence.py::test_pytest_plugin_hooks_and_cog_blocks_are_entry_points"
@@ -20739,10 +20733,8 @@ assertions = ["test/test_provider_method_precision.py:19", "test/test_provider_m
 prerequisites = ["test/test_provider_method_precision.py:15", "installed-sdk", "grep-verification-disabled", "native-provider-method-evidence"]
 provenance = "Pinned inline Python provider-method fixtures written by the original _scan helper."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "Installed SDK coverage is incomplete (unresolved_call) in commands.py."
 
 [[cases]]
 id = "test/test_provider_method_precision.py::test_known_receiver_does_not_consume_another_live_class_method[False-0]"
@@ -21376,13 +21368,11 @@ milestone = "0.3"
 languages = ["python"]
 source = "test/test_dead_code_proof_regressions.py"
 assertions = ["test/test_dead_code_proof_regressions.py:87", "test/test_dead_code_proof_regressions.py:88"]
-prerequisites = ["test/test_dead_code_proof_regressions.py:20", "test/test_dead_code_proof_regressions.py:22", "installed-sdk", "grep-verification-disabled"]
+prerequisites = ["test/test_dead_code_proof_regressions.py:20", "test/test_dead_code_proof_regressions.py:22", "installed-sdk", "grep-verification-disabled", "runtime-pep702-backport"]
 provenance = "Pinned inline Python project written by the original _scan helper at lines 18–23."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "The installed SDK reports incomplete coverage (unresolved_decorator) at app.py:2."
 
 [[cases]]
 id = "test/test_dead_code_proof_regressions.py::test_proved_deprecated_api_still_has_confidence_cap[def candidate():\\n    \"\"\"Deprecated: use the replacement.\"\"\"\\n    return 1\\n]"
@@ -21681,10 +21671,9 @@ assertions = ["test/test_dead_code_proof_regressions.py:282"]
 prerequisites = ["test/test_dead_code_proof_regressions.py:20", "test/test_dead_code_proof_regressions.py:22", "installed-sdk", "grep-verification-disabled"]
 provenance = "Pinned inline Python project written by the original _scan helper at lines 18–23."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "The installed SDK reports incomplete coverage (unresolved_call) at app.py:4, app.py:5, app.py:6."
+reviewed_replacement = { reason = "Unrestricted input can load the original Extension. The checked contract requires incomplete coverage and scoped abstention, with paired resolved load and non-load controls.", approval = "approved for Phase 0.3 issue #41", tracking_issue = "https://github.com/eddiethedean/skarmory/issues/41", assertions = ["incomplete-dynamic-import", "subclass-abstention", "known-loaded-subclass", "known-unloaded-subclass", "unrestricted-input-runtime"] }
 
 [[cases]]
 id = "test/test_dead_code_proof_regressions.py::test_custom_subclasses_method_is_not_builtin_discovery"
@@ -22525,10 +22514,9 @@ assertions = ["test/test_reachability_integration_qa.py:366"]
 prerequisites = ["test/test_reachability_integration_qa.py:22", "installed-sdk", "runtime-trace-disabled", "grep-verification-disabled"]
 provenance = "Pinned inline project generated by the original test at lines 343–366 using the unchanged file writer at lines 20–22."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "The installed SDK reports incomplete coverage for the unresolved receiver in gateway.py; the empty findings cannot prove the pinned uncertain-receiver assertion."
+reviewed_replacement = { reason = "An unrestricted public receiver can select either original module or outside behavior. The checked contract requires explicit incomplete coverage, possible-use abstentions, and two independently resolved source controls.", approval = "approved for Phase 0.3 issue #41", tracking_issue = "https://github.com/eddiethedean/skarmory/issues/41", assertions = ["incomplete-receiver-dispatch", "same-named-candidate-abstentions", "qualified-north-control", "qualified-south-control", "unrestricted-receiver-runtime"] }
 
 [[cases]]
 id = "test/test_reachability_integration_qa.py::test_unresolved_receiver_preserves_same_named_function_candidates[True]"
@@ -22539,10 +22527,9 @@ assertions = ["test/test_reachability_integration_qa.py:366"]
 prerequisites = ["test/test_reachability_integration_qa.py:22", "installed-sdk", "runtime-trace-disabled", "grep-verification"]
 provenance = "Pinned inline project generated by the original test at lines 343–366 using the unchanged file writer at lines 20–22."
 variants = ["linux-x86_64-cp311-python-sdk"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 omitted_assertions = []
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "The installed SDK reports incomplete coverage for the unresolved receiver in gateway.py; the empty findings cannot prove the pinned uncertain-receiver assertion."
+reviewed_replacement = { reason = "An unrestricted public receiver can select either original module or outside behavior. The checked contract requires explicit incomplete coverage, possible-use abstentions, and two independently resolved source controls.", approval = "approved for Phase 0.3 issue #41", tracking_issue = "https://github.com/eddiethedean/skarmory/issues/41", assertions = ["incomplete-receiver-dispatch", "same-named-candidate-abstentions", "qualified-north-control", "qualified-south-control", "unrestricted-receiver-runtime"] }
 
 [[cases]]
 id = "test/test_reachability_integration_qa.py::test_unused_import_does_not_share_its_function_grep_verdict"
