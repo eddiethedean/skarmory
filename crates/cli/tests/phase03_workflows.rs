@@ -78,6 +78,87 @@ fn names<'a>(report: &'a Value, section: &str) -> Vec<&'a str> {
 }
 
 #[test]
+fn a_metaclass_can_store_the_original_namespace_before_class_allocation() {
+    let worker = r"
+from external import register
+class Registry(type):
+    def __new__(mcls, name, bases, namespace):
+        register(namespace)
+        return super().__new__(mcls, name, bases, namespace)
+class PacketWorker(metaclass=Registry):
+    def advance_phase(self): return self.finish_phase()
+    def finish_phase(self): return self.advance_phase()
+worker = PacketWorker()
+";
+    let root = project(&[
+        ("worker.py", worker),
+        (
+            "external.py",
+            "records = []\ndef register(value): records.append(value)\n\
+             def unrelated(): return __debug__\n",
+        ),
+    ]);
+    let flags = ["--confidence", "0", "--no-trace", "--no-coverage"];
+    for grep in [false, true] {
+        let report = scan_with_grep(root.path(), &flags, 0, grep);
+        assert_eq!(report["coverage"]["status"], "complete", "{report}");
+        assert_eq!(
+            names(&report, "unused_functions"),
+            ["unrelated"],
+            "{report}"
+        );
+        let symbols = items(&report["dead_code_evidence"], "symbols");
+        for method in ["advance_phase", "finish_phase"] {
+            let qualified = format!("worker.PacketWorker.{method}");
+            let entry = symbols
+                .iter()
+                .find(|row| row["qualified_name"] == qualified)
+                .unwrap();
+            assert_eq!(
+                items(entry, "evidence"),
+                [json!({
+                    "kind": "registry_namespace_binding", "certainty": "possible"
+                })],
+                "{report}"
+            );
+        }
+    }
+
+    for altered in [
+        worker
+            .replace("bases, namespace)", "bases, register)")
+            .replace("register(namespace)", "register(register)"),
+        worker.replace(
+            "mcls, name, bases, namespace)\nclass",
+            "mcls, name, bases, {})\nclass",
+        ),
+    ] {
+        fs::write(root.path().join("worker.py"), altered).unwrap();
+        let report = scan(root.path(), &flags, 2);
+        assert!(
+            items(&report["coverage"], "issues")
+                .iter()
+                .any(|issue| issue["kind"] == "unresolved_metaclass"),
+            "{report}"
+        );
+    }
+
+    fs::write(root.path().join("worker.py"), worker).unwrap();
+    fs::write(
+        root.path().join("external.py"),
+        "records = []\ndef register(value): return value\n",
+    )
+    .unwrap();
+    let report = scan(root.path(), &flags, 2);
+    assert!(
+        items(&report["coverage"], "issues")
+            .iter()
+            .any(|issue| issue["kind"] == "unresolved_metaclass"),
+        "{report}"
+    );
+}
+
+#[test]
 fn typing_override_keeps_inherited_parameters_without_rooting_the_method() {
     let program = concat!(
         "from typing_extensions import override as local_override\n",

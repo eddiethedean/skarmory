@@ -18,6 +18,11 @@ pub(super) enum ClassCreation {
         metaclass: SymbolId,
         method: SymbolId,
     },
+    PublishNamespace {
+        metaclass: SymbolId,
+        constructor: SymbolId,
+        writer: SymbolId,
+    },
     Unknown,
 }
 
@@ -99,9 +104,12 @@ impl Graph<'_> {
         let creation = if scope == self.scopes[scope].file
             && !self.binding_depends_on_branch(id, END)
             && closed_namespace(definition)
-            && self.closed_class_prefix(scope, at)
         {
             self.source_class_creation(scope, definition, &ancestors, select_inherited)
+                .filter(|creation| {
+                    matches!(creation, ClassCreation::PublishNamespace { .. })
+                        || self.closed_class_prefix(scope, at)
+                })
                 .unwrap_or(ClassCreation::Unknown)
         } else {
             ClassCreation::Unknown
@@ -257,8 +265,80 @@ impl Graph<'_> {
                     replacement,
                 })
             }
+            [
+                Statement {
+                    kind: StatementKind::Evaluate(registration),
+                    ..
+                },
+                Statement {
+                    kind: StatementKind::Return(Some(result)),
+                    ..
+                },
+            ] if definition.metaclass.is_some()
+                && forwards_type_new(result, [class, name, bases, namespace])
+                && matches!(
+                    self.lexical_binding(scope, "super", at, true),
+                    LexicalBinding::Missing
+                )
+                && method
+                    .parameters
+                    .iter()
+                    .all(|parameter| parameter.text != "super") =>
+            {
+                let writer = self.metaclass_namespace_writer(
+                    scope,
+                    meta,
+                    definition,
+                    registration,
+                    [class, name, bases, namespace],
+                )?;
+                Some(ClassCreation::PublishNamespace {
+                    metaclass,
+                    constructor,
+                    writer,
+                })
+            }
             _ => None,
         }
+    }
+
+    fn metaclass_namespace_writer(
+        &self,
+        scope: ScopeId,
+        meta: &Definition,
+        definition: &Definition,
+        registration: &Expression,
+        parameters: [&Name; 4],
+    ) -> Option<SymbolId> {
+        let [load_writer, define_meta, define_class, allocate] = self.scopes[scope].body else {
+            return None;
+        };
+        let StatementKind::Import(import) = &load_writer.kind else {
+            return None;
+        };
+        let [_, _, _, namespace] = parameters;
+        if !matches!(&define_meta.kind, StatementKind::Define(candidate) if std::ptr::eq(candidate, meta))
+            || !matches!(&define_class.kind, StatementKind::Define(candidate) if std::ptr::eq(candidate, definition))
+            || !matches!(&allocate.kind, StatementKind::Assign { names, value: Some(value), annotation: None }
+                if matches!(names.as_slice(), [name] if !name.text.starts_with("__"))
+                    && matches!(&value.kind, ExpressionKind::Call { function, arguments, keywords }
+                        if named(function, &definition.name) && arguments.is_empty() && keywords.is_empty()))
+            || !matches!(&registration.kind, ExpressionKind::Call { function, arguments, keywords }
+                if named(function, &import.local) && keywords.is_empty()
+                    && matches!(arguments.as_slice(), [argument] if named(argument, namespace)))
+            || parameters
+                .iter()
+                .any(|parameter| parameter.text == import.local.text)
+            || meta.name.text == import.local.text
+            || definition.name.text == import.local.text
+            || !body_without_docstring(definition).iter().all(|statement| {
+                matches!(&statement.kind, StatementKind::Define(method)
+                    if closed_function(method) && !method.name.text.starts_with('_'))
+            })
+        {
+            return None;
+        }
+        self.namespace_registry_writer(scope, import)
     }
 
     fn closed_class_prefix(&self, scope: ScopeId, before: Location) -> bool {
@@ -317,11 +397,14 @@ impl Graph<'_> {
         let creation = self.metaclasses.get(&id)?;
         let site = (self.symbols[id].scope, self.symbols[id].name.at);
         if self.module_member_write("builtins", "type", site).is_some()
-            || matches!(creation, ClassCreation::Rewrite { .. })
-                && self
-                    .module_member_write("builtins", "super", site)
-                    .is_some()
+            || matches!(
+                creation,
+                ClassCreation::Rewrite { .. } | ClassCreation::PublishNamespace { .. }
+            ) && self
+                .module_member_write("builtins", "super", site)
+                .is_some()
             || matches!(creation, ClassCreation::PassiveSubclassLookup { metaclass, .. }
+                | ClassCreation::PublishNamespace { metaclass, .. }
                 if self.source_class_may_change(*metaclass, site)
                     || self.has_unmodeled_class_write(*metaclass))
         {
@@ -375,6 +458,39 @@ impl Graph<'_> {
 
     pub(super) fn apply_metaclass(&mut self, scope: ScopeId, class: SymbolId, at: Location) {
         match self.metaclass_creation(class) {
+            Some(ClassCreation::PublishNamespace {
+                constructor,
+                writer,
+                ..
+            }) => {
+                self.edge(scope, constructor, "metaclass_creation", "certain");
+                self.record_registry_store(scope, writer, at);
+                let Binding::Definition(_, namespace) = self.symbols[class].binding else {
+                    unreachable!("a metaclass creates a class");
+                };
+                let members: Vec<_> = self.scopes[namespace]
+                    .names
+                    .values()
+                    .filter_map(|ids| ids.last().copied())
+                    .filter(|&id| {
+                        matches!(self.symbols[id].binding, Binding::Definition(method, _)
+                        if method.kind == DefinitionKind::Function)
+                    })
+                    .collect();
+                for member in members {
+                    self.edge(
+                        scope,
+                        member,
+                        source_registry::NAMESPACE_BINDING,
+                        "possible",
+                    );
+                }
+                self.uncertain(
+                    scope,
+                    at,
+                    "a registered class namespace exposes its method declarations",
+                );
+            }
             Some(ClassCreation::Rewrite {
                 constructor,
                 replacement,

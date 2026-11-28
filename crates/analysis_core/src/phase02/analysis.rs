@@ -2810,6 +2810,7 @@ impl<'a> Graph<'a> {
                         }
                         metaclasses::ClassCreation::Unknown => return Value::Unknown,
                         metaclasses::ClassCreation::Rewrite { .. }
+                        | metaclasses::ClassCreation::PublishNamespace { .. }
                         | metaclasses::ClassCreation::PassiveSubclassLookup { .. } => {}
                     }
                 }
@@ -13055,6 +13056,7 @@ impl<'a> Graph<'a> {
                         | "code_reference"
                         | cog::OUTPUT
                         | "metaclass_creation"
+                        | source_registry::NAMESPACE_BINDING
                         | "generator_creation"
                         | "flask_factory_failed_call"
                         | "flask_initializer_failed_call"

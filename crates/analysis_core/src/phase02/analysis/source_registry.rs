@@ -4,6 +4,7 @@ use super::*;
 
 const STORE: &str = "registry_store";
 pub(super) const PUBLICATION: &str = "registry_publication";
+pub(super) const NAMESPACE_BINDING: &str = "registry_namespace_binding";
 
 // CPython 3.11 imports used when loading functools.partial. Pin the
 // accelerator as well as the fallback module's import roots.
@@ -216,8 +217,7 @@ impl<'a> Graph<'a> {
         at: Location,
         value: Value,
     ) {
-        self.direct.insert(writer);
-        self.invoke(scope, Invocation::ordinary(writer), STORE, "certain", at);
+        self.record_registry_store(scope, writer, at);
         self.uncertain(
             scope,
             at,
@@ -232,6 +232,37 @@ impl<'a> Graph<'a> {
                 kind: PUBLICATION,
                 value,
             });
+    }
+
+    pub(super) fn record_registry_store(&mut self, scope: ScopeId, writer: SymbolId, at: Location) {
+        self.direct.insert(writer);
+        self.invoke(scope, Invocation::ordinary(writer), STORE, "certain", at);
+    }
+
+    pub(super) fn namespace_registry_writer(
+        &self,
+        scope: ScopeId,
+        import: &Import,
+    ) -> Option<SymbolId> {
+        let project = self.discovery?;
+        if !self.full_phase03_sources
+            || import.level != 0
+            || import.wildcard_member
+            || import.local.text.starts_with("__")
+            || !self.files.iter().all(|file| {
+                !super::super::wildcards::cpython_initial_module(&file.module)
+                    && project.root_flat_module_unambiguous(&file.path, &file.module)
+            })
+        {
+            return None;
+        }
+        let &provider = self.modules.get(import.module.as_str())?;
+        if provider == scope {
+            return None;
+        }
+        let target = self.local(provider, import.member.as_deref()?, END)?;
+        let writer = self.source_registry_writer(target)?;
+        (writer.operation == ListOperation::Append).then_some(target)
     }
 
     fn closed_registry_caller(&mut self, writer: &Writer<'_>, call: CallArguments<'_>) -> bool {
