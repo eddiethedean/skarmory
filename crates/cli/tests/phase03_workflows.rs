@@ -1389,6 +1389,25 @@ fn bound_source_dispatch_uses_only_receivers_from_live_calls() {
     let root = project(&[("service.py", &dynamic)]);
     let report = scan(root.path(), &["--json", "--confidence", "0"], 2);
     assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+
+    let with_finalizer = concat!(
+        "def release(): pass\n",
+        "class Managed:\n",
+        "    def handle(self, payload): return payload\n",
+        "    def __del__(self): release()\n",
+        "class Processor:\n",
+        "    def dispatch(self, handler): return handler.handle('welcome')\n",
+        "processor = Processor()\n",
+        "processor.dispatch(Managed())\n",
+    );
+    let root = project(&[("service.py", with_finalizer)]);
+    let report = scan(root.path(), &["--json", "--confidence", "0"], 2);
+    assert!(
+        items(&report["coverage"], "issues")
+            .iter()
+            .any(|issue| issue["kind"] == "unresolved_call"),
+        "{report}"
+    );
 }
 
 #[test]
