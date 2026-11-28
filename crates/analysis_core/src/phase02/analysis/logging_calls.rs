@@ -177,10 +177,12 @@ impl Graph<'_> {
                         && import.module == "logging"
                         && matches!(import.member.as_deref(), None | Some("getLogger" | "info")))
                     || (import.level == 0
-                        && (matches!(import.module.as_str(), "json" | "os" | "time")
-                            && import.member.is_none()
-                            || import.module == "unittest"
-                                && import.member.as_deref() == Some("mock")))
+                        && match (import.module.as_str(), import.member.as_deref()) {
+                            ("os" | "time", None) => true,
+                            ("json", None) => self.unshadowed_json_imports(),
+                            ("unittest", Some("mock")) => self.unshadowed_mock_imports(),
+                            _ => false,
+                        })
                     || self
                         .import_module(self.scopes[symbol.scope].file, import)
                         .is_some_and(|module| self.modules.contains_key(module.as_str()))

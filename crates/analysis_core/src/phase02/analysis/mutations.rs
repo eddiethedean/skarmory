@@ -117,10 +117,9 @@ fn proof_provider_members() -> impl Iterator<Item = (&'static str, &'static [&'s
         ),
         ("typing.Protocol", &["__init_subclass__"]),
         ("time", &["time"]),
-        (
-            "unittest.mock",
-            &["patch", "MagicMock", "_patch", "_get_target"],
-        ),
+        ("time", mock_import_patch::MODULE_LOOKUP_MEMBERS),
+        ("os", mock_import_patch::MODULE_LOOKUP_MEMBERS),
+        ("json", mock_import_patch::MODULE_LOOKUP_MEMBERS),
         ("sys", &["platform", "stdout", "stderr", "_getframe"]),
         ("sys.stdout", &["write"]),
         ("sys.stderr", &["write"]),
@@ -149,6 +148,7 @@ fn proof_provider_members() -> impl Iterator<Item = (&'static str, &'static [&'s
     ];
     MODULE_MEMBERS
         .iter()
+        .chain(mock_import_patch::MOCK_PROVIDER_MEMBERS)
         .chain(local_stdlib::COOKIEJAR_MEMBERS)
         .chain(local_stdlib::PATH_JOIN_MEMBERS)
         .copied()

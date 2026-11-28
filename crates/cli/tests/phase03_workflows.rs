@@ -143,6 +143,101 @@ fn stdlib_clock_logging_and_mock_patch_keep_only_read_imports() {
 }
 
 #[test]
+fn stdlib_mock_patch_requires_a_completed_target_initializer() {
+    let app = concat!(
+        "from unittest import mock\nimport time\n",
+        "with mock.patch('pkg.target.os'):\n    assert time\n",
+    );
+    let run = |package, target, status| {
+        let root = project(&[
+            ("app.py", app),
+            ("pkg/__init__.py", package),
+            ("pkg/target.py", target),
+        ]);
+        scan(root.path(), &["--confidence", "0"], status)
+    };
+    let report = run("", "import os\ndef main(): return 1\nmain()\n", 0);
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    assert!(items(&report, "unused_imports").is_empty(), "{report}");
+
+    for (package, target) in [
+        ("", "raise RuntimeError('unavailable')\nimport os\n"),
+        ("", "import os\nraise RuntimeError('unavailable')\n"),
+        ("raise RuntimeError('unavailable')\n", "import os\n"),
+    ] {
+        let report = run(package, target, 2);
+        assert!(
+            items(&report, "analysis_errors")
+                .iter()
+                .any(|issue| { issue["kind"] == "unresolved_context_manager" }),
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn stdlib_mock_patch_rejects_replaced_module_lookup() {
+    let app = concat!(
+        "from unittest import mock\nimport json\nimport time\n",
+        "def observe(name):\n    print(name)\n    raise AttributeError(name)\n",
+        "setattr(json, '__getattr__', observe)\n",
+        "with mock.patch('target.json'):\n    assert time\n",
+    );
+    let root = project(&[("app.py", app), ("target.py", "import json\n")]);
+    let report = scan(root.path(), &["--confidence", "0"], 2);
+    assert!(
+        items(&report, "analysis_errors")
+            .iter()
+            .any(|issue| { issue["kind"] == "unresolved_context_manager" }),
+        "{report}"
+    );
+}
+
+#[test]
+fn stdlib_logging_and_mock_patch_reject_shadowed_import_dependencies() {
+    let mock =
+        "from unittest import mock\nimport time\nwith mock.patch('target.os'):\n    assert time\n";
+    let resolver = "import target\ndef resolve_name(name): return target\n";
+    let root = project(&[
+        ("app.py", mock),
+        ("target.py", "import os\n"),
+        ("pkgutil.py", resolver),
+    ]);
+    for selection in [
+        vec!["--confidence", "0"],
+        vec!["--confidence", "0", "--exclude", "pkgutil.py"],
+    ] {
+        let report = scan(root.path(), &selection, 2);
+        assert!(
+            items(&report, "analysis_errors")
+                .iter()
+                .any(|issue| { issue["kind"] == "unresolved_context_manager" }),
+            "{report}"
+        );
+    }
+
+    let root = project(&[
+        (
+            "app.py",
+            "import json\nimport logging\nlogging.info('ready')\n",
+        ),
+        ("_json.py", "def make_scanner(context): return str\n"),
+    ]);
+    for selection in [
+        vec!["--confidence", "0"],
+        vec!["--confidence", "0", "--exclude", "_json.py"],
+    ] {
+        let report = scan(root.path(), &selection, 2);
+        assert!(
+            items(&report, "analysis_errors").iter().any(|issue| {
+                issue["message"] == "logging call may depend on a configured or replaced provider"
+            }),
+            "{report}"
+        );
+    }
+}
+
+#[test]
 fn phase03_configured_entrypoints_match_methods_and_short_qualified_names() {
     let root = project(&[
         (

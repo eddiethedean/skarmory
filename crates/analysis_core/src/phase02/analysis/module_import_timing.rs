@@ -774,7 +774,7 @@ fn definition_index<'a>(
     })
 }
 
-fn passive_module_statement(statement: &Statement) -> bool {
+pub(super) fn passive_module_statement(statement: &Statement) -> bool {
     match &statement.kind {
         StatementKind::Define(definition) => closures::passive_definition(definition),
         StatementKind::Evaluate(value) => closures::inert_default(value),
@@ -782,7 +782,7 @@ fn passive_module_statement(statement: &Statement) -> bool {
     }
 }
 
-fn quiet_initializer_return(definition: &Definition) -> bool {
+pub(super) fn quiet_initializer_return(definition: &Definition) -> bool {
     match body_without_docstring(definition) {
         []
         | [
