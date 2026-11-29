@@ -212,7 +212,7 @@ def qualification_report(case, path, options, report, scan=None):
 
     if key.startswith(REGISTRY_SDK_PREFIX):
         verify_sdk_registry(key, target, options, report, scan)
-    if DISPATCH_PROOF in case["prerequisites"]:
+    if DISPATCH_PROOF in case.get("prerequisites", ()):
         verify_dispatch(case, target, options, report, scan)
     if key in TYPE_SDK_CASES:
         if report["selected_paths"] != ["app.py", "routes.py"]:

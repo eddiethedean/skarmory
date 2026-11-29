@@ -835,6 +835,19 @@ struct RegistrySyntaxVisitor<'a>(&'a Lines, RegistrySyntax);
 
 impl<'ast> Visitor<'ast> for RegistrySyntaxVisitor<'_> {
     fn visit_stmt(&mut self, statement: &'ast Stmt) {
+        if let Stmt::ImportFrom(node) = statement
+            && node.level == 0
+            && node
+                .module
+                .as_ref()
+                .is_some_and(|name| name.as_str() == "builtins")
+            && node
+                .names
+                .iter()
+                .any(|alias| matches!(alias.name.as_str(), "getattr" | "globals"))
+        {
+            self.1.source_dispatch = true;
+        }
         if let Stmt::AnnAssign(node) = statement
             && matches!(node.value.as_deref(), Some(Expr::Dict(_)))
             && builtin_table_annotation(&node.annotation, 0)

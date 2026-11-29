@@ -16,6 +16,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from phase03_wildcards import SOURCE as WILDCARD_SOURCE
+from phase03_dispatch_engine import (
+    ENGINE_CASES as DISPATCH_ENGINE_CASES, ENGINE_PROOF as DISPATCH_ENGINE_PROOF,
+    ENGINE_TEST as DISPATCH_ENGINE_TEST, FINITE_SOURCE as DISPATCH_SOURCE, replay_dispatch_engine,
+)
 from phase03_registry import (
     ENGINE_CASES as REGISTRY_CASES, ENGINE_PROOF as REGISTRY_PROOF,
     ENGINE_TEST as REGISTRY_TEST, PINNED_INPUTS as REGISTRY_INPUTS,
@@ -194,7 +198,7 @@ WILDCARD_FACTORY_CASES = {
 TRACED_ENGINE_CASES = {
     *INCLUDE_CASES, *TRUTH_CASES, *EXTERNAL_CASES, *LAZY_CASES, *DEPRECATION_CASES,
     BUDGET_CASE, CLICK_CASE, ENTRYPOINT_CASE, WILDCARD_INDEX_CASE, *WILDCARD_FACTORY_CASES,
-    *REGISTRY_CASES, *TYPE_ENGINE_CASES,
+    *REGISTRY_CASES, *TYPE_ENGINE_CASES, *DISPATCH_ENGINE_CASES,
 }
 ENGINE_CASES = {CASE, IMPORT_ROOT_CASE, *TRACED_ENGINE_CASES, *EXCEPTION_CONTROLS}
 ROOT = Path(__file__).resolve().parents[2]
@@ -1053,6 +1057,9 @@ def engine_case(args, key, case, env, trace=None):
     elif key in TYPE_ENGINE_CASES:
         source_file, _, _, assertions, inputs = TYPE_ENGINE_CASES[key]
         prerequisites, test = [inputs, TYPE_PROOF], REGISTRY_TEST
+    elif key in DISPATCH_ENGINE_CASES:
+        _, _, assertions = DISPATCH_ENGINE_CASES[key]
+        source_file, prerequisites, test = DISPATCH_SOURCE, [DISPATCH_ENGINE_PROOF], DISPATCH_ENGINE_TEST
     elif key in EXCEPTION_CONTROLS:
         source_file, _, test, assertions, prerequisites = EXCEPTION_CONTROLS[key]
     else:
@@ -1095,6 +1102,8 @@ def engine_case(args, key, case, env, trace=None):
             outcome, fixtures, details = replay_registry(key, source, fixture, argv, env, trace)
         elif key in TYPE_ENGINE_CASES:
             outcome, fixtures, details = replay_type_engine(key, source, fixture, argv, env, trace)
+        elif key in DISPATCH_ENGINE_CASES:
+            outcome, fixtures, details = replay_dispatch_engine(key, source, fixture, argv, env, trace)
         elif key in EXCEPTION_CONTROLS:
             outcome, fixtures, details = replay_exception_control(
                 key, source, fixture, argv, env, "reviewed_replacement" in case,

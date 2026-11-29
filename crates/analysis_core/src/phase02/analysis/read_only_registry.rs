@@ -336,8 +336,9 @@ fn pinned_nested_registry_targets() {
     };
     let expected = audited_scan(&options);
     let files = expected["selected_paths"].as_array().unwrap().len();
+    let extracted = expected["coverage"]["extracted_files"].as_u64().unwrap() as usize;
     let cache = tempfile::tempdir().unwrap();
-    for (workers, hits) in [(1, 0), (4, files)] {
+    for (workers, hits) in [(1, 0), (4, extracted)] {
         let mut cached = audited_scan(&Options {
             cache_dir: Some(cache.path().into()),
             workers,

@@ -317,7 +317,7 @@ impl<'a> Graph<'a> {
         }
         // Multiple entry modules may be inspected in any order when their
         // initialization can only affect their own namespaces.
-        let independent_initializers = (0..self.files.len())
+        let initializers = (0..self.files.len())
             .filter(|&file| {
                 self.scopes[file]
                     .body
@@ -325,8 +325,11 @@ impl<'a> Graph<'a> {
                     .any(|statement| !passive_initializer(statement))
             })
             .take(2)
-            .count()
-            > 1;
+            .count();
+        if !registry_syntax && initializers == 0 {
+            return false;
+        }
+        let independent_initializers = initializers > 1;
         if independent_initializers && !packages.is_empty() {
             return false;
         }
@@ -575,8 +578,18 @@ fn passive_initializer(statement: &Statement) -> bool {
                     || !definition.has_class_keywords()
                         && definition.bases.iter().all(passive_value)
                         && body_without_docstring(definition).iter().all(|stmt| {
-                            matches!(stmt.kind, StatementKind::Define(_))
-                                && passive_initializer(stmt)
+                            matches!(
+                                stmt.kind,
+                                StatementKind::Define(_)
+                                    | StatementKind::Assign {
+                                        annotation: None,
+                                        value: Some(Expression {
+                                            kind: ExpressionKind::Dictionary(_),
+                                            ..
+                                        }),
+                                        ..
+                                    }
+                            ) && passive_initializer(stmt)
                         }))
         }
         StatementKind::Assign {

@@ -279,6 +279,10 @@ replays the original assertions for the mapped SDK variants. Its finite
 dispatch ports verify the native caller and target declarations, including
 same-name controls in other classes and modules. The ports verify identical
 reports on uncached, cold single-worker, and warm multi-worker scans.
+The engine ports replay the frozen dispatch admission checks and verify that
+dormant or unsupported lookups skip the finite execution walk. For inherited
+custom attribute hooks, they compare the frozen fixture against an ordinary
+receiver and verify the presence or absence of the exact native call edges.
 
 The native model follows literal and computed attribute names on bounded
 source receivers, selected global namespace entries, and class-owned lookup

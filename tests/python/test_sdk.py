@@ -642,9 +642,15 @@ class SdkTests(unittest.TestCase):
             options = dict(profile="skylos-0.3", conf=0, grep_verify=True, gate=True, require_complete=True)
             full = json.loads(skylos.analyze(project, **options))
             self.assertEqual(full["gate"]["exit_code"], 0)
-            self.assertEqual(full["analysis_summary"]["grep_verify"]["rescued_count"], 1)
+            self.assertEqual(full["analysis_summary"]["grep_verify"]["rescued_count"], 0)
+            dispatch = next(row for row in full["definitions"].values() if row["name"] == "worker.run")
+            self.assertEqual(dispatch["dispatch_callers"], [
+                {"file": "app.py", "line": 1, "name": None, "kind": "finite_dispatch_call"},
+            ])
             empty = json.loads(skylos.analyze(project, changed_files=[], **options))
             self.assertEqual(empty["coverage"], full["coverage"])
+            self.assertEqual(empty["dead_code_evidence"], full["dead_code_evidence"])
+            self.assertEqual(empty["definitions"], full["definitions"])
             self.assertEqual(empty["gate"]["exit_code"], 0)
             self.assertEqual(empty["report_scope"], "changed_files")
             self.assertEqual(empty["unused_functions"], [])
