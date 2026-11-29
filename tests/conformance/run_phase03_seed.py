@@ -67,7 +67,11 @@ from phase03_fastapi import (
     verify_wheels,
 )
 from phase03_framework_corpus import MANIFEST as CORPUS_SOURCE
-from phase03_framework_corpus import CLASS_CORPUS, class_corpus_evidence, corpus_assertions, framework_cases, score_corpus
+from phase03_framework_corpus import (
+    CLASS_CORPUS, FORWARD_TYPE_CORPUS, class_corpus_evidence, corpus_assertions,
+    forward_type_corpus_evidence, framework_cases, score_corpus,
+)
+from phase03_registry import verify_cache_and_workers
 from phase03_qualification_benchmarks import (
     MANIFEST_CASES, MIXED_REGISTRY_CASES, TYPE_WRAPPER_CASES, WRAPPER_CASES, BenchmarkWrapper,
     TypeRegistryWrapper, run_manifest_cases,
@@ -645,6 +649,7 @@ def run_framework_corpus_cases(args, cases):
             raise ValueError(f"{key}: inventory changes the original framework corpus assertions")
         fixtures = {name: args.upstream / name for name in case["fixtures"]}
         fixture_hashes = {name: sha256(path) for name, path in fixtures.items()}
+        fixture_root = (manifest.parent / originals[case_id]["path"]).resolve()
         scanned = 0
         class_binding_proved = False
         review = case.get("runtime_review")
@@ -657,11 +662,26 @@ def run_framework_corpus_cases(args, cases):
                 return json.loads(scan_candidate(args.sdk_python, scope, options))
 
             report = read(path)
-            if case_id in CLASS_CORPUS:
+            if case_id in CLASS_CORPUS or case_id == FORWARD_TYPE_CORPUS:
                 scope = Path(path).resolve()
-                class_binding_proved = list(fixtures.values()) == [scope] and class_corpus_evidence(
-                    case_id, scope, report,
-                )
+                if case_id in CLASS_CORPUS:
+                    class_binding_proved = (
+                        list(fixtures.values()) == [fixture_root] and scope.name == fixture_root.name
+                        and scope.is_file() and sha256(scope) == next(iter(fixture_hashes.values()))
+                        and class_corpus_evidence(case_id, scope, report)
+                    )
+                else:
+                    expected_paths = {file.relative_to(fixture_root).as_posix(): fixture_hashes[name]
+                                      for name, file in fixtures.items()}
+                    class_binding_proved = (
+                        set(report["selected_paths"]) == expected_paths.keys()
+                        and all(sha256(scope / file) == digest for file, digest in expected_paths.items())
+                        and forward_type_corpus_evidence(report)
+                    )
+                if class_binding_proved:
+                    verify_cache_and_workers(scope, options, report, lambda target, replay_options: json.loads(
+                        scan_candidate(args.sdk_python, target, replay_options)
+                    ))
             if review:
                 runtime_results.append(observe_review(report, path, review["assertions"], read))
             return report

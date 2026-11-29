@@ -14,6 +14,12 @@ pub(super) enum ClassCreation {
         member: String,
         replacement: SymbolId,
     },
+    ScalarRewrite {
+        metaclass: SymbolId,
+        constructor: SymbolId,
+        member: String,
+        replacement: Value,
+    },
     PassiveSubclassLookup {
         metaclass: SymbolId,
         method: SymbolId,
@@ -101,19 +107,23 @@ impl Graph<'_> {
             return;
         }
 
-        let creation = if scope == self.scopes[scope].file
-            && !self.binding_depends_on_branch(id, END)
-            && closed_namespace(definition)
-        {
-            self.source_class_creation(scope, definition, &ancestors, select_inherited)
-                .filter(|creation| {
-                    matches!(creation, ClassCreation::PublishNamespace { .. })
-                        || self.closed_class_prefix(scope, at)
-                })
-                .unwrap_or(ClassCreation::Unknown)
-        } else {
-            ClassCreation::Unknown
-        };
+        let creation =
+            if scope == self.scopes[scope].file && !self.binding_depends_on_branch(id, END) {
+                self.source_class_creation(scope, definition, &ancestors, select_inherited)
+                    .filter(|creation| {
+                        if let ClassCreation::ScalarRewrite { member, .. } = creation {
+                            closed_namespace_with_overwrite(definition, Some(member))
+                                && self.closed_class_prefix(scope, at, true)
+                        } else {
+                            closed_namespace(definition)
+                                && (matches!(creation, ClassCreation::PublishNamespace { .. })
+                                    || self.closed_class_prefix(scope, at, false))
+                        }
+                    })
+                    .unwrap_or(ClassCreation::Unknown)
+            } else {
+                ClassCreation::Unknown
+            };
         self.metaclasses.insert(id, creation);
     }
 
@@ -150,7 +160,8 @@ impl Graph<'_> {
                 return None;
             }
             match inherited? {
-                ClassCreation::Rewrite { metaclass, .. } => metaclass,
+                ClassCreation::Rewrite { metaclass, .. }
+                | ClassCreation::ScalarRewrite { metaclass, .. } => metaclass,
                 passive @ ClassCreation::PassiveSubclassLookup { .. } => return Some(passive),
                 _ => return None,
             }
@@ -249,6 +260,21 @@ impl Graph<'_> {
                 )
                 && method.parameters.iter().all(|param| param.text != "super") =>
             {
+                let scalar = match &value.kind {
+                    ExpressionKind::None => Some(Value::None),
+                    ExpressionKind::Bool(value) => Some(Value::Bool(*value)),
+                    ExpressionKind::Text(value) => Some(Value::Text(value.clone())),
+                    ExpressionKind::Scalar(_) => Some(Value::Scalar),
+                    _ => None,
+                };
+                if let Some(replacement) = scalar {
+                    return Some(ClassCreation::ScalarRewrite {
+                        metaclass,
+                        constructor,
+                        member: member.clone(),
+                        replacement,
+                    });
+                }
                 let ExpressionKind::Name(value) = &value.kind else {
                     return None;
                 };
@@ -341,7 +367,12 @@ impl Graph<'_> {
         self.namespace_registry_writer(scope, import)
     }
 
-    fn closed_class_prefix(&self, scope: ScopeId, before: Location) -> bool {
+    fn closed_class_prefix(
+        &self,
+        scope: ScopeId,
+        before: Location,
+        allow_literal_defaults: bool,
+    ) -> bool {
         // A preceding declaration must be unable to mutate the module
         // namespace or replace the built-in metaclass machinery.
         !self.scopes[scope].open_wildcard
@@ -375,7 +406,15 @@ impl Graph<'_> {
                                         !matches!(creation, ClassCreation::Unknown)
                                     }))
                     }
-                    StatementKind::Define(definition) => closed_function(definition),
+                    StatementKind::Define(definition) => {
+                        closed_function(definition)
+                            || allow_literal_defaults
+                                && definition.kind == DefinitionKind::Function
+                                && definition.decorators.is_empty()
+                                && definition.annotations.is_empty()
+                                && definition.default_binding.is_none()
+                                && definition.defaults.iter().all(closures::inert_default)
+                    }
                     _ => false,
                 })
     }
@@ -399,11 +438,14 @@ impl Graph<'_> {
         if self.module_member_write("builtins", "type", site).is_some()
             || matches!(
                 creation,
-                ClassCreation::Rewrite { .. } | ClassCreation::PublishNamespace { .. }
+                ClassCreation::Rewrite { .. }
+                    | ClassCreation::ScalarRewrite { .. }
+                    | ClassCreation::PublishNamespace { .. }
             ) && self
                 .module_member_write("builtins", "super", site)
                 .is_some()
             || matches!(creation, ClassCreation::PassiveSubclassLookup { metaclass, .. }
+                | ClassCreation::ScalarRewrite { metaclass, .. }
                 | ClassCreation::PublishNamespace { metaclass, .. }
                 if self.source_class_may_change(*metaclass, site)
                     || self.has_unmodeled_class_write(*metaclass))
@@ -411,6 +453,18 @@ impl Graph<'_> {
             return Some(ClassCreation::Unknown);
         }
         Some(creation.clone())
+    }
+
+    pub(super) fn metaclass_scalar_member(&self, class: SymbolId, name: &str) -> Option<Value> {
+        let ClassCreation::ScalarRewrite {
+            member,
+            replacement,
+            ..
+        } = self.metaclass_creation(class)?
+        else {
+            return None;
+        };
+        (member == name).then_some(replacement)
     }
 
     pub(super) fn metaclass_member(&self, class: SymbolId, name: &str) -> Option<SymbolId> {
@@ -515,6 +569,9 @@ impl Graph<'_> {
                 "unresolved_metaclass",
                 "class creation depends on a metaclass outside the bounded model",
             ),
+            Some(ClassCreation::ScalarRewrite { constructor, .. }) => {
+                self.edge(scope, constructor, "metaclass_creation", "certain");
+            }
             Some(ClassCreation::PassiveSubclassLookup { .. }) | None => {}
         }
     }
@@ -528,6 +585,10 @@ fn closed_function(definition: &Definition) -> bool {
 }
 
 fn closed_namespace(definition: &Definition) -> bool {
+    closed_namespace_with_overwrite(definition, None)
+}
+
+fn closed_namespace_with_overwrite(definition: &Definition, overwrite: Option<&str>) -> bool {
     definition.decorators.is_empty()
         && definition.table_keyword.is_none()
         && body_without_docstring(definition)
@@ -540,13 +601,16 @@ fn closed_namespace(definition: &Definition) -> bool {
                     annotation: None,
                 } => {
                     names.iter().all(|name| !name.text.starts_with("__"))
-                        && matches!(
-                            value.kind,
-                            ExpressionKind::Text(_)
-                                | ExpressionKind::Bool(_)
-                                | ExpressionKind::None
-                                | ExpressionKind::Scalar(_)
-                        )
+                        && (names
+                            .iter()
+                            .all(|name| overwrite == Some(name.text.as_str()))
+                            || matches!(
+                                value.kind,
+                                ExpressionKind::Text(_)
+                                    | ExpressionKind::Bool(_)
+                                    | ExpressionKind::None
+                                    | ExpressionKind::Scalar(_)
+                            ))
                 }
                 _ => false,
             })

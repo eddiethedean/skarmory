@@ -217,6 +217,13 @@ def verify_class_binding_evidence(case, report):
             and row.get("declaration") == "typing_protocol_field" for row in definitions
         ):
             raise ValueError("A non-attribute binding gained a native typing protocol field contract")
+    elif case["source"] == _PROPERTY_SOURCE and "test_source_owned_base_class_hooks" in case["id"]:
+        metaclass = "class Meta(type)" in case["id"]
+        name = "app.Meta.__new__" if metaclass else "app.Base.__init_subclass__"
+        kind = "metaclass_creation" if metaclass else "subclass_hook"
+        if not any(row["qualified_name"] == name and {"kind": kind, "certainty": "certain"} in row["evidence"]
+                   for row in evidence):
+            raise ValueError("The source-owned class creation hook did not execute")
 
 
 def _exact_coverage(target, report, *, require_complete=True):
@@ -295,6 +302,8 @@ def qualification_report(case, path, options, report, scan=None):
     if key.startswith(_HOOK_CASES) or case["source"] == _PROPERTY_SOURCE:
         if key.startswith(_HOOK_CASES):
             verify_constructor_evidence(key, report)
+        else:
+            verify_class_binding_evidence(case, report)
         verify_cache_and_workers(target, options, report, scan)
     if case["source"] in {_CTYPES_SOURCE, _FUTURE_SOURCE, _TYPING_SOURCE}:
         verify_class_binding_evidence(case, report)

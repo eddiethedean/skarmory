@@ -34,7 +34,174 @@ struct AliasedMethodStore<'a> {
     method: &'a str,
 }
 
+#[derive(Default)]
+pub(super) struct SubclassStores {
+    fields: BTreeMap<SymbolId, (String, Value)>,
+    hooks: BTreeMap<SymbolId, Location>,
+    unresolved: Vec<(ScopeId, SymbolId, Location)>,
+}
+
+impl SubclassStores {
+    pub(super) fn member(&self, class: SymbolId, name: &str) -> Option<Value> {
+        let (member, value) = self.fields.get(&class)?;
+        (member == name).then(|| value.clone())
+    }
+}
+
 impl<'a> Graph<'a> {
+    pub(super) fn record_subclass_store(
+        &mut self,
+        scope: ScopeId,
+        class: &Definition,
+        hook: SymbolId,
+        at: Location,
+    ) {
+        let Binding::Definition(method, method_scope) = self.symbols[hook].binding else {
+            return;
+        };
+        let [
+            Statement {
+                kind:
+                    StatementKind::WriteAttribute {
+                        receiver,
+                        member,
+                        value: Some(value),
+                    },
+                at: store,
+            },
+        ] = body_without_docstring(method)
+        else {
+            return;
+        };
+        if !plain_method(method, 1)
+            || member.starts_with('_')
+            || !matches!(&receiver.kind, ExpressionKind::Name(receiver) if receiver == &method.parameters[0].text)
+            || !matches!(
+                value.kind,
+                ExpressionKind::None
+                    | ExpressionKind::Bool(_)
+                    | ExpressionKind::Text(_)
+                    | ExpressionKind::Scalar(_)
+            )
+        {
+            return;
+        }
+        let Some(&class) = self
+            .by_location
+            .get(&(scope, class.name.at.line, class.name.at.column))
+        else {
+            return;
+        };
+        let (owners, closed) = self.class_lineage(class);
+        if !closed
+            || owners.iter().any(|&body| {
+                self.scopes[body].owner.is_none_or(|owner| {
+                    self.metaclass_creation(owner).is_some()
+                        || !matches!(self.symbols[owner].binding, Binding::Definition(definition, _)
+                        if definition.decorators.is_empty() && !definition.has_class_keywords())
+                })
+            })
+        {
+            self.subclass_stores.unresolved.push((scope, hook, at));
+            return;
+        }
+        let value = self.probe_identity(method_scope, value, *store);
+        self.subclass_stores.hooks.insert(hook, *store);
+        self.subclass_stores
+            .fields
+            .insert(class, (member.clone(), value));
+    }
+
+    pub(super) fn modeled_subclass_store(&self, scope: ScopeId) -> bool {
+        self.scopes[scope]
+            .owner
+            .is_some_and(|hook| self.subclass_stores.hooks.contains_key(&hook))
+    }
+
+    pub(super) fn report_unmodeled_subclass_stores(&mut self, reach: &Reachability) {
+        let unresolved = std::mem::take(&mut self.subclass_stores.unresolved);
+        for (scope, hook, at) in unresolved {
+            if reach.scopes.contains(&scope) && self.subclass_stores.hooks.contains_key(&hook) {
+                self.scope_issue(
+                    scope,
+                    at,
+                    "unresolved_attribute_write",
+                    "subclass hook writes through an unresolved class receiver",
+                );
+            }
+        }
+        let hooks = std::mem::take(&mut self.subclass_stores.hooks);
+        for (hook, at) in hooks {
+            if reach
+                .evidence
+                .range((hook, "", "")..)
+                .take_while(|(id, _, _)| *id == hook)
+                .any(|(_, kind, _)| !matches!(*kind, "subclass_hook" | "type_reference"))
+                && let Binding::Definition(_, scope) = self.symbols[hook].binding
+            {
+                self.scope_issue(
+                    scope,
+                    at,
+                    "unresolved_attribute_write",
+                    "a direct subclass hook call can write through a different receiver",
+                );
+            }
+        }
+    }
+
+    pub(super) fn plain_first_instance_field_store(
+        &mut self,
+        scope: ScopeId,
+        statement: &Statement,
+    ) -> bool {
+        let StatementKind::WriteAttribute {
+            receiver,
+            member,
+            value: Some(value),
+        } = &statement.kind
+        else {
+            return false;
+        };
+        if scope != self.scopes[scope].file
+            || member.starts_with('_')
+            || !matches!(
+                value.kind,
+                ExpressionKind::None
+                    | ExpressionKind::Bool(_)
+                    | ExpressionKind::Text(_)
+                    | ExpressionKind::Scalar(_)
+            )
+        {
+            return false;
+        }
+        let ExpressionKind::Name(receiver) = &receiver.kind else {
+            return false;
+        };
+        let Some(binding) = self.local(scope, receiver, statement.at) else {
+            return false;
+        };
+        let Binding::Variable(Some(initializer), before) = self.symbols[binding].binding else {
+            return false;
+        };
+        if self.binding_depends_on_branch(binding, statement.at) {
+            return false;
+        }
+        let Some(class) = self.plain_provider_constructor(scope, initializer, before) else {
+            return false;
+        };
+        let access = (
+            scope,
+            Location {
+                line: statement.at.line,
+                column: statement.at.column.saturating_sub(1),
+            },
+        );
+        matches!(self.symbols[class].binding, Binding::Definition(definition, _)
+            if body_without_docstring(definition).is_empty() && definition.bases.is_empty())
+            && !self.source_class_may_change(class, access)
+            && !self.source_instance_member_may_change(class, member, access)
+    }
+
     fn aliased_method_store(&self, class: SymbolId) -> Option<AliasedMethodStore<'a>> {
         let definition = self.fresh_field_class(class)?;
         let Binding::Definition(_, class_scope) = self.symbols[class].binding else {

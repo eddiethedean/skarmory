@@ -47,6 +47,7 @@ CLASS_CORPUS = {
     "python-protocol-implementation": {("Runner", "typing_protocol")},
     "typing-protocol-attributes": {("Repo", "typing_protocol"), ("Repo.table_name", "typing_protocol_field")},
 }
+FORWARD_TYPE_CORPUS = "python-string-forward-references"
 
 
 def class_corpus_evidence(case, fixture, report):
@@ -63,6 +64,27 @@ def class_corpus_evidence(case, fixture, report):
         and report["analysis_summary"]["grep_verify"]["enabled"] is True
         and report["confidence_threshold"] == 0
         and definitions == expected
+    )
+
+
+def forward_type_corpus_evidence(report):
+    names = {"CastTarget", "ExtraData", "HistoryData", "RadioData", "StandardData"}
+    declarations = {
+        (row["name"], row["file"], row["line"])
+        for row in report["definitions"].values()
+        if row.get("declaration") == "typed_dictionary"
+        and row["name"].rsplit(".", 1)[-1] in names
+    }
+    references = {
+        (row["qualified_name"], row["file"], row["line"])
+        for row in report["dead_code_evidence"]["symbols"]
+        if row["file"] == "shapes/types.py"
+        and {"kind": "type_reference", "certainty": "certain"} in row["evidence"]
+    }
+    return (
+        len(references) == len(names) and references == declarations
+        and report["analysis_summary"]["grep_verify"]["enabled"] is True
+        and report["confidence_threshold"] == 0
     )
 
 
@@ -123,6 +145,7 @@ def framework_cases(manifest):
         for case in manifest["cases"]
         if case["id"].startswith(FRAMEWORK_PREFIXES)
         or case["id"] in OTHER_FRAMEWORK_CASES or case["id"] in CLASS_CORPUS
+        or case["id"] == FORWARD_TYPE_CORPUS
     }
 
 

@@ -53,6 +53,7 @@ struct ParameterProofWrite {
 enum SourceReceiver {
     Class(SymbolId),
     Instance(SymbolId),
+    Function(SymbolId),
 }
 
 struct SourceWrite {
@@ -67,6 +68,7 @@ pub(super) struct Mutations {
     modules: BTreeMap<String, Vec<Write>>,
     command_namespaces: BTreeSet<ScopeId>,
     module_globals: BTreeMap<ScopeId, BTreeMap<String, Vec<Write>>>,
+    property_global_writers: BTreeMap<ScopeId, (Location, Value)>,
     flask_global_setters: BTreeSet<ScopeId>,
     command_code: BTreeMap<SymbolId, Vec<Write>>,
     django_command_installers: BTreeSet<(ScopeId, [usize; 2])>,
@@ -101,6 +103,8 @@ fn proof_provider_members() -> impl Iterator<Item = (&'static str, &'static [&'s
         ("abc.ABC", &["__init_subclass__"]),
         ("enum", &["Enum", "EnumMeta", "EnumType"]),
         ("functools", &["cached_property"]),
+        ("unittest.mock", &["patch", "_patch", "_get_target"]),
+        ("unittest.mock._patch", &["start", "__enter__"]),
         (
             "ctypes",
             &[
@@ -131,6 +135,14 @@ fn proof_provider_members() -> impl Iterator<Item = (&'static str, &'static [&'s
                 "cast",
                 "Any",
                 "TypeVar",
+                "ForwardRef",
+                "Union",
+                "_UnionGenericAlias",
+                "_type_check",
+                "_type_convert",
+                "TypedDict",
+                "_TypedDictMeta",
+                "_is_dunder",
                 "_caller",
                 "sys",
                 "Generic",
@@ -289,6 +301,18 @@ impl<'a> Graph<'a> {
                     None,
                     false,
                 ),
+                StatementKind::WriteModuleEntry { mapping, value, .. } => {
+                    self.index_function_namespace_write(scope, statement.at, mapping);
+                    if let Some(value) = value
+                        && self.property_namespace_store(scope, statement)
+                            == Some(source_properties::PropertyNamespace::ModuleGlobals)
+                    {
+                        let replacement = self.probe_identity(scope, value, statement.at);
+                        self.mutations
+                            .property_global_writers
+                            .insert(scope, (statement.at, replacement));
+                    }
+                }
                 StatementKind::Evaluate(expression) => {
                     self.index_deferred_attribute_call(scope, statement.at, expression, false);
                 }
@@ -1082,6 +1106,8 @@ impl<'a> Graph<'a> {
                     let replacement = self.probe_identity(file, value, at);
                     self.index_module_global_value(file, at, name, replacement, conditional);
                 }
+                StatementKind::WriteModuleEntry { mapping, .. }
+                    if self.index_function_namespace_write(file, at, mapping) => {}
                 StatementKind::WriteModuleEntry {
                     mapping,
                     module: name,
@@ -1190,6 +1216,8 @@ impl<'a> Graph<'a> {
                 }
                 StatementKind::Evaluate(expression)
                     if !conditional && self.index_wildcard_patch_call(file, at, expression) => {}
+                StatementKind::Evaluate(expression)
+                    if !conditional && self.index_property_mock_start(file, at, expression) => {}
                 StatementKind::Evaluate(expression)
                     if track_framework_escapes
                         && (self.index_flask_login_mock_start(
@@ -1532,10 +1560,20 @@ impl<'a> Graph<'a> {
             && value.is_some_and(subclass_discovery::empty_list_lambda);
         let replaces_property = matches!(&receiver, ReceiverKey::Class(class)
             if self.symbols[*class].scope == file && self.property_descriptor_slot(*class, member));
+        let replaces_property_factory = value.is_some_and(|value| {
+            matches!(
+                value.kind,
+                ExpressionKind::ConstantLambda | ExpressionKind::NullaryConstantLambda
+            )
+        }) && matches!(&receiver, ReceiverKey::Module(module)
+        if self.modules.get(module.as_str()).copied().is_some_and(|owner| {
+            self.property_factory_slot(owner, member)
+        }));
         if !changes_lazy_lookup
             && !changes_truth_hook
             && !replaces_subclass_lookup
             && !replaces_property
+            && !replaces_property_factory
             && !self.modeled_mutation_member(&receiver, member)
         {
             if let ReceiverKey::Class(class) = receiver {
@@ -2367,7 +2405,93 @@ impl<'a> Graph<'a> {
         known_target
     }
 
-    pub(super) fn walk_flask_login_mock_start(
+    fn index_property_mock_start(
+        &mut self,
+        file: ScopeId,
+        at: Location,
+        expression: &Expression,
+    ) -> bool {
+        let Some((
+            constructor,
+            [
+                Expression {
+                    kind: ExpressionKind::Text(target),
+                    ..
+                },
+                replacement,
+            ],
+        )) = mock_start(expression)
+        else {
+            return false;
+        };
+        let access = (file, at);
+        if !matches!(
+            replacement.kind,
+            ExpressionKind::ConstantLambda | ExpressionKind::NullaryConstantLambda
+        ) || !self.native_class_provider_available("unittest")
+            || !matches!(self.probe_identity(file, constructor, at), Value::Provider(provider)
+                if provider == "unittest.mock.patch")
+            || self
+                .imported_module_write("unittest.mock", access)
+                .is_some()
+            || ["patch", "_patch", "_get_target"].into_iter().any(|name| {
+                self.module_member_write("unittest.mock", name, access)
+                    .is_some()
+            })
+            || ["start", "__enter__"].into_iter().any(|name| {
+                self.module_member_write("unittest.mock._patch", name, access)
+                    .is_some()
+            })
+        {
+            return false;
+        }
+        let Some((module, name)) = target.rsplit_once('.') else {
+            return false;
+        };
+        let value = self.probe_identity(file, replacement, at);
+        if module == "builtins" && name == "property" {
+            self.mutations
+                .members
+                .entry(ReceiverKey::Module(module.into()))
+                .or_default()
+                .entry(name.into())
+                .or_default()
+                .push(Write {
+                    file,
+                    at,
+                    value: MemberWriteValue::Replacement(value),
+                });
+            self.mutations.modeled.insert((file, position(at)));
+            return true;
+        }
+        if module != self.files[file].module || !skarmory_python::simple_name(name) {
+            return false;
+        }
+        let Some(binding) = self.local(file, name, at) else {
+            return false;
+        };
+        if self.binding_depends_on_branch(binding, at) {
+            return false;
+        }
+        let original = self.binding(binding, at, 0);
+        let known_slot = match original {
+            Value::Provider(provider) => provider == "builtins.property",
+            Value::Callable(call) => {
+                !call.verified
+                    && matches!(call.receiver, Receiver::Ordinary)
+                    && self.property_factory_definition(call.target)
+            }
+            _ => false,
+        };
+        if !known_slot {
+            return false;
+        }
+        self.read.insert(binding);
+        self.index_module_global_value(file, at, name, value, false);
+        true
+    }
+
+    pub(super) fn walk_modeled_mock_start(
         &mut self,
         scope: ScopeId,
         expression: &Expression,
@@ -2782,16 +2906,50 @@ impl<'a> Graph<'a> {
 
     pub(super) fn has_module_binding_write(&self, file: ScopeId, name: &str) -> bool {
         let module = &self.files[file].module;
-        self.mutations
-            .module_globals
-            .get(&file)
-            .is_some_and(|members| members.contains_key(name))
+        (name == "property"
+            && self
+                .mutations
+                .property_global_writers
+                .keys()
+                .any(|&scope| self.scopes[scope].file == file))
+            || self
+                .mutations
+                .module_globals
+                .get(&file)
+                .is_some_and(|members| members.contains_key(name))
             || self
                 .mutations
                 .members
                 .get(&ReceiverKey::Module(module.clone()))
                 .is_some_and(|members| members.contains_key(name))
             || self.mutations.modules.contains_key(module)
+    }
+
+    pub(super) fn property_global_read(
+        &mut self,
+        scope: ScopeId,
+        before: Location,
+    ) -> Option<Value> {
+        if let Some((written, value)) = self.mutations.property_global_writers.get(&scope)
+            && position(*written) < position(before)
+        {
+            return Some(value.clone());
+        }
+        if self
+            .mutations
+            .property_global_writers
+            .keys()
+            .any(|&writer| self.scopes[writer].file == self.scopes[scope].file)
+        {
+            self.scope_issue(
+                scope,
+                before,
+                "unresolved_global_write",
+                "property can depend on a deferred write to the module namespace",
+            );
+            return Some(Value::Unknown);
+        }
+        None
     }
 
     pub(super) fn property_globals(
@@ -3083,6 +3241,16 @@ impl<'a> Graph<'a> {
                 SourceReceiver::Class(invocation.target)
             }
             Value::Instance(class) => SourceReceiver::Instance(*class),
+            Value::Callable(invocation)
+                if member.is_none_or(|name| {
+                    matches!(
+                        name,
+                        "__code__" | "__defaults__" | "__kwdefaults__" | "__globals__" | "__dict__"
+                    )
+                }) =>
+            {
+                SourceReceiver::Function(invocation.target)
+            }
             Value::Alternatives(receivers) => {
                 for receiver in receivers {
                     self.record_source_receiver_write(scope, at, receiver, member);
@@ -3108,6 +3276,36 @@ impl<'a> Graph<'a> {
         access: (ScopeId, Location),
     ) -> bool {
         self.source_receiver_may_change(SourceReceiver::Class(class), access, None)
+    }
+
+    pub(super) fn source_function_may_change(
+        &self,
+        function: SymbolId,
+        access: (ScopeId, Location),
+    ) -> bool {
+        self.source_receiver_may_change(SourceReceiver::Function(function), access, None)
+    }
+
+    fn index_function_namespace_write(
+        &mut self,
+        scope: ScopeId,
+        at: Location,
+        mapping: &Expression,
+    ) -> bool {
+        let ExpressionKind::Member(receiver, name) = &mapping.kind else {
+            return false;
+        };
+        if !matches!(name.as_str(), "__globals__" | "__dict__") {
+            return false;
+        }
+        let Value::Callable(invocation) = self.probe_identity(scope, receiver, at) else {
+            return false;
+        };
+        if self.is_class(invocation.target) {
+            return false;
+        }
+        self.record_source_receiver_write(scope, at, &Value::Callable(invocation), Some(name));
+        true
     }
 
     pub(super) fn source_class_member_may_change(

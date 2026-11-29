@@ -22,7 +22,113 @@ pub(super) struct SourcePropertyInvocation {
     classes: [SymbolId; 2],
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PropertyNamespace {
+    FunctionLocals,
+    ModuleGlobals,
+}
+
 impl<'a> Graph<'a> {
+    pub(super) fn property_namespace_store(
+        &mut self,
+        scope: ScopeId,
+        statement: &Statement,
+    ) -> Option<PropertyNamespace> {
+        let StatementKind::WriteModuleEntry {
+            mapping,
+            module,
+            value: Some(value),
+        } = &statement.kind
+        else {
+            return None;
+        };
+        if module != "property"
+            || !matches!(
+                value.kind,
+                ExpressionKind::ConstantLambda | ExpressionKind::NullaryConstantLambda
+            )
+            || !self.scopes[scope].owner.is_some_and(|owner| {
+                matches!(self.symbols[owner].binding, Binding::Definition(definition, _)
+                    if definition.kind == DefinitionKind::Function)
+            })
+        {
+            return None;
+        }
+        let ExpressionKind::Name(name) = &mapping.kind else {
+            return None;
+        };
+        let [prefix @ .., declaration, write, ret] = self.scopes[scope].body else {
+            return None;
+        };
+        if prefix.len() > 1
+            || !std::ptr::eq(write, statement)
+            || !matches!(
+                self.lexical_binding(scope, module, ret.at, true),
+                LexicalBinding::Missing
+            )
+            || !matches!(&ret.kind, StatementKind::Return(Some(Expression {
+                kind: ExpressionKind::Call { function, arguments, keywords }, ..
+            })) if keywords.is_empty()
+                && matches!(arguments.as_slice(), [Expression { kind: ExpressionKind::None, .. }])
+                && matches!(&function.kind, ExpressionKind::Name(callee) if callee == module))
+        {
+            return None;
+        }
+        let StatementKind::Assign {
+            names,
+            value:
+                Some(Expression {
+                    kind:
+                        ExpressionKind::Call {
+                            function,
+                            arguments,
+                            keywords,
+                        },
+                    ..
+                }),
+            annotation: None,
+        } = &declaration.kind
+        else {
+            return None;
+        };
+        if !matches!(names.as_slice(), [binding] if &binding.text == name)
+            || !arguments.is_empty() || !keywords.is_empty()
+            || !prefix.iter().all(|alias| matches!(&alias.kind, StatementKind::Assign {
+                names, value: Some(Expression { kind: ExpressionKind::Name(_), .. }), annotation: None
+            } if matches!(names.as_slice(), [binding]
+                if matches!(&function.kind, ExpressionKind::Name(name) if name == &binding.text))))
+        {
+            return None;
+        }
+        let Value::Provider(provider) = self.probe_identity(scope, function, declaration.at) else {
+            return None;
+        };
+        let member = provider.strip_prefix("builtins.")?;
+        if self
+            .module_member_write("builtins", member, (scope, declaration.at))
+            .is_some()
+        {
+            return None;
+        }
+        match member {
+            "locals" | "vars" => Some(PropertyNamespace::FunctionLocals),
+            "globals" => Some(PropertyNamespace::ModuleGlobals),
+            _ => None,
+        }
+    }
+
+    pub(super) fn inert_builtin_property_replacement(
+        &mut self,
+        scope: ScopeId,
+        statement: &Statement,
+    ) -> bool {
+        matches!(&statement.kind, StatementKind::WriteAttribute { receiver, member, value: Some(value) }
+            if member == "property"
+                && matches!(value.kind, ExpressionKind::ConstantLambda | ExpressionKind::NullaryConstantLambda)
+                && matches!(self.probe_identity(scope, receiver, statement.at), Value::Provider(provider)
+                    if provider == "builtins"))
+    }
+
     pub(super) fn property_descriptor_slot(&mut self, owner: SymbolId, name: &str) -> bool {
         let Binding::Definition(class, body) = self.symbols[owner].binding else {
             return false;
@@ -189,41 +295,71 @@ impl<'a> Graph<'a> {
             Value::Callable(call)
                 if !call.verified && matches!(call.receiver, Receiver::Ordinary) =>
             {
+                if self.source_function_may_change(call.target, (scope, at)) {
+                    return false;
+                }
                 let Binding::Definition(factory, body) = self.symbols[call.target].binding else {
                     return false;
                 };
-                let Some((result, preceding)) = body_without_docstring(factory).split_last() else {
-                    return false;
-                };
-                if factory.kind != DefinitionKind::Function || factory.is_generator
-                    || !factory.decorators.is_empty() || !factory.simple_positional_parameters
-                    || !(factory.required_positional_parameter_count..=factory.positional_parameter_count)
-                        .contains(&arguments.len())
-                    || !preceding.iter().all(|entry| matches!(&entry.kind,
-                        StatementKind::Define(definition) if definition.kind == DefinitionKind::Function
-                            && closures::passive_definition(definition)))
-                {
-                    return false;
-                }
-                let StatementKind::Return(Some(Expression {
-                    kind:
-                        ExpressionKind::Call {
-                            function,
-                            arguments,
-                            keywords,
-                        },
-                    ..
-                })) = &result.kind
-                else {
-                    return false;
-                };
-                keywords.is_empty()
-                    && matches!(self.probe_identity(body, function, result.at),
-                        Value::Provider(provider) if provider == "builtins.property")
-                    && self.literal_property_arguments(body, result.at, arguments)
+                (factory.required_positional_parameter_count..=factory.positional_parameter_count)
+                    .contains(&arguments.len())
+                    && self.returns_property(factory, body)
             }
             _ => false,
         }
+    }
+
+    pub(super) fn property_factory_slot(&mut self, file: ScopeId, name: &str) -> bool {
+        let Some(binding) = self.local(file, name, END) else {
+            return false;
+        };
+        if self.binding_depends_on_branch(binding, END) {
+            return false;
+        }
+        self.property_factory_definition(binding)
+    }
+
+    pub(super) fn property_factory_definition(&mut self, binding: SymbolId) -> bool {
+        let Binding::Definition(factory, body) = self.symbols[binding].binding else {
+            return false;
+        };
+        self.returns_property(factory, body)
+    }
+
+    fn returns_property(&mut self, factory: &'a Definition, body: ScopeId) -> bool {
+        let Some((result, preceding)) = body_without_docstring(factory).split_last() else {
+            return false;
+        };
+        if factory.kind != DefinitionKind::Function
+            || factory.is_generator
+            || !factory.decorators.is_empty()
+            || !factory.simple_positional_parameters
+        {
+            return false;
+        }
+        if !preceding.iter().all(|entry| {
+            matches!(&entry.kind,
+            StatementKind::Define(definition) if definition.kind == DefinitionKind::Function
+                && closures::passive_definition(definition))
+        }) {
+            return false;
+        }
+        let StatementKind::Return(Some(Expression {
+            kind:
+                ExpressionKind::Call {
+                    function,
+                    arguments,
+                    keywords,
+                },
+            ..
+        })) = &result.kind
+        else {
+            return false;
+        };
+        keywords.is_empty()
+            && matches!(self.probe_identity(body, function, result.at),
+                Value::Provider(provider) if provider == "builtins.property")
+            && self.literal_property_arguments(body, result.at, arguments)
     }
 
     fn literal_property_arguments(
@@ -232,7 +368,10 @@ impl<'a> Graph<'a> {
         at: Location,
         arguments: &'a [Expression],
     ) -> bool {
-        !self.has_module_binding_write(self.scopes[scope].file, "property")
+        let file = self.scopes[scope].file;
+        !self.has_module_binding_write(file, "property")
+            && self.local(file, "__builtins__", END).is_none()
+            && !self.has_module_binding_write(file, "__builtins__")
             && self.module_member_write("builtins", "property", (scope, at)).is_none()
             && self.module_member_write("builtins", "property", (self.scopes[scope].file, END)).is_none()
             && arguments.len() <= 3
@@ -289,6 +428,7 @@ impl<'a> Graph<'a> {
             )
             || self.scopes[scope].names.contains_key("property")
             || self.scopes[file].open_wildcard
+            || self.has_module_binding_write(file, "property")
             || self
                 .module_member_write("builtins", "property", (scope, definition.name.at))
                 .is_some()

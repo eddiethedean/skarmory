@@ -8,7 +8,10 @@ impl Graph<'_> {
     pub(super) fn bounded_type_variable(&self, call: CallArguments<'_>) -> bool {
         let access = (call.scope, call.before);
         self.phase03
-            && call.keywords.is_empty()
+            && (call.keywords.is_empty()
+                || matches!(call.keywords, [(name, value)] if name == "bound"
+                    && literal_forward_name(value)
+                    && self.unchanged_forward_references(access)))
             && matches!(
                 call.positional,
                 [Expression {
@@ -24,6 +27,136 @@ impl Graph<'_> {
             && ["sys", "typing.sys"].into_iter().all(|module| {
                 self.module_member_write(module, "_getframe", access).is_none()
             })
+    }
+
+    fn unchanged_forward_references(&self, access: (ScopeId, Location)) -> bool {
+        self.native_class_provider_available("typing")
+            && ["ForwardRef", "_type_check", "_type_convert"]
+                .into_iter()
+                .all(|name| self.module_member_write("typing", name, access).is_none())
+    }
+
+    pub(super) fn bounded_forward_union(
+        &mut self,
+        mapping: &Value,
+        index: &Expression,
+        scope: ScopeId,
+        before: Location,
+    ) -> bool {
+        let Some(items) = self.forward_union_items(mapping, index, scope, before) else {
+            return false;
+        };
+        for item in items {
+            self.quoted_annotation_reads(scope, item, before, false, 0);
+        }
+        true
+    }
+
+    fn forward_union_items<'b>(
+        &self,
+        mapping: &Value,
+        index: &'b Expression,
+        scope: ScopeId,
+        before: Location,
+    ) -> Option<&'b [Expression]> {
+        let access = (scope, before);
+        if !self.phase03
+            || !matches!(mapping, Value::Provider(provider) if provider == "typing.Union")
+            || !self.unchanged_forward_references(access)
+            || self.imported_module_write("typing", access).is_some()
+            || self
+                .module_member_write("typing", "Union", access)
+                .is_some()
+            || self
+                .module_member_write("typing", "_UnionGenericAlias", access)
+                .is_some()
+        {
+            return None;
+        }
+        let ExpressionKind::Sequence { items, list: false } = &index.kind else {
+            return None;
+        };
+        ((2..=32).contains(&items.len()) && items.iter().all(literal_forward_name)).then_some(items)
+    }
+
+    pub(super) fn declare_typed_dictionary(&mut self, scope: ScopeId, class: &Definition) -> bool {
+        let access = (scope, class.name.at);
+        if !self.unchanged_typed_dictionary(class, access) {
+            return false;
+        }
+        let Some(&id) = self
+            .by_location
+            .get(&(scope, class.name.at.line, class.name.at.column))
+        else {
+            return false;
+        };
+        let Binding::Definition(_, class_scope) = self.symbols[id].binding else {
+            return false;
+        };
+        let body = body_without_docstring(class);
+        if !body.iter().all(|statement| {
+            matches!(&statement.kind, StatementKind::Assign { names, value: None, annotation: Some(_) }
+                if names.len() == 1 && !names[0].text.starts_with('_'))
+        }) {
+            return false;
+        }
+        for &field in self.scopes[class_scope].names.values().flatten() {
+            self.declaration_contracts
+                .insert(field, "typed_dictionary_field");
+        }
+        self.declaration_contracts.insert(id, "typed_dictionary");
+        true
+    }
+
+    fn unchanged_typed_dictionary(&self, class: &Definition, access: (ScopeId, Location)) -> bool {
+        !class.has_class_keywords()
+            && class.decorators.is_empty()
+            && self.unchanged_forward_references(access)
+            && self.imported_module_write("typing", access).is_none()
+            && ["TypedDict", "_TypedDictMeta", "_is_dunder", "_type_check"]
+                .into_iter()
+                .all(|name| self.module_member_write("typing", name, access).is_none())
+    }
+
+    pub(super) fn read_forward_type_declaration(&mut self, scope: ScopeId, name: &str) {
+        let file = self.scopes[scope].file;
+        let LexicalBinding::Found(binding) = self.lexical_binding(scope, name, END, true) else {
+            return;
+        };
+        let symbol = &self.symbols[binding];
+        if symbol.scope != file
+            || self.scopes[file].open_wildcard
+            || self.binding_depends_on_branch(binding, END)
+            || self.has_module_binding_write(file, name)
+        {
+            return;
+        }
+        match symbol.binding {
+            Binding::Definition(class, _) if class.kind == DefinitionKind::Class => {
+                if self.unchanged_typed_dictionary(class, (file, class.name.at))
+                    && matches!(class.bases.as_slice(), [base] if matches!(self.probe_identity(file, base, class.name.at),
+                        Value::Provider(provider) if provider == "typing.TypedDict"))
+                {
+                    self.edge(file, binding, "type_reference", "certain");
+                }
+            }
+            Binding::Variable(
+                Some(Expression {
+                    kind: ExpressionKind::Subscript { value, index },
+                    ..
+                }),
+                at,
+            ) => {
+                let provider = self.probe_identity(file, value, at);
+                if self
+                    .forward_union_items(&provider, index, file, at)
+                    .is_some()
+                {
+                    self.read.insert(binding);
+                }
+            }
+            _ => {}
+        }
     }
 
     pub(super) fn bounded_generic_alias(
@@ -109,6 +242,10 @@ impl Graph<'_> {
                         .is_none()
                 })
     }
+}
+
+fn literal_forward_name(value: &Expression) -> bool {
+    matches!(&value.kind, ExpressionKind::Text(name) if skarmory_python::simple_name(name))
 }
 
 pub(super) fn passive_generic_declaration(definition: &Definition) -> bool {

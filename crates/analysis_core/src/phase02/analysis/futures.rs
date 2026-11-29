@@ -76,6 +76,7 @@ impl<'a> Graph<'a> {
         };
         if scope != self.scopes[scope].file
             || future.site.0 != scope
+            || self.branch_depth != 0
             || definition.kind != DefinitionKind::Function
             || definition.is_generator
             || !definition.simple_positional_parameters
@@ -130,6 +131,7 @@ impl<'a> Graph<'a> {
             ("set_result", [_])
                 if call.scope == self.scopes[call.scope].file
                     && future.site.0 == call.scope
+                    && self.branch_depth == 0
                     && self.scopes[call.scope].body.iter().any(|statement| {
                         position(statement.at) == position(call.before)
                             && matches!(&statement.kind, StatementKind::Evaluate(_))

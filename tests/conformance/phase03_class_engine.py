@@ -160,14 +160,21 @@ def replay_class_engine(key, source, fixture, argv, env, trace):
             "_future_targets": stage, "find_future_callback_targets": future_targets,
         }):
             test(project, *params)
-        positive = scan({"app.py": (
+        control = (
             "from concurrent.futures import Future\n"
             "future = Future()\n"
             "@future.add_done_callback\n"
             "def callback(done):\n"
             "    return done.result()\n"
-            "future.set_result('done')\n"
-        )})
+        )
+        pending = scan({"app.py": control})
+        if pending["coverage"]["status"] != "complete" or not any(
+            row["qualified_name"] == "app.callback" and row["line"] == 4
+            and row["evidence"] == [{"kind": "future_callback_attachment", "certainty": "certain"}]
+            for row in pending["dead_code_evidence"]["symbols"]
+        ):
+            raise AssertionError("An uncompleted Future supplied callback execution evidence")
+        positive = scan({"app.py": control + "future.set_result('done')\n"})
         if positive["coverage"]["status"] != "complete" or not any(
             row["name"] == "app.callback" and row["line"] == 4
             and row.get("declaration") == "future_callback_attachment"

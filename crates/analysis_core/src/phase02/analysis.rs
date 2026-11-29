@@ -875,6 +875,7 @@ pub(super) fn analyze_with_verification(
         future_callback_parameters: BTreeMap::new(),
         future_decorated: BTreeSet::new(),
         completed_futures: BTreeSet::new(),
+        subclass_stores: field_dispatch::SubclassStores::default(),
         typed_override_methods: BTreeSet::new(),
         pydantic_serialization: pydantic::Serialization::default(),
         mcp_registrations: BTreeMap::new(),
@@ -1203,6 +1204,7 @@ struct Graph<'a> {
     future_callback_parameters: BTreeMap<SymbolId, futures::Future>,
     future_decorated: BTreeSet<SymbolId>,
     completed_futures: BTreeSet<futures::Future>,
+    subclass_stores: field_dispatch::SubclassStores,
     typed_override_methods: BTreeSet<SymbolId>,
     pydantic_serialization: pydantic::Serialization,
     mcp_registrations: BTreeMap<(Object, String), Vec<mcp_tools::Registration>>,
@@ -3000,6 +3002,7 @@ impl<'a> Graph<'a> {
                         }
                         metaclasses::ClassCreation::Unknown => return Value::Unknown,
                         metaclasses::ClassCreation::Rewrite { .. }
+                        | metaclasses::ClassCreation::ScalarRewrite { .. }
                         | metaclasses::ClassCreation::PublishNamespace { .. }
                         | metaclasses::ClassCreation::PassiveSubclassLookup { .. } => {}
                     }
@@ -4535,6 +4538,9 @@ impl<'a> Graph<'a> {
             && self
                 .module_member_write("typing.Protocol", "__init_subclass__", site)
                 .is_none()
+            && self
+                .module_member_write("typing.Generic", "__init_subclass__", site)
+                .is_none()
             && body_without_docstring(definition).iter().all(|statement| {
                 if matches!(statement.kind, StatementKind::SetClassGlobal { .. }) {
                     return self.declaration_contracts.get(&class) == Some(&"typing_protocol");
@@ -4691,6 +4697,12 @@ impl<'a> Graph<'a> {
             }
             Some(mutations::MemberWriteValue::Deleted) => {}
             None => {
+                if let Some(value) = self.subclass_stores.member(id, name) {
+                    return Some(value);
+                }
+                if let Some(value) = self.metaclass_scalar_member(id, name) {
+                    return Some(value);
+                }
                 if let Some(attribute) = self.metaclass_member(id, name) {
                     return Some(self.binding(attribute, END, depth + 1));
                 }
@@ -4924,6 +4936,13 @@ impl<'a> Graph<'a> {
         {
             return;
         }
+        if self.phase03
+            && single_base
+            && matches!(&base, Value::Provider(provider) if provider == "typing.TypedDict")
+            && self.declare_typed_dictionary(scope, subclass)
+        {
+            return;
+        }
         let hook = match base {
             Value::Callable(Invocation { target: id, .. }) if self.is_class(id) => {
                 self.class_member_at(id, "__init_subclass__", 0, Some((scope, at)))
@@ -4973,6 +4992,9 @@ impl<'a> Graph<'a> {
                     && matches!(self.symbols[id].binding, Binding::Definition(definition, _)
                         if definition.kind == DefinitionKind::Function) =>
             {
+                if self.phase03 {
+                    self.record_subclass_store(scope, subclass, id, at);
+                }
                 self.edge(scope, id, "subclass_hook", "certain");
             }
             _ => self.scope_issue(
@@ -5183,6 +5205,18 @@ impl<'a> Graph<'a> {
                     before,
                     lazy || self.check_dormant_declarations,
                 );
+                if name == "property"
+                    && match binding {
+                        LexicalBinding::Found(id) => {
+                            self.symbols[id].scope == self.scopes[scope].file
+                        }
+                        LexicalBinding::Missing => true,
+                        LexicalBinding::UnboundLocal => false,
+                    }
+                    && let Some(value) = self.property_global_read(scope, before)
+                {
+                    return value;
+                }
                 if (lazy || self.check_dormant_declarations)
                     && matches!(binding, LexicalBinding::UnboundLocal)
                 {
@@ -6179,7 +6213,15 @@ impl<'a> Graph<'a> {
                             && arguments.is_empty()
                             && keywords.is_empty()
                             && self
-                                .unchanged_future_provider((scope, before), "ThreadPoolExecutor"),
+                                .unchanged_future_provider((scope, before), "ThreadPoolExecutor")
+                            && ["__new__", "__init__"].into_iter().all(|name| {
+                                self.module_member_write(
+                                    futures::THREAD_POOL,
+                                    name,
+                                    (scope, before),
+                                )
+                                .is_none()
+                            }),
                     )
                 }
                 Value::Provider(name) if name == "multiprocessing.Process" => {
@@ -8586,7 +8628,11 @@ impl<'a> Graph<'a> {
                         if name == typing_generics::TYPE_VAR
                             && self.bounded_type_variable(CallArguments {
                                 scope, before, at: expr.at, positional: arguments, keywords,
-                            }) => {}
+                            }) => {
+                        if let [(_, bound)] = keywords.as_slice() {
+                            self.quoted_annotation_reads(scope, bound, before, false, 0);
+                        }
+                    }
                     Value::Provider(name) if is_known_call(&name, self.phase03) => {
                         if self.phase03 {
                             for (index, arg) in arguments.iter().chain(keywords.iter().map(|(_, expr)| expr)).enumerate() {
@@ -8932,7 +8978,9 @@ impl<'a> Graph<'a> {
                     return;
                 }
                 let mapping = self.identity(scope, value, before, 0);
-                if self.is_current_command_module(scope, &mapping, index, before) {
+                if self.is_current_command_module(scope, &mapping, index, before)
+                    || self.bounded_forward_union(&mapping, index, scope, before)
+                {
                     return;
                 }
                 let key = self.identity(scope, index, before, 0);
@@ -9556,6 +9604,13 @@ impl<'a> Graph<'a> {
             && self
                 .module_member_write("builtins", "print", (scope, before))
                 .is_none()
+            && self.imported_module_write("sys", (scope, END)).is_none()
+            && self
+                .module_member_write("sys", "stdout", (scope, END))
+                .is_none()
+            && self
+                .module_member_write("sys.stdout", "write", (scope, END))
+                .is_none()
         {
             return;
         }
@@ -10006,6 +10061,7 @@ impl<'a> Graph<'a> {
             }
             ExpressionKind::Name(name) if quoted => {
                 self.read_quoted_annotation_imports(scope, name, before, expr.at);
+                self.read_forward_type_declaration(scope, name);
             }
             ExpressionKind::Member(base, _) if quoted => {
                 self.quoted_annotation_reads(scope, base, before, true, next);
@@ -10051,7 +10107,7 @@ impl<'a> Graph<'a> {
                     self.quoted_annotation_reads(scope, index, before, quoted, next);
                 }
             }
-            ExpressionKind::Operands(values) => {
+            ExpressionKind::Operands(values) | ExpressionKind::Sequence { items: values, .. } => {
                 for value in values {
                     self.quoted_annotation_reads(scope, value, before, quoted, next);
                 }
@@ -10618,6 +10674,9 @@ impl<'a> Graph<'a> {
                             || self.defer_constructor_hook_store(scope, statement)
                             || self.source_registry_member_store(scope, statement)
                             || self.record_stdlib_module_publication(scope, statement)
+                            || self.plain_first_instance_field_store(scope, statement)
+                            || self.modeled_subclass_store(scope)
+                            || self.inert_builtin_property_replacement(scope, statement)
                             || self.source_instance_replacement_store(scope, statement));
                     let form_field_write =
                         self.phase03 && self.modeled_django_instance_field_write(scope, statement);
@@ -10635,6 +10694,8 @@ impl<'a> Graph<'a> {
                         && !command_write
                         && !registry_write
                         && !self.proved_dictionary_write(scope, at)
+                        && !(self.phase03
+                            && self.property_namespace_store(scope, statement).is_some())
                         && !(self.phase03 && self.modeled_local_dictionary_write(scope, statement))
                         && !self.modeled_framework_write(scope, at)
                     {
@@ -10772,7 +10833,7 @@ impl<'a> Graph<'a> {
                     if !self.phase03
                         || !(self.discarded_generator_call(scope, value, at)
                             || self.walk_flask_globals_update(scope, value, at)
-                            || self.walk_flask_login_mock_start(scope, value, at)
+                            || self.walk_modeled_mock_start(scope, value, at)
                             || self.walk_source_instance_replacement(scope, statement))
                     {
                         self.walk(scope, value, at);
@@ -13923,7 +13984,10 @@ impl<'a> Graph<'a> {
                 {
                     continue;
                 }
-                if !possible && edge.kind == "fastapi_lifespan" && edge.certainty == "possible" {
+                if !possible
+                    && matches!(edge.kind, "fastapi_lifespan" | futures::DISPATCH)
+                    && edge.certainty == "possible"
+                {
                     reach
                         .optional_framework_callbacks
                         .insert((edge.target, edge.kind));
@@ -14482,6 +14546,7 @@ impl<'a> Graph<'a> {
         self.report_fresh_field_calls(&reach);
         self.report_constructor_hook_stores(&reach);
         self.report_source_provider_calls(&reach);
+        self.report_unmodeled_subclass_stores(&reach);
         self.report_unresolved_factory_method_calls(&reach);
         self.report_unproved_module_proxies(&reach);
         self.report_escaped_flask_login_mutators(&reach);
