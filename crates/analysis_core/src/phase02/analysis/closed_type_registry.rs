@@ -2631,7 +2631,9 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                 self.read_instance_member(frame, instance, name)?,
                 REFLECTED_MEMBER,
             ),
-            Datum::Object => (None, REFLECTED_MEMBER),
+            Datum::Object if !registry && matches!(builtin, Builtin::Getattr) => {
+                (None, REFLECTED_MEMBER)
+            }
             _ => return None,
         };
         if let Some(Datum::Function(function, _)) = value {
