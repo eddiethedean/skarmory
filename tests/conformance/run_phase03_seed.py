@@ -84,6 +84,7 @@ from phase03_qualification_controls import (
     verify_reference_accelerator,
 )
 from phase03_qualification_sdk import SDK_SOURCE_ADMISSION, patch_sdk_analysis, qualification_report, validate_sdk_scope
+from phase03_dispatch import DISPATCH_PROOF, FINITE_FIXTURES, FINITE_SOURCE, dispatch_receipt
 from phase03_registry import (
     PINNED_INPUTS as REGISTRY_INPUTS, SDK_PREFIX as REGISTRY_PREFIX, SDK_PROOF as REGISTRY_PROOF,
     TRACE_CASE as REGISTRY_TRACE, TRACE_INPUTS as REGISTRY_TRACE_INPUTS, TRACE_PROOF as REGISTRY_TRACE_PROOF,
@@ -763,6 +764,7 @@ def pytest_worker(args):
             self.qualification_proofs = {}
             self.benchmark_scans = {}
             self.registry_traces = {}
+            self.dispatch_proofs = {}
 
         @pytest.hookimpl(wrapper=True)
         def pytest_runtest_call(self, item):
@@ -956,6 +958,11 @@ def pytest_worker(args):
                 if SDK_SOURCE_ADMISSION in case["prerequisites"]:
                     projected = qualification_report(case, path, options, report, scan)
                     qualification.add(SDK_SOURCE_ADMISSION)
+                    if DISPATCH_PROOF in case["prerequisites"]:
+                        qualification.add(DISPATCH_PROOF)
+                        if case["source"] == FINITE_SOURCE:
+                            qualification.add(FINITE_FIXTURES)
+                        self.dispatch_proofs[key] = dispatch_receipt(report)
                     if key.startswith(REGISTRY_PREFIX):
                         qualification.update((REGISTRY_INPUTS, REGISTRY_PROOF))
                     if key in TYPE_SDK_CASES or key in TYPE_SDK_ABSTENTIONS:
@@ -1252,6 +1259,8 @@ def pytest_worker(args):
             report[key]["benchmark_scans"] = capture.benchmark_scans[key]
         if key in capture.registry_traces:
             report[key]["registry_trace"] = capture.registry_traces[key]
+        if key in capture.dispatch_proofs:
+            report[key]["dispatch"] = capture.dispatch_proofs[key]
         runtime_results = capture.runtime_results.get(key, ())
         if len(runtime_results) == 1 and (
             outcome == "passed" or outcome == "failed" and key in capture.failed_assertions
@@ -1382,7 +1391,7 @@ def write_receipt(args):
                 result["candidate_failure"] = candidate["diagnostic_failure"]
         if "benchmark_scans" in candidate:
             result["benchmark_scans"] = candidate["benchmark_scans"]
-        for field in ("registry_proof", "registry_trace"):
+        for field in ("registry_proof", "registry_trace", "dispatch"):
             if field in candidate:
                 result[field] = candidate[field]
         if "reviewed_runtime" in candidate:

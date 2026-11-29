@@ -272,6 +272,28 @@ The receipts preserve the frozen assertions, original scorer outcomes, and
 replacement assertions. This qualifies 128 original variants and two reviewed
 replacements for issue #186.
 
+### Receiver and callback dispatch qualification
+
+The [receiver and callback workstream](https://github.com/eddiethedean/skarmory/issues/187)
+replays the original assertions for the mapped SDK variants. Its finite
+dispatch ports verify the native caller and target declarations, including
+same-name controls in other classes and modules. The ports verify identical
+reports on uncached, cold single-worker, and warm multi-worker scans.
+
+The native model follows literal and computed attribute names on bounded
+source receivers, selected global namespace entries, and class-owned lookup
+tables. It follows keyword and positional `http_client` arguments to
+`m3u8.load` when it can establish the source client's `download` method.
+The report records the optional `dispatch_callers` field on definitions with
+active dispatch edges. The client callback is possible because `m3u8.load`
+can follow either a URL or a local file path. [m3u8 source](https://github.com/globocom/m3u8/blob/master/m3u8/__init__.py)
+
+The remaining issue #187 variants stay required in the inventory. An opaque
+receiver or unbounded name can still leave coverage incomplete. Some frozen
+Skylos cases require prefix heuristics or legacy confidence classifications
+even when native dispatch resolves a concrete target. Those assertions remain
+pending review.
+
 ### Closure safety audit
 
 The release inventory requires all 26 cases in the pinned Skylos 5.7.0

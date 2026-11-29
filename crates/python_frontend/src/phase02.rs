@@ -112,17 +112,23 @@ pub struct ModuleFacts {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unreachable_tails: Vec<UnreachableTail>,
     #[serde(default, skip_serializing_if = "RegistrySyntax::is_empty")]
-    pub registry_syntax: RegistrySyntax,
+    pub registry_syntax: Box<RegistrySyntax>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct RegistrySyntax {
     pub bytes: BTreeSet<[usize; 2]>,
+    pub source_dispatch: bool,
+    pub format_fragments: Vec<([usize; 2], Vec<String>)>,
+    pub literal_table_annotations: BTreeSet<[usize; 2]>,
 }
 
 impl RegistrySyntax {
     fn is_empty(&self) -> bool {
         self.bytes.is_empty()
+            && !self.source_dispatch
+            && self.format_fragments.is_empty()
+            && self.literal_table_annotations.is_empty()
     }
 }
 
@@ -798,6 +804,10 @@ fn extract_module(source: &str, project_wildcards: bool) -> Result<ModuleFacts, 
     let mut registry_syntax = RegistrySyntaxVisitor(&lines, RegistrySyntax::default());
     if project_wildcards {
         registry_syntax.visit_body(&syntax.body);
+        registry_syntax
+            .1
+            .format_fragments
+            .sort_unstable_by_key(|entry| entry.0);
     }
     Ok(ModuleFacts {
         body,
@@ -812,7 +822,7 @@ fn extract_module(source: &str, project_wildcards: bool) -> Result<ModuleFacts, 
         empty,
         inline_ignores,
         noqa_f401_imports: noqa.aliases,
-        registry_syntax: registry_syntax.1,
+        registry_syntax: Box::new(registry_syntax.1),
         postponed_annotations: syntax.body.iter().any(|statement|
             matches!(statement, Stmt::ImportFrom(node)
                 if node.level == 0 && node.module.as_ref().is_some_and(|name| name.as_str() == "__future__")
@@ -824,14 +834,72 @@ fn extract_module(source: &str, project_wildcards: bool) -> Result<ModuleFacts, 
 struct RegistrySyntaxVisitor<'a>(&'a Lines, RegistrySyntax);
 
 impl<'ast> Visitor<'ast> for RegistrySyntaxVisitor<'_> {
-    fn visit_expr(&mut self, expression: &'ast Expr) {
-        let at = self.0.locate(expression.start());
-        if matches!(expression, Expr::BytesLiteral(_))
-            && usize::from(expression.range().len()) <= 8_192
+    fn visit_stmt(&mut self, statement: &'ast Stmt) {
+        if let Stmt::AnnAssign(node) = statement
+            && matches!(node.value.as_deref(), Some(Expr::Dict(_)))
+            && builtin_table_annotation(&node.annotation, 0)
         {
-            self.1.bytes.insert([at.line, at.column]);
+            let at = self.0.locate(node.annotation.start());
+            self.1
+                .literal_table_annotations
+                .insert([at.line, at.column]);
+        }
+        visitor::walk_stmt(self, statement);
+    }
+
+    fn visit_expr(&mut self, expression: &'ast Expr) {
+        let position = || {
+            let at = self.0.locate(expression.start());
+            [at.line, at.column]
+        };
+        match expression {
+            Expr::BytesLiteral(_) if usize::from(expression.range().len()) <= 8_192 => {
+                self.1.bytes.insert(position());
+            }
+            Expr::Name(name) if matches!(name.id.as_str(), "getattr" | "globals") => {
+                self.1.source_dispatch = true;
+            }
+            Expr::Attribute(attribute) if attribute.attr.as_str() == "getattr" => {
+                self.1.source_dispatch = true;
+            }
+            Expr::FString(node)
+                if node.value.iter().count() == 1
+                    && usize::from(expression.range().len()) <= 8_192 =>
+            {
+                let mut fragments = vec![String::new()];
+                for element in node.value.elements() {
+                    match element {
+                        InterpolatedStringElement::Literal(literal) => {
+                            fragments.last_mut().unwrap().push_str(&literal.value);
+                        }
+                        InterpolatedStringElement::Interpolation(_) => {
+                            fragments.push(String::new())
+                        }
+                    }
+                }
+                self.1.format_fragments.push((position(), fragments));
+            }
+            _ => {}
         }
         visitor::walk_expr(self, expression);
+    }
+}
+
+fn builtin_table_annotation(expression: &Expr, depth: usize) -> bool {
+    if depth >= 8 {
+        return false;
+    }
+    match expression {
+        Expr::Name(name) => matches!(name.id.as_str(), "dict" | "tuple" | "str" | "int"),
+        Expr::Subscript(node) => {
+            matches!(node.value.as_ref(), Expr::Name(name) if matches!(name.id.as_str(), "dict" | "tuple"))
+                && builtin_table_annotation(&node.slice, depth + 1)
+        }
+        Expr::Tuple(node) if node.elts.len() <= 8 => node
+            .elts
+            .iter()
+            .all(|item| builtin_table_annotation(item, depth + 1)),
+        _ => false,
     }
 }
 

@@ -96,6 +96,144 @@ fn literal_globals_keep_read_declarations_without_executing_them() {
 }
 
 #[test]
+fn finite_reflection_is_scoped_to_the_called_receiver_and_preserves_cache_equivalence() {
+    let project = fixture(&[
+        (
+            "peer.py",
+            "class Peer:\n    def do_open_now(self): return 2\n",
+        ),
+        (
+            "app.py",
+            "from peer import Peer\n\
+                      class Worker:\n\
+                      \x20   def dispatch(self, operation):\n\
+                      \x20       name = f'do_{operation}_now'\n\
+                      \x20       return getattr(self, name)()\n\
+                      \x20   def do_open_now(self): return 1\n\
+                      \x20   def do_close_now(self): return 0\n\
+                      Peer()\nWorker().dispatch('open')\n",
+        ),
+    ]);
+    let (code, report) = scan_project(project.path(), &["--no-grep-verify", "--workers", "1"]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    let unused: Vec<_> = findings(&report, "unused_functions")
+        .iter()
+        .map(|row| row["full_name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        unused,
+        ["app.Worker.do_close_now", "peer.Peer.do_open_now"],
+        "{report}"
+    );
+    let selected = report["definitions"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|row| row["name"] == "app.Worker.do_open_now")
+        .unwrap();
+    assert_eq!(
+        selected["dispatch_callers"],
+        serde_json::json!([
+            {"file": "app.py", "line": 3, "name": "app.Worker.dispatch", "kind": "finite_dispatch_call"},
+        ]),
+        "{report}"
+    );
+    assert!(
+        findings(&report["dead_code_evidence"], "symbols")
+            .iter()
+            .any(|symbol| {
+                symbol["qualified_name"] == "app.Worker.do_open_now"
+                    && symbol["file"] == "app.py"
+                    && symbol["line"] == 6
+                    && findings(symbol, "evidence").iter().any(|edge| {
+                        edge["kind"] == "finite_reflective_member" && edge["certainty"] == "certain"
+                    })
+            }),
+        "{report}"
+    );
+    let cache = tempfile::tempdir().unwrap();
+    for (workers, hits) in [("1", 0), ("4", 2)] {
+        let (code, mut cached) = scan_project(
+            project.path(),
+            &[
+                "--no-grep-verify",
+                "--workers",
+                workers,
+                "--cache-dir",
+                cache.path().to_str().unwrap(),
+            ],
+        );
+        assert_eq!(code, 0, "{cached}");
+        let stats = cached.as_object_mut().unwrap().remove("cache").unwrap();
+        assert_eq!(stats["hits"], hits);
+        assert_eq!(stats["misses"], 2 - hits);
+        assert_eq!(cached, report);
+    }
+}
+
+#[test]
+fn unknown_reflection_keeps_coverage_incomplete() {
+    let source = "class Worker:\n    def dispatch(self, name): return getattr(self, name)()\n\
+                  \x20   def handle(self): return 1\nWorker().dispatch(input())\n";
+    assert_incomplete(&[("app.py", source)], "unresolved_call", "app.py");
+}
+
+#[test]
+fn external_playlist_callbacks_require_a_live_source_caller() {
+    let source = "from m3u8 import load\n\
+                  def decode(uri): return uri, ''\n\
+                  class Client:\n\
+                  \x20   @staticmethod\n\
+                  \x20   def download(uri, *_): return decode(uri)\n\
+                  \x20   def unrelated(self): return None\n\
+                  def fetch(uri): return load(uri, http_client=Client())\n";
+    for (entry, local, active) in [
+        ("", false, false),
+        ("fetch('s3://example/playlist')\n", false, true),
+        ("fetch('s3://example/playlist')\n", true, false),
+    ] {
+        let source = format!("{source}{entry}");
+        let mut files = vec![("app.py", source.as_str())];
+        if local {
+            files.push(("m3u8.py", "def load(uri, http_client): return uri\n"));
+        }
+        let (code, report) = scan_with_options(&files, &["--no-grep-verify"]);
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(report["coverage"]["status"], "complete", "{report}");
+        let callback = report["definitions"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|row| row["name"] == "app.Client.download")
+            .unwrap();
+        assert_eq!(callback["line"], 5, "{report}");
+        if active {
+            assert_eq!(
+                callback["dispatch_callers"],
+                serde_json::json!([
+                    {"file": "app.py", "line": 7, "name": "app.fetch", "kind": "external_protocol"},
+                ]),
+                "{report}"
+            );
+            assert!(
+                findings(&report["dead_code_evidence"], "symbols")
+                    .iter()
+                    .any(|row| {
+                        row["qualified_name"] == "app.decode"
+                            && findings(row, "evidence")
+                                .iter()
+                                .any(|edge| edge["kind"] == "direct_call")
+                    }),
+                "{report}"
+            );
+        } else {
+            assert!(callback.get("dispatch_callers").is_none(), "{report}");
+        }
+    }
+}
+
+#[test]
 fn literal_globals_require_the_original_builtins_namespace() {
     let source = "__builtins__ = {}\nimport json\n\
                   def lookup(): return globals()['json']\nlookup()\n";

@@ -225,6 +225,16 @@ struct DefinitionContext {
     file: String,
     line: usize,
     column: usize,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    dispatch_callers: BTreeSet<DispatchCaller>,
+}
+
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+struct DispatchCaller {
+    file: String,
+    line: usize,
+    name: Option<String>,
+    kind: &'static str,
 }
 
 struct AnalyzedFile {
@@ -1059,7 +1069,7 @@ fn scan_selected(
         FactCache::for_project(
             directory,
             if project_wildcards {
-                "phase03-module-v65/ruff-0.0.12/py311/utf8-universal"
+                "phase03-module-v66/ruff-0.0.12/py311/utf8-universal"
             } else {
                 "phase02-module-v39/ruff-0.0.12/py311/utf8-universal"
             },

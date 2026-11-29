@@ -47,6 +47,7 @@ mod django_urls;
 mod django_views;
 mod dotted_registry;
 mod drf;
+mod external_protocols;
 mod fastapi;
 mod field_dispatch;
 mod finite_dictionary;
@@ -1895,6 +1896,7 @@ impl<'a> Graph<'a> {
                 file: file.clone(),
                 line,
                 column,
+                dispatch_callers: BTreeSet::new(),
             },
         ))
     }
@@ -7398,6 +7400,11 @@ impl<'a> Graph<'a> {
                         if self.bounded_time_read(&name, CallArguments {
                             scope, before, at: expr.at, positional: arguments, keywords,
                         }) => {}
+                    Value::Provider(name)
+                        if self.phase03 && name == "m3u8.load"
+                            && self.record_m3u8_client(function, CallArguments {
+                                scope, before, at: expr.at, positional: arguments, keywords,
+                            }) => {}
                     Value::ConstantFunction => {}
                     Value::NullaryConstantFunction | Value::EmptyListFunction
                         if arguments.is_empty() && keywords.is_empty() => {}
@@ -13600,6 +13607,8 @@ impl<'a> Graph<'a> {
                         | read_only_registry::MEMBER_READ
                         | closed_type_registry::OWNER
                         | closed_type_registry::TARGET
+                        | closed_type_registry::REFLECTED_MEMBER
+                        | local_namespaces::GLOBAL_NAMESPACE_REFERENCE
                         | "subclass_discovery"
                         | "code_reference"
                         | cog::OUTPUT
@@ -14280,7 +14289,7 @@ impl<'a> Graph<'a> {
                 && callers.all(|callsite| {
                     matches!(
                         callsite.values.get(&parameter.name.text),
-                        Some(Value::Callable(_))
+                        Some(Value::Callable(_) | Value::ConstantFunction)
                     )
                 });
             if !finite && !self.pydantic_resolves_handler(call, owner, &evidence, &reachable_scopes)
@@ -14383,6 +14392,27 @@ impl<'a> Graph<'a> {
             });
         }
         let mut definitions = BTreeMap::new();
+        let mut dispatch_callers = BTreeMap::<_, BTreeSet<_>>::new();
+        for &scope in &reachable_scopes {
+            for edge in &self.scopes[scope].edges {
+                if matches!(
+                    edge.kind,
+                    external_protocols::CALL | closed_type_registry::REFLECTED_CALL
+                ) && reachable_symbols.contains(&edge.target)
+                {
+                    let file = &self.files[self.scopes[scope].file];
+                    let owner = self.scopes[scope].owner;
+                    dispatch_callers.entry(edge.target).or_default().insert(
+                        super::DispatchCaller {
+                            file: file.path.clone(),
+                            name: owner.map(|id| self.full_name(id)),
+                            line: owner.map_or(1, |id| self.symbols[id].name.at.line),
+                            kind: edge.kind,
+                        },
+                    );
+                }
+            }
+        }
         let mut unreachable_function_evidence = Vec::new();
         let deprecated_modules: BTreeSet<_> = if self.phase03 && !partial_sources {
             (0..self.files.len())
@@ -14401,8 +14431,9 @@ impl<'a> Graph<'a> {
                 continue;
             }
             if self.phase03
-                && let Some((key, definition)) = self.definition_context(id)
+                && let Some((key, mut definition)) = self.definition_context(id)
             {
+                definition.dispatch_callers = dispatch_callers.remove(&id).unwrap_or_default();
                 definitions.insert(key, definition);
             }
             if name == "_" || (name.starts_with("__") && name.ends_with("__")) {

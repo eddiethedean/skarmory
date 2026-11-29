@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 import tomllib
 from types import SimpleNamespace
 
+from phase03_dispatch import CALLBACK_SOURCE, DISPATCH_PROOF, callback_definitions, verify_dispatch
 from phase03_registry import (
     SDK_PREFIX as REGISTRY_SDK_PREFIX, TYPE_SDK_ABSTENTIONS, TYPE_SDK_CASES, analyzer_definitions,
     type_abstentions, verify_cache_and_workers, verify_sdk_registry, verify_type_evidence,
@@ -119,6 +120,8 @@ def patch_sdk_analysis(patch, item, analyze):
                 }
             elif item.nodeid.startswith(REGISTRY_SDK_PREFIX):
                 self.defs = analyzer_definitions(json.loads(report))
+            elif item.nodeid.startswith(f"{CALLBACK_SOURCE}::"):
+                self.defs = callback_definitions(json.loads(report))
             return report
 
     def reject_original(*args, **kwargs):
@@ -209,6 +212,8 @@ def qualification_report(case, path, options, report, scan=None):
 
     if key.startswith(REGISTRY_SDK_PREFIX):
         verify_sdk_registry(key, target, options, report, scan)
+    if DISPATCH_PROOF in case["prerequisites"]:
+        verify_dispatch(case, target, options, report, scan)
     if key in TYPE_SDK_CASES:
         if report["selected_paths"] != ["app.py", "routes.py"]:
             raise ValueError("Type registry replay changed the original two selected sources")

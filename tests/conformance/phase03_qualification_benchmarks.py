@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
+from phase03_dispatch import DISPATCH_PROOF, finite_calls
 from phase03_framework_corpus import MANIFEST as CORPUS_SOURCE, corpus_assertions
 from phase03_registry import (
     TYPE_BENCHMARK_EVIDENCE, TYPE_INPUTS, TYPE_PROOF, TYPE_SOURCE,
@@ -36,7 +37,11 @@ CORPUS_CASES = frozenset(
     f"{CORPUS_SOURCE}::{name}"
     for name in ("python-public-api-exports", "python-pyproject-entrypoint", "python-type-checking-imports", "python-dotted-path-registry")
 )
-_DEFAULT_CONFIDENCE_CASES = {"python-module-variable-same-name", "wildcard-provider-binding"}
+DISPATCH_BENCHMARKS = {
+    "finite-globals-dispatch": {("app.scale_a", "app.transform")},
+    "finite-inherited-method-registry": {("app.Formatter.render_a", "app.Formatter.render"), ("app.Formatter.render_b", "app.Formatter.render")},
+}
+_DEFAULT_CONFIDENCE_CASES = {"python-module-variable-same-name", "wildcard-provider-binding", *DISPATCH_BENCHMARKS}
 BENCHMARK_CASES = frozenset(
     f"{BENCHMARK_SOURCE}::{name}"
     for name in ("annotation-metadata-import-scope", "celery-task-entrypoints", "fastapi-route-used",
@@ -252,12 +257,13 @@ def run_manifest_cases(args, cases, scan_candidate):
         frozen_analyze = module.analyze
         calls = 0
         registry = None
+        dispatch = None
         original_native = None
         scan_options = None
         replacement = case_id in MIXED_REGISTRY_CASES and "reviewed_replacement" in case
 
         def analyze(path, **options):
-            nonlocal calls, registry, original_native, scan_options
+            nonlocal calls, registry, dispatch, original_native, scan_options
             calls += 1
             if _fixture_files(Path(path)) != expected_files:
                 raise ValueError("staged benchmark files differ from the pinned fixture tree")
@@ -278,6 +284,14 @@ def run_manifest_cases(args, cases, scan_candidate):
                     verify_cache_and_workers(path, native_options, report, lambda project, settings: json.loads(
                         scan_candidate(args.sdk_python, project, settings)
                     ))
+                if name in DISPATCH_BENCHMARKS:
+                    targets = finite_calls(report)
+                    if targets != DISPATCH_BENCHMARKS[name]:
+                        raise ValueError(f"Unexpected active benchmark dispatch: {targets}")
+                    verify_cache_and_workers(path, native_options, report, lambda project, settings: json.loads(
+                        scan_candidate(args.sdk_python, project, settings)
+                    ))
+                    dispatch = sorted(targets)
                 return raw
             raw = frozen_analyze(path, **options)
             if json.loads(raw)["analysis_summary"]["total_files"] != len(paths):
@@ -312,6 +326,7 @@ def run_manifest_cases(args, cases, scan_candidate):
             "grep-verification": calls == 1,
             TYPE_PROOF: registry is not None,
             FINITE_REGISTRY_PROOF: registry is not None,
+            DISPATCH_PROOF: dispatch is not None,
             "present and absent corpus categories, exact location ranges for object labels": corpus and passed,
             "simple kind/file/symbol match, strict_labels=false, original max_seconds when specified": (
                 not corpus and (passed or replacement and mixed_registry.unscored_original(case_id, outcome))
@@ -330,6 +345,8 @@ def run_manifest_cases(args, cases, scan_candidate):
             "fixture_sha256": fixture_hashes,
             "corpus" if corpus else "benchmark": outcome,
         }
+        if dispatch is not None:
+            result["dispatch"] = dispatch
         if replacement and args.mode == "candidate":
             result.update(
                 original_candidate_status="blocked" if mixed_registry.unscored_original(case_id, outcome) else result["status"],
