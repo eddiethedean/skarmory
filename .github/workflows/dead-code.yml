@@ -22,6 +22,7 @@ jobs:
       DEAD_CODE_GATE_REQUIRED: ${{ inputs.strict }}
       DEAD_CODE_SDK_VARIANT: linux-x86_64-cp311-python-sdk
       DEAD_CODE_SDK_FASTAPI_VARIANT: linux-x86_64-cp311-python-sdk-fastapi-0.141.1
+      DEAD_CODE_SDK_ACCELERATOR_VARIANT: linux-x86_64-cp311-python-and-skylos-fast-sdk
       DEAD_CODE_CLI_VARIANT: linux-x86_64-cp311-python-cli
       DEAD_CODE_ENGINE_VARIANT: linux-x86_64-cp311-python-engine
     steps:
@@ -233,6 +234,32 @@ jobs:
             --artifact target/release/skarmory \
             --candidate-revision "$(git rev-parse HEAD)" \
             --output phase03-evidence/cli.receipt.json
+      - name: Run the pinned accelerator and fallback SDK parity case
+        shell: bash
+        run: |
+          shopt -s nullglob
+          wheels=(phase03-wheel/*.whl)
+          test "${#wheels[@]}" -eq 1
+          accelerator_env="$RUNNER_TEMP/phase03-skylos-accelerator"
+          UV_PROJECT_ENVIRONMENT="$accelerator_env" uv sync --directory phase03-skylos \
+            --python "$(command -v python)" --frozen --extra test --no-install-project
+          python -m pip install 'maturin==1.16.0'
+          rustup toolchain install 1.96.0 --profile minimal
+          RUSTUP_TOOLCHAIN=1.96.0 maturin build --locked --manifest-path phase03-skylos/rust/Cargo.toml \
+            --interpreter "$accelerator_env/bin/python" --compatibility linux \
+            --out phase03-evidence/reference-accelerator
+          accelerator_wheels=(phase03-evidence/reference-accelerator/*.whl)
+          test "${#accelerator_wheels[@]}" -eq 1
+          uv pip install --python "$accelerator_env/bin/python" --no-deps "${accelerator_wheels[0]}"
+          "$accelerator_env/bin/python" tests/conformance/run_phase03_seed.py \
+            --upstream phase03-skylos \
+            --inventory tests/conformance/phase03-inventory.toml \
+            --variant "$DEAD_CODE_SDK_ACCELERATOR_VARIANT" \
+            --sdk-python "$RUNNER_TEMP/phase03-sdk/bin/python" \
+            --accelerator-wheel "${accelerator_wheels[0]}" \
+            --artifact "${wheels[0]}" \
+            --candidate-revision "$(git rev-parse HEAD)" \
+            --output phase03-evidence/sdk-accelerator.receipt.json
       - name: Run the native engine conformance shard
         run: |
           cargo test --locked --release -p skarmory_core --lib --no-run --message-format=json \
@@ -264,6 +291,10 @@ jobs:
             engine=$(<phase03-evidence/engine.path)
             evidence+=(--artifact "python-engine-tests=$engine")
           fi
+          accelerator_wheels=(phase03-evidence/reference-accelerator/*.whl)
+          if ((${#accelerator_wheels[@]} == 1)); then
+            evidence+=(--reference-accelerator "${accelerator_wheels[0]}")
+          fi
           for receipt in phase03-evidence/*.receipt.json; do
             evidence+=(--ledger "$receipt")
           done
@@ -290,7 +321,7 @@ jobs:
           for error in report["errors"]:
               if error != "the case and variant inventory is not complete":
                   raise SystemExit(error)
-          for layer in ("SDK", "SDK_FASTAPI", "CLI", "ENGINE"):
+          for layer in ("SDK", "SDK_FASTAPI", "SDK_ACCELERATOR", "CLI", "ENGINE"):
               variant = os.environ[f"DEAD_CODE_{layer}_VARIANT"]
               expected = {
                   case_id
@@ -315,6 +346,7 @@ jobs:
           path: |
             tests/conformance/phase03-inventory.toml
             phase03-skylos/uv.lock
+            phase03-skylos/rust/Cargo.lock
             tests/conformance/baselines/skylos-5.7.0.toml
             tests/conformance/baselines/skylos-5.7.0-phase03-fixtures.patch
             tests/conformance/baselines/skylos-5.7.0-fastapi-runtime.txt

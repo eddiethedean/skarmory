@@ -16,6 +16,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{FrontendError, Lines, Location, parse_source};
 
+mod unreachable;
+pub use unreachable::UnreachableTail;
+
 // Limit recursive walks and the depth of serialized facts.
 const MAX_NESTING: usize = 32;
 
@@ -106,6 +109,8 @@ pub struct ModuleFacts {
     pub first_named_condition: Option<Location>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub named_export_edit: Option<NamedExportEdit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreachable_tails: Vec<UnreachableTail>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -737,6 +742,11 @@ fn extract_module(source: &str, project_wildcards: bool) -> Result<ModuleFacts, 
         explicit_lazy_table_access: table_references.0,
         first_named_condition: named_condition.get(),
         named_export_edit: named_export_edit.into_inner(),
+        unreachable_tails: if project_wildcards {
+            unreachable::extract(&syntax.body, &lines)
+        } else {
+            Vec::new()
+        },
         empty,
         inline_ignores,
         noqa_f401_imports: noqa.aliases,

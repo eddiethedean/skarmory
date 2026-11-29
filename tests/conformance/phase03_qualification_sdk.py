@@ -1,0 +1,225 @@
+"""Controls for qualifying the installed SDK against original Skylos fixtures."""
+
+import ast
+import codecs
+import inspect
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import tomllib
+from types import SimpleNamespace
+
+SDK_SOURCE_ADMISSION = "installed-sdk-qualification-source-admission"
+_RUST_SOURCE = "test/test_dead_code_confidence.py"
+_RUST_TEST = "test_rust_dead_code_is_experimental_and_hidden_by_default"
+_RUST_CASE = f"{_RUST_SOURCE}::{_RUST_TEST}"
+_RUST_ASSERTION = 204
+_RUST_OMITTED = (205, 207, 208, 214, 215, 216)
+_PRAGMA_CASE = "test/test_dispatched_hook_precision.py::test_ignored_unused_method_does_not_protect_its_helper["
+_IGNORE_CASE = (
+    "test/test_analyzer.py::TestIgnorePragmas::"
+    "test_config_ignore_turns_off_exactly_the_named_rule[SKY-UC001-unreachable]"
+)
+_UNREACHABLE_RULE = "SKY-UC001"
+_UNREACHABLE_LOCATION = ("mod.py", 14)
+_SCAN_OPTIONS = {
+    "all_advice", "changed_files", "config_file", "enable_quality", "exclude_folders",
+    "generated_keep_paths", "grep_cache", "grep_verify", "skip_generated", "trace_file",
+}
+
+
+def validate_sdk_scope(case):
+    """Keep the approved Python assertion and the independent deferred Rust assertions."""
+    if case["id"] == _RUST_CASE and (
+        case["source"] != _RUST_SOURCE
+        or case["assertions"] != [f"{_RUST_SOURCE}:{_RUST_ASSERTION}"]
+        or case.get("omitted_assertions") != [f"{_RUST_SOURCE}:{n}" for n in _RUST_OMITTED]
+        or case.get("audit_deferred_milestone") != "0.8"
+    ):
+        raise ValueError("The mixed Rust fixture requires its original Python-only scope")
+
+
+def _python_part_of_rust_test(original):
+    filename = original.__code__.co_filename
+    tree = ast.parse(Path(filename).read_bytes(), filename=filename)
+    [test] = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == _RUST_TEST]
+    assertions = [node for node in test.body if isinstance(node, ast.Assert)]
+    expected = ast.parse('assert "py_dead" in names').body[0]
+    if (
+        original.__code__.co_firstlineno != test.lineno
+        or test.decorator_list
+        or tuple(node.lineno for node in assertions) != (_RUST_ASSERTION, *_RUST_OMITTED)
+        or ast.dump(assertions[0]) != ast.dump(expected)
+    ):
+        raise ValueError("The pinned mixed Rust test changed its Python scope")
+    # Compile the original fixture setup and assertion at their pinned locations.
+    test.body = test.body[:test.body.index(assertions[0]) + 1]
+    namespace = {}
+    exec(compile(ast.Module(body=[test], type_ignores=[]), filename, "exec", optimize=0),
+         original.__globals__, namespace)
+    return namespace[_RUST_TEST]
+
+
+def _candidate_inputs(signature, *args, **kwargs):
+    bound = signature.bind(*args, **kwargs)
+    bound.apply_defaults()
+    original = bound.arguments
+    path = original["path"]
+    options = {"conf": original.get("conf", original.get("thr", 60))}
+    for key, value in original.items():
+        if key in _SCAN_OPTIONS:
+            options[key] = value
+        elif key == "enable_dependency_hallucinations" and not original["enable_ai_defects"]:
+            # The upstream default has no effect with the AI-defect family disabled.
+            continue
+        elif key not in {"self", "path", "conf", "thr"} and value is not False and value is not None:
+            raise ValueError(f"Unsupported pinned SDK option {key}")
+    if os.environ.get("SKYLOS_ENABLE_VENV_ANALYSIS"):
+        raise ValueError("Pinned venv analysis requires a separate source-selection control")
+    if jobs := os.environ.get("SKYLOS_JOBS"):
+        if not jobs.isascii() or not jobs.isdecimal() or int(jobs) < 1:
+            raise ValueError(f"Unsupported pinned SDK worker count {jobs!r}")
+        options["workers"] = int(jobs)
+    return path, options
+
+
+def patch_sdk_analysis(patch, item, analyze):
+    """Use the installed SDK at the public analyzer boundaries reached by the pinned tests."""
+    import skylos.analyzer as reference
+
+    original = reference.analyze
+    original_class = reference.Skylos
+    public_signature = inspect.signature(original)
+    method_signature = inspect.signature(original_class.analyze)
+
+    def analyze_function(*args, **kwargs):
+        path, options = _candidate_inputs(public_signature, *args, **kwargs)
+        return analyze(path, **options)
+
+    class CandidateAnalyzer:
+        def analyze(self, *args, **kwargs):
+            path, options = _candidate_inputs(method_signature, self, *args, **kwargs)
+            report = analyze(path, **options)
+            if item.nodeid.startswith(_PRAGMA_CASE):
+                # The helper enumerates definitions before returning the audited findings.
+                self.defs = {
+                    key: SimpleNamespace(name=row["name"]) for key, row in json.loads(report)["definitions"].items()
+                }
+            return report
+
+    def reject_original(*args, **kwargs):
+        raise ValueError("Pinned fixture called an unadapted Skylos analyzer")
+
+    if item.nodeid == _RUST_CASE:
+        patch.setattr(item, "obj", _python_part_of_rust_test(item.obj))
+    for name, value in list(vars(item.module).items()):
+        if value is original:
+            patch.setattr(item.module, name, analyze_function)
+        elif value is original_class:
+            patch.setattr(item.module, name, CandidateAnalyzer)
+    patch.setattr(reference, "analyze", analyze_function)
+    patch.setattr(reference, "Skylos", CandidateAnalyzer)
+    patch.setattr(original_class, "analyze", reject_original)
+
+
+def _exact_coverage(target, report):
+    if target.is_dir():
+        sources = sorted(path.relative_to(target).as_posix() for path in target.rglob("*.py") if path.is_file())
+    elif target.is_file() and target.suffix == ".py":
+        sources = [target.name]
+    else:
+        raise ValueError(f"Pinned SDK fixture is not a Python source target: {target}")
+    coverage = report["coverage"]
+    if (
+        not sources or sorted(report["selected_paths"]) != sources
+        or coverage["status"] != "complete"
+        or coverage["selected_files"] != len(sources)
+        or coverage["extracted_files"] != len(sources)
+        or coverage["issues"] or report["analysis_errors"]
+    ):
+        raise ValueError(
+            "Expected complete native coverage of the pinned Python fixture "
+            f"{sources}; found {report['selected_paths']} with {report['coverage']}"
+        )
+
+
+def _verify_rule_scope(target, options, report, scan):
+    config = target / "pyproject.toml"
+    if (
+        tomllib.loads(config.read_text(encoding="utf-8"))
+        != {"tool": {"skylos": {"ignore": [_UNREACHABLE_RULE]}}}
+        or report["config_sources"] != [str(config)]
+        or options.get("enable_quality") is not True
+        or options.get("conf") != 0
+    ):
+        raise ValueError("The pinned rule-ignore fixture did not exercise its original configuration")
+    if any(row["rule_id"] == _UNREACHABLE_RULE for row in report["quality"]):
+        raise ValueError("The native scan did not honor the pinned SKY-UC001 ignore")
+    # Remove only the ignore directive from a copy of the exact original source.
+    # Absence in the pinned scan is meaningful only if the same rule runs here.
+    with TemporaryDirectory(prefix="skarmory-sdk-qualification-rule-") as directory:
+        control = Path(directory).resolve()
+        filename, line = _UNREACHABLE_LOCATION
+        control_source = control / filename
+        control_source.write_bytes((target / filename).read_bytes())
+        positive = control / "pyproject.toml"
+        positive.write_text("[tool.skylos]\nignore = []\n", encoding="utf-8")
+        paired = scan(control, options)
+        _exact_coverage(control, paired)
+        locations = [
+            (Path(row["file"]), row["line"]) for row in paired["quality"]
+            if row["rule_id"] == _UNREACHABLE_RULE
+        ]
+        if (
+            paired["config_sources"] != [str(positive)]
+            or locations != [(control_source, line)]
+        ):
+            raise ValueError("The unignored native scan did not report SKY-UC001 at the pinned location")
+        if any(
+            report[bucket] != paired[bucket] for bucket in ("unused_functions", "unused_classes", "unused_imports")
+        ):
+            raise ValueError("The pinned SKY-UC001 ignore changed unrelated dead-code findings")
+
+
+def qualification_report(case, path, options, report, scan=None):
+    """Prove admission of the exact pinned inputs and project only the required report fields."""
+    target = Path(path).resolve()
+    _exact_coverage(target, report)
+    if "grep_verify" in options and (
+        report["analysis_summary"]["grep_verify"]["enabled"] is not options["grep_verify"]
+    ):
+        raise ValueError("Native scan did not preserve the pinned grep setting")
+
+    key = case["id"]
+    if key == _RUST_CASE and (
+        report["selected_paths"] != ["app.py"]
+        or not (target / "Cargo.toml").is_file()
+        or not (target / "src/main.rs").is_file()
+    ):
+        raise ValueError("The mixed fixture must keep Rust controls on disk and scan only app.py")
+    if key == _IGNORE_CASE:
+        _verify_rule_scope(target, options, report, scan)
+    if key.startswith(_PRAGMA_CASE) and not any(
+        row["full_name"] == "app.Active.unused_method" and row["reason"] == "inline ignore comment"
+        for row in report["suppressed"]
+    ):
+        raise ValueError("The pinned inline pragma did not suppress the abandoned method")
+    if case["source"] == "test/test_public_api_documentation_precision.py":
+        pages = sorted((target / "docs").glob("api.*"))
+        if len(pages) != 1 or pages[0].suffix not in {".md", ".rst"} or not pages[0].read_bytes():
+            raise ValueError("The pinned documentation fixture did not stage its original API page")
+    if case["source"] == "test/test_utf8_bom_sources.py" and (
+        not (target / "app.py").read_bytes().startswith(codecs.BOM_UTF8)
+        or options.get("trace_file") is not False
+    ):
+        raise ValueError("The pinned BOM fixture requires original leading bytes and disabled trace")
+    if case["source"] == "test/test_python_branch_import_reads.py":
+        imports = []
+        for row in report["unused_imports"]:
+            filename = row["file"]
+            if filename not in report["selected_paths"]:
+                raise ValueError(f"Pinned import location is outside the native source scope: {filename!r}")
+            imports.append({**row, "file": str(target / filename)})
+        report = {**report, "unused_imports": imports}
+    return json.dumps(report)

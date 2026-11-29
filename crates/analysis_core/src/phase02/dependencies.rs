@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use serde::Serialize;
 
-use super::AnalyzedFile;
+use super::{AnalyzedFile, QualityFinding};
 use crate::Issue;
 use crate::preview_source::{Project, Stamp, read_snapshot, reject_symlink_components};
 
@@ -21,28 +21,8 @@ const MAX_INPUTS: usize = 256;
 const MAX_DIRECTORIES: usize = 512;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 
-#[derive(Debug, Serialize)]
-pub(super) struct Finding {
-    rule_id: &'static str,
-    kind: &'static str,
-    pub(super) severity: &'static str,
-    #[serde(rename = "type")]
-    finding_type: &'static str,
-    pub(super) name: String,
-    simple_name: String,
-    value: &'static str,
-    threshold: u8,
-    pub(super) message: String,
-    pub(super) file: String,
-    #[serde(skip)]
-    pub(super) relative_file: Option<String>,
-    basename: String,
-    pub(super) line: usize,
-    col: usize,
-}
-
-impl Finding {
-    fn new(name: String, declaration: &Declaration, root: &Path) -> Self {
+impl QualityFinding {
+    fn unused_dependency(name: String, declaration: &Declaration, root: &Path) -> Self {
         let located = declaration.path.starts_with(root);
         let (path, line) = if located {
             (declaration.path.as_path(), declaration.line)
@@ -131,7 +111,7 @@ impl Reason {
 }
 
 pub(super) struct Result {
-    pub(super) findings: Vec<Finding>,
+    pub(super) findings: Vec<QualityFinding>,
     pub(super) receipt: Receipt,
     pub(super) evidence: Vec<usage::Evidence>,
 }
@@ -231,7 +211,7 @@ pub(super) fn scan(
             abstained.push(name);
             reasons.extend(decision.reasons);
         } else {
-            findings.push(Finding::new(name, &declaration, root));
+            findings.push(QualityFinding::unused_dependency(name, &declaration, root));
         }
     }
     reasons.sort();

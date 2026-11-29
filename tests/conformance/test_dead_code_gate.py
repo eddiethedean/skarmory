@@ -117,7 +117,7 @@ port = "crates/analysis_core/tests/resolve.rs"
         }
 
     def run_gate(self, *receipts, artifacts=True, fixture_root=None, diagnostic_inventory=None,
-                 companion=None):
+                 companion=None, reference_accelerator=None):
         command = [
             sys.executable, str(GATE), "--inventory", str(self.inventory),
             "--candidate-revision", CANDIDATE, "--report", str(self.report),
@@ -126,6 +126,8 @@ port = "crates/analysis_core/tests/resolve.rs"
             command.extend(["--artifact", f"candidate={self.artifact}"])
         if companion is not None:
             command.extend(["--artifact", f"cli={companion}"])
+        if reference_accelerator is not None:
+            command.extend(["--reference-accelerator", str(reference_accelerator)])
         if fixture_root is not None:
             command.extend(["--fixture-root", str(fixture_root)])
         if diagnostic_inventory is not None:
@@ -191,6 +193,28 @@ port = "crates/analysis_core/tests/resolve.rs"
         self.assert_blocked(
             [self.receipt("python-engine"), sdk], "diagnostic receipts cannot qualify release cases",
         )
+
+    def test_accelerator_receipt_requires_the_exact_reference_wheel_and_lock(self):
+        self.write_inventory()
+        self.inventory.write_text(self.inventory.read_text().replace(
+            'backend = "python"', 'backend = "python-and-skylos-fast"', 1,
+        ))
+        wheel = self.folder / "accelerator.whl"
+        wheel.write_bytes(b"pinned reference accelerator wheel")
+        lock = tomllib.loads(BASELINE.read_text(encoding="utf-8"))["accelerator"]["lockfile_sha256"]
+        sdk = self.receipt("python-sdk")
+        sdk.update(reference_accelerator_sha256=digest(wheel), reference_accelerator_lock_sha256=lock)
+        engine = self.receipt("python-engine")
+        self.assert_blocked([sdk, engine], "pinned reference accelerator wheel is missing")
+        for field in ("reference_accelerator_sha256", "reference_accelerator_lock_sha256"):
+            with self.subTest(field=field):
+                self.assert_blocked(
+                    [{**sdk, field: "0" * 64}, engine], field,
+                    reference_accelerator=wheel,
+                )
+        run, report = self.run_gate(sdk, engine, reference_accelerator=wheel)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(report["reference_accelerator"]["sha256"], digest(wheel))
 
     def approved_click_receipt(self):
         case = "test/test_fastapi_truth_cycles.py::test_non_fastapi_click_scan_survives_reassigned_truth_alias"

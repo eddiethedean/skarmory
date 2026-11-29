@@ -108,6 +108,11 @@ pub fn run(path: &Path, options: &Options, settings: &Settings) -> Result<Outcom
     }
 
     let mut options = options.clone();
+    if settings.baseline.is_none() && settings.changed_files.as_ref().is_some_and(Vec::is_empty) {
+        // Empty file scope has no reportable candidates to verify. Baseline
+        // accounting still uses verified findings from the full project.
+        options.grep_verify = Some(false);
+    }
     let rules = parse_rules(&settings.rules)?;
     if !rules.is_empty() {
         options.quality_only = rules.len() == 1 && rules.contains(super::dependencies::RULE);
@@ -216,6 +221,10 @@ pub fn run(path: &Path, options: &Options, settings: &Settings) -> Result<Outcom
         report
             .categories
             .retain(|item| rules.contains(item.rule_id));
+        report
+            .quality
+            .iter_mut()
+            .for_each(|quality| quality.retain(|item| rules.contains(item.rule_id)));
     }
     if let Some(output) = &settings.write_baseline {
         report.analysis_summary.baseline = Some(baseline::write(output, &report)?);

@@ -264,6 +264,8 @@ def read_inventory(path):
         ):
             raise ValueError(f"{case_id}: reference_xfail must name a mapped assertion")
         string_list(case, "prerequisites", unique=True)
+        if "audit_prerequisites" in case:
+            string_list(case, "audit_prerequisites", required=True, unique=True)
         string_list(case, "omitted_assertions", unique=True)
         replacement_layer = None
         if "reviewed_replacement" in case:
@@ -601,7 +603,7 @@ def verify_ledger(ledger, identity, cases, deferred_ids, errors):
 
 def evaluate(
     inventory_path, candidate_revision, artifact_inputs, ledger_paths, fixture_root=None,
-    *, diagnostic_inventory=None,
+    *, diagnostic_inventory=None, reference_accelerator=None,
 ):
     report = {
         "schema_version": SCHEMA_VERSION,
@@ -669,6 +671,17 @@ def evaluate(
         except OSError as error:
             errors.append(f"{role}: {error}")
 
+    accelerator_digest = None
+    if reference_accelerator is not None:
+        try:
+            accelerator_digest = sha256(reference_accelerator)
+            report["reference_accelerator"] = {
+                "name": reference_accelerator.name,
+                "sha256": accelerator_digest,
+            }
+        except OSError as error:
+            errors.append(f"reference accelerator: {error}")
+
     deferred_variants = variants.keys() - expected.keys()
     ledgers = [
         ledger for ledger in load_ledgers(ledger_paths, errors)
@@ -699,6 +712,14 @@ def evaluate(
                 "environment": variant["environment"],
                 "artifact_sha256": artifact.get("sha256"),
             }
+            if variant["backend"] == "python-and-skylos-fast" and any(case["port"] for case in cases.values()):
+                if accelerator_digest is None:
+                    variant_errors.append(f"{variant_id}: pinned reference accelerator wheel is missing")
+                baseline = tomllib.loads(BASELINE.read_text(encoding="utf-8"))
+                identity.update(
+                    reference_accelerator_sha256=accelerator_digest,
+                    reference_accelerator_lock_sha256=baseline["accelerator"]["lockfile_sha256"],
+                )
             results = verify_ledger(
                 by_variant[variant_id], identity, cases, deferred_by_variant[variant_id], variant_errors,
             )
@@ -801,11 +822,12 @@ def main():
     parser.add_argument("--artifact", action="append", default=[], metavar="ROLE=PATH")
     parser.add_argument("--ledger", type=Path, action="append", default=[])
     parser.add_argument("--fixture-root", type=Path, help="checkout or directory containing reviewed fixtures")
+    parser.add_argument("--reference-accelerator", type=Path, help="locked Skylos accelerator wheel used for reference parity")
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     report = evaluate(
         args.inventory, args.candidate_revision, args.artifact, args.ledger, args.fixture_root,
-        diagnostic_inventory=args.diagnostic_inventory,
+        diagnostic_inventory=args.diagnostic_inventory, reference_accelerator=args.reference_accelerator,
     )
     args.report.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     for error in report["errors"]:

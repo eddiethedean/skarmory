@@ -144,14 +144,20 @@ scope and limits are recorded in the [language plan](language-frontends.md#exist
 | Git diff, baselines, and gates | Build findings from the full selected head snapshot before changed-line filtering. Compare complete base and head analyses for impact mode, including changes to unchanged code. Add versioned baselines and a configurable dead-code gate. | Remove a caller while leaving its callee unchanged. Check stable identity across line shifts, already-dead symbols, incomplete base and head snapshots, and stale baselines. Test strict and non-strict verdicts independently of scan coverage. | [#49](https://github.com/eddiethedean/skarmory/issues/49) |
 | Dead-code cleanup | Produce a review queue and read-only patch previews for eligible findings. Implement explicitly requested edit application and rollback where required by upstream tests. Define effects and applicability per transformation and attach a source fingerprint to each preview. | Cover a safe preview, an import or definition with observable effects, and source changes after the scan. Revalidate the fingerprint before applying a patch. Exercise pinned Python cleanup assertions; defer TypeScript-specific cases to Phase 0.7. | [#50](https://github.com/eddiethedean/skarmory/issues/50) |
 
+### Unreachable Python statements
+
+`--quality` and the SDK's `enable_quality=True` also check for statements
+that follow an explicit `return`, `raise`, `break`, or `continue` in the
+same Python suite. The bounded `SKY-UC001` check reports the first such
+statement at its original location and respects configured rule ignores.
+
 ### Unused Python dependencies
 
 Enable Python `SKY-U005` with `skarmory --profile skylos-0.3 --quality .`,
 `--select SKY-U005`, or the CLI configuration key `quality_enabled = true`.
 The SDK uses `analyze(path, profile="skylos-0.3", enable_quality=True)`.
 `--quality` adds this rule to the Python dead-code scan. `--select SKY-U005`
-runs the dependency rule on its own. The Phase 0.3 quality selection currently
-covers this Python rule.
+runs the dependency rule on its own.
 
 The declaration inventory reads PEP 621 runtime dependencies, conventional
 requirements inputs, `setup.cfg` and static `setup.py`. Requirements includes

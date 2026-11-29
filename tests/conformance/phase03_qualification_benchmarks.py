@@ -1,0 +1,307 @@
+"""Run the pinned Phase 0.3 benchmark scorers on verified Python inputs."""
+
+import hashlib
+import json
+import subprocess
+from pathlib import Path
+from unittest.mock import patch
+
+from phase03_framework_corpus import MANIFEST as CORPUS_SOURCE, corpus_assertions
+
+BENCHMARK_SOURCE = "benchmarks/dead_code/manifest.json"
+CORPUS_CASES = frozenset(
+    f"{CORPUS_SOURCE}::{name}"
+    for name in ("python-public-api-exports", "python-pyproject-entrypoint", "python-type-checking-imports")
+)
+BENCHMARK_CASES = frozenset(
+    f"{BENCHMARK_SOURCE}::{name}"
+    for name in ("annotation-metadata-import-scope", "celery-task-entrypoints", "fastapi-route-used",
+                 "package-entrypoints")
+)
+MANIFEST_CASES = CORPUS_CASES | BENCHMARK_CASES
+
+CORPUS_ABSENT = "test/test_corpus_ci.py::test_manifest_runner_reports_absent_violation"
+CORPUS_SCOPE = (
+    "test/test_corpus_ci_completeness.py::test_declared_file_scope_does_not_use_neighbouring_callers"
+)
+CORPUS_SYNTAX = (
+    "test/test_corpus_ci_completeness.py::test_real_parse_error_is_unscored_and_valid_twin_passes"
+)
+IMPORT_IDENTITY = (
+    "test/test_dead_code_benchmark.py::test_same_external_import_in_another_file_does_not_rescue_unused_local_import"
+)
+BENCHMARK_SYNTAX = (
+    "test/test_dead_code_benchmark_completeness.py::test_real_syntax_error_cannot_pass_used_only_contract"
+)
+WRAPPER_CASES = frozenset({CORPUS_ABSENT, CORPUS_SCOPE, CORPUS_SYNTAX, IMPORT_IDENTITY, BENCHMARK_SYNTAX})
+
+DISABLED_ANALYSIS = {"enable_danger": False, "enable_secrets": False}
+STATIC_SCAN = {
+    "trace_file": False,
+    "grep_cache": False,
+    "enable_ai_defects": False,
+    "enable_sca": False,
+    "enable_dependency_hallucinations": False,
+}
+BENCHMARK_OPTIONS = {"conf": 0, "enable_quality": False, "grep_verify": True, **DISABLED_ANALYSIS}
+CORPUS_OPTIONS = {**BENCHMARK_OPTIONS, **STATIC_SCAN}
+BENCHMARK_SYNTAX_OPTIONS = {**BENCHMARK_OPTIONS, **STATIC_SCAN, "conf": 60}
+IMPORT_OPTIONS = {"conf": 0, "grep_verify": False}
+
+# Each entry names the staged scan target, exactly selected source files and any
+# required parse-error location. Only the original invalid twins are allowed to
+# submit incomplete analysis to the scorer.
+WRAPPER_SCANS = {
+    CORPUS_ABSENT: (("bad_case", ("demo.py",), None),),
+    CORPUS_SCOPE: (("app.py", ("app.py",), None),),
+    CORPUS_SYNTAX: (("sample", ("app.py",), None), ("sample", ("app.py",), 6)),
+    IMPORT_IDENTITY: ((None, ("unused_import.py", "used_import.py"), None),),
+    BENCHMARK_SYNTAX: (("valid", ("app.py",), None), ("invalid", ("app.py",), 6)),
+}
+WRAPPER_OPTIONS = {
+    CORPUS_ABSENT: CORPUS_OPTIONS,
+    CORPUS_SCOPE: CORPUS_OPTIONS,
+    CORPUS_SYNTAX: CORPUS_OPTIONS,
+    IMPORT_IDENTITY: IMPORT_OPTIONS,
+    BENCHMARK_SYNTAX: BENCHMARK_SYNTAX_OPTIONS,
+}
+
+WRAPPER_PREREQUISITES = {
+    CORPUS_ABSENT: {
+        "Use the original tiny Python fixture and contradictory absent label. run real analysis.",
+    },
+    CORPUS_SCOPE: {
+        "locked CPython 3.11", "original test fixtures and source scope",
+        "Real scan of one Python file reports unused paint_banner even with an external selected-directory sibling that calls it.",
+    },
+    CORPUS_SYNTAX: {
+        "locked CPython 3.11", "original test fixtures and source scope",
+        "Real malformed Python pass cannot consume matcher assertions. a valid sibling passes.",
+    },
+    IMPORT_IDENTITY: {
+        "Keep both original same-name imports and analyze the real two-file project.",
+    },
+    BENCHMARK_SYNTAX: {
+        "locked CPython 3.11", "original test fixtures and source scope",
+        "Real valid and malformed twins preserve one true negative and a separately unscored candidate.",
+    },
+}
+
+
+def _sdk_options(options, expected):
+    if options != expected:
+        raise ValueError(f"pinned benchmark scan options changed: expected {expected}, found {options}")
+    # The native compatibility API has no secondary AI, security, or SCA
+    # scanners. These options are required disabled at the call boundary above.
+    return {name: value for name, value in options.items() if name not in {
+        "enable_danger", "enable_secrets", "enable_ai_defects", "enable_sca",
+    }}
+
+
+def _verify_native_scan(report, paths, options, parse_line=None):
+    coverage = report["coverage"]
+    summary = report["analysis_summary"]
+    if (
+        sorted(report["selected_paths"]) != list(paths)
+        or coverage["selected_files"] != len(paths)
+        or summary["total_files"] != len(paths)
+        or report["confidence_threshold"] != options["conf"]
+        or summary["grep_verify"]["enabled"] is not options["grep_verify"]
+    ):
+        raise ValueError(f"native benchmark scan did not preserve scope and options: {coverage!r}")
+
+    errors = report["analysis_errors"]
+    if parse_line is None:
+        if (
+            coverage["status"] != "complete"
+            or coverage["extracted_files"] != len(paths)
+            or coverage["issues"]
+            or errors
+        ):
+            raise ValueError(f"native benchmark scan requires complete coverage: {coverage!r}")
+    elif (
+        coverage["status"] != "incomplete"
+        or coverage["extracted_files"] != 0
+        or [(issue["kind"], issue["path"], issue["line"]) for issue in coverage["issues"]]
+        != [("parse_error", paths[0], parse_line)]
+        or [(issue["kind"], issue["file"], issue["line"]) for issue in errors]
+        != [("parse_error", paths[0], parse_line)]
+    ):
+        raise ValueError(f"native benchmark scan did not report the pinned parse failure: {coverage!r}")
+
+
+def _fixture_files(target):
+    if target.is_file():
+        return {target.name: target.read_bytes()}
+    return {path.relative_to(target).as_posix(): path.read_bytes()
+            for path in target.rglob("*") if path.is_file()}
+
+
+def _fixture_tree(upstream, manifest, original, expected_files):
+    target = (manifest.parent / original["path"]).resolve()
+    prefix = target.relative_to(upstream)
+    tracked = subprocess.check_output(
+        ["git", "ls-files", "-z", "--", prefix.as_posix()], cwd=upstream,
+    ).decode("utf-8").split("\0")
+    names = {name for name in tracked if name}
+    if not names or names != set(expected_files):
+        raise ValueError("the benchmark inventory must name exactly the pinned fixture tree")
+    anchor = prefix.parent if target.is_file() else prefix
+    actual = {}
+    hashes = {}
+    for name in sorted(names):
+        content = (upstream / name).read_bytes()
+        actual[Path(name).relative_to(anchor).as_posix()] = content
+        hashes[name] = hashlib.sha256(content).hexdigest()
+    return actual, hashes
+
+
+def _dead_code_assertions(original):
+    labels = ["complete analysis before grading"]
+    for mode in ("unused", "used"):
+        labels.extend(
+            f"{mode}:{item['kind']}:{item['file']}:{item['symbol']}"
+            for item in original["expect"].get(mode, ())
+        )
+    if budget := original.get("budget"):
+        labels.append(f"max_seconds: {budget['max_seconds']}")
+    return labels
+
+
+def run_manifest_cases(args, cases, scan_candidate):
+    """Run only the exact selected manifest cases and preserve scorer results."""
+    from skylos.benchmarks import corpus_ci, dead_code
+
+    if cases.keys() - MANIFEST_CASES:
+        raise ValueError("unknown Phase 0.3 qualification benchmark")
+    results = {}
+    for case_id, case in cases.items():
+        source, _, name = case_id.partition("::")
+        manifest = args.upstream / source
+        module = corpus_ci if case_id in CORPUS_CASES else dead_code
+        corpus = module is corpus_ci
+        [original] = [entry for entry in module.load_manifest(manifest)["cases"] if entry["id"] == name]
+        expected_files, fixture_hashes = _fixture_tree(args.upstream, manifest, original, case["fixtures"])
+        paths = tuple(sorted(path for path in expected_files if path.endswith(".py")))
+        if not paths or source != case["source"] or original.get("scan_paths"):
+            raise ValueError(f"{case_id}: expected an entire pinned Python fixture tree")
+        expectations = corpus_assertions(original) if corpus else _dead_code_assertions(original)
+        if case["assertions"] != expectations:
+            raise ValueError(f"{case_id}: inventory changes the pinned scorer assertions")
+
+        frozen_analyze = module.analyze
+        calls = 0
+
+        def analyze(path, **options):
+            nonlocal calls
+            calls += 1
+            if _fixture_files(Path(path)) != expected_files:
+                raise ValueError("staged benchmark files differ from the pinned fixture tree")
+            native_options = _sdk_options(options, CORPUS_OPTIONS if corpus else BENCHMARK_OPTIONS)
+            if args.mode == "candidate":
+                raw = scan_candidate(args.sdk_python, path, native_options)
+                _verify_native_scan(json.loads(raw), paths, native_options)
+                return raw
+            raw = frozen_analyze(path, **options)
+            if json.loads(raw)["analysis_summary"]["total_files"] != len(paths):
+                raise ValueError("reference benchmark did not analyze the declared Python scope")
+            return raw
+
+        extra = {} if corpus else {"scanner": "skylos", "strict_labels": False}
+        with patch.object(module, "analyze", analyze):
+            summary = module.run_manifest(manifest, selected_cases={name}, **extra)
+        outcome, = summary["cases"]
+        if calls != 1 or outcome["id"] != name or summary.get("skipped_cases"):
+            raise ValueError(f"{case_id}: pinned scorer did not run exactly once")
+        if _fixture_tree(args.upstream, manifest, original, case["fixtures"])[1] != fixture_hashes:
+            raise ValueError(f"{case_id}: pinned fixture changed during scoring")
+        passed = outcome["scored"] and outcome["analysis_status"] == "complete" and not outcome["failures"]
+        if corpus:
+            passed = passed and outcome["checked_expectation_count"] == len(expectations)
+        else:
+            expected_unused = len(original["expect"].get("unused", ()))
+            expected_used = len(original["expect"].get("used", ()))
+            passed = passed and (
+                outcome["true_positives"] == expected_unused
+                and outcome["true_negatives"] == expected_used
+                and outcome["false_negatives"] == outcome["false_positives"] == 0
+                and outcome["symbol_identity"] == "simple"
+            )
+
+        checks = {
+            "installed-sdk": args.mode == "candidate",
+            "tracked fixture tree available": calls == 1,
+            "confidence=0": calls == 1,
+            "grep-verification": calls == 1,
+            "present and absent corpus categories, exact location ranges for object labels": corpus and passed,
+            "simple kind/file/symbol match, strict_labels=false, original max_seconds when specified": (
+                not corpus and passed
+            ),
+        }
+        prerequisites = {
+            name: "passed" if checks.get(name) else "blocked" for name in case["prerequisites"]
+        }
+        verified = passed and (
+            args.mode == "reference" or all(status == "passed" for status in prerequisites.values())
+        )
+        results[case_id] = {
+            "status": "passed" if verified else "failed",
+            "assertions": expectations if passed else [],
+            "prerequisites": prerequisites,
+            "fixture_sha256": fixture_hashes,
+            "corpus" if corpus else "benchmark": outcome,
+        }
+    return results
+
+
+class BenchmarkWrapper:
+    """Supply real SDK reports at the exact analyzer call in a pinned test."""
+
+    def __init__(self, key, scan):
+        self.key = key
+        self.scan = scan
+        self.observed = []
+
+    def install(self, patch, item):
+        from skylos.benchmarks import corpus_ci, dead_code
+
+        if self.key == IMPORT_IDENTITY:
+            patch.setattr(item.module, "analyze", self.analyze)
+        else:
+            module = dead_code if self.key == BENCHMARK_SYNTAX else corpus_ci
+            patch.setattr(module, "analyze", self.analyze)
+
+    def analyze(self, path, **options):
+        checks = WRAPPER_SCANS[self.key]
+        if len(self.observed) >= len(checks):
+            raise ValueError("pinned wrapper ran an unexpected additional scan")
+        name, paths, parse_line = checks[len(self.observed)]
+        target = Path(path)
+        if name is not None and target.name != name:
+            raise ValueError(f"pinned wrapper changed scan target: expected {name}, found {target.name}")
+        if tuple(sorted(_fixture_files(target))) != paths:
+            raise ValueError(f"pinned wrapper changed the isolated Python source scope: {paths}")
+        if self.key == CORPUS_SCOPE and (
+            not target.is_file() or tuple(target.parent.iterdir()) != (target,)
+        ):
+            raise ValueError("pinned corpus single-file case was not isolated from its neighboring caller")
+        native_options = _sdk_options(options, WRAPPER_OPTIONS[self.key])
+        raw = self.scan(path, native_options)
+        report = json.loads(raw)
+        _verify_native_scan(report, paths, native_options, parse_line)
+        self.observed.append({
+            "selected_paths": report["selected_paths"],
+            "coverage": report["coverage"],
+        })
+        return raw
+
+    @property
+    def proved(self):
+        return len(self.observed) == len(WRAPPER_SCANS[self.key])
+
+    @property
+    def prerequisites(self):
+        return (
+            WRAPPER_PREREQUISITES[self.key] | {"installed-sdk"}
+            if self.proved else set()
+        )

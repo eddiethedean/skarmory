@@ -11,9 +11,11 @@ from unittest.mock import patch
 from xml.etree import ElementTree
 
 from phase03_fastapi import import_scope_report, verify_wheels
+from phase03_qualification_controls import EMPTY_SCOPE
 from run_phase03_seed import (
     CHANGED_FILE_SCOPE,
     CORPUS_SOURCE,
+    EMPTY_SCOPE_ASSERTION,
     FACT_CACHE_CASES,
     FUNCTION_CACHE,
     FUNCTION_CACHE_CASE,
@@ -231,6 +233,22 @@ def original_assertions(stop, value):
 
 
 class AssertionTraceTests(unittest.TestCase):
+    def test_empty_changed_scope_sentinel_is_pinned_to_its_call_and_case(self):
+        source, line = EMPTY_SCOPE_ASSERTION.rsplit(":", 1)
+        case = {"source": source, "assertions": [EMPTY_SCOPE_ASSERTION]}
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            target = root / source
+            target.parent.mkdir()
+            prefix = "\n" * (int(line) - 1)
+            target.write_text(prefix + "mock_grep.assert_not_called()\n", encoding="utf-8")
+            self.assertEqual(case_assertion_sources(root, {EMPTY_SCOPE: case}), {EMPTY_SCOPE: {source}})
+            with self.assertRaisesRegex(ValueError, "outside original assertions"):
+                case_assertion_sources(root, {f"{source}::test_other": case})
+            target.write_text(prefix + "assert True\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "outside original assertions"):
+                case_assertion_sources(root, {EMPTY_SCOPE: case})
+
     def test_unreached_and_failed_assertions_earn_no_credit(self):
         start = original_assertions.__code__.co_firstlineno
         source = Path(__file__).name

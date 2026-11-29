@@ -68,6 +68,19 @@ from phase03_fastapi import (
 )
 from phase03_framework_corpus import MANIFEST as CORPUS_SOURCE
 from phase03_framework_corpus import corpus_assertions, framework_cases, score_corpus
+from phase03_qualification_benchmarks import MANIFEST_CASES, WRAPPER_CASES, BenchmarkWrapper, run_manifest_cases
+from phase03_qualification_controls import (
+    ACCELERATOR_CASE,
+    ACCELERATOR_VARIANT,
+    EMPTY_SCOPE,
+    PACKAGE_CLI_CASES,
+    SDK_CONTROL_CASES,
+    AcceleratorReplay,
+    ControlReplay,
+    PackageIdentityCli,
+    verify_reference_accelerator,
+)
+from phase03_qualification_sdk import SDK_SOURCE_ADMISSION, patch_sdk_analysis, qualification_report, validate_sdk_scope
 
 PORT = "tests/conformance/run_phase03_seed.py"
 WORKER_TIMEOUT_SECONDS = 180
@@ -99,6 +112,11 @@ CHANGED_FILE_CASES = {
 }
 CHANGED_FILE_SCOPE = "installed-sdk-changed-file-scope"
 SDK_CLI_PARITY = "installed-sdk-native-cli-parity"
+SDK_QUALIFICATION_CONTROLS = "installed-sdk-qualification-controls"
+SDK_ACCELERATOR_PARITY = "installed-sdk-qualification-accelerator-parity"
+REFERENCE_ACCELERATOR = "pinned-skylos-accelerator"
+CLI_PACKAGE_IDENTITY = "native-cli-package-identity"
+EMPTY_SCOPE_ASSERTION = "test/test_grep_verify.py:3305"
 JSON_PROVIDER_CASE = "test/test_provider_method_precision.py::test_stdlib_module_call_does_not_consume_a_unique_local_method["
 PROVIDER_METHOD_EVIDENCE = "native-provider-method-evidence"
 PROJECT_VENV_CASE = (
@@ -284,7 +302,9 @@ def port_cases(args):
         raise ValueError(f"not a required Phase 0.3 variant: {args.variant}")
     variant = variants[args.variant]
     layer = variant["layer"]
-    if layer not in {"sdk", "cli", "engine"} or variant["backend"] != "python":
+    accelerator = args.variant == ACCELERATOR_VARIANT
+    backend = "python-and-skylos-fast" if accelerator else "python"
+    if layer not in {"sdk", "cli", "engine"} or variant["backend"] != backend:
         raise ValueError("the seed runner requires a Python backend SDK, CLI, or engine variant")
     port = "diagnostic_port" if args.diagnostics else "port"
     cases = {key: case for key, case in expected[args.variant].items() if case.get(port) == PORT}
@@ -295,14 +315,35 @@ def port_cases(args):
     ):
         raise ValueError("a mapped engine case requires a registered native port and engine variant")
     if layer == "cli" and any(
-        key not in CONTROL_PAIR_CASES and key not in CLEANUP_CASES and key not in CLEANUP_EXECUTION_CASES
+        key not in CONTROL_PAIR_CASES and key not in PACKAGE_CLI_CASES
+        and key not in CLEANUP_CASES and key not in CLEANUP_EXECUTION_CASES
         and case["source"] not in WORKFLOW_SOURCES
         for key, case in cases.items()
     ):
         raise ValueError("missing native CLI adapter for a mapped case")
     if layer == "sdk" and args.sdk_python is None:
         raise ValueError("--sdk-python is required for the SDK variant")
+    accelerator_wheel = getattr(args, "accelerator_wheel", None)
+    if accelerator and (layer != "sdk" or set(cases) != {ACCELERATOR_CASE} or accelerator_wheel is None):
+        raise ValueError("the accelerator SDK variant requires its pinned case and --accelerator-wheel")
+    if not accelerator and (ACCELERATOR_CASE in cases or accelerator_wheel is not None):
+        raise ValueError("the accelerator case and wheel require the accelerator SDK variant")
     for key, case in cases.items():
+        prerequisites = set(case["prerequisites"])
+        if (SDK_QUALIFICATION_CONTROLS in prerequisites) != (key in SDK_CONTROL_CASES):
+            raise ValueError(f"{key}: unexpected SDK qualification control")
+        if (CLI_PACKAGE_IDENTITY in prerequisites) != (key in PACKAGE_CLI_CASES):
+            raise ValueError(f"{key}: unexpected CLI package-identity control")
+        if prerequisites.intersection({REFERENCE_ACCELERATOR, SDK_ACCELERATOR_PARITY}) != (
+            {REFERENCE_ACCELERATOR, SDK_ACCELERATOR_PARITY} if accelerator else set()
+        ):
+            raise ValueError(f"{key}: missing or unexpected accelerator evidence requirement")
+        if (key in SDK_CONTROL_CASES or SDK_SOURCE_ADMISSION in prerequisites) and layer != "sdk":
+            raise ValueError(f"{key}: source admission control requires the installed SDK")
+        if key in PACKAGE_CLI_CASES and layer != "cli":
+            raise ValueError(f"{key}: package-identity control requires the native CLI")
+        if SDK_SOURCE_ADMISSION in prerequisites:
+            validate_sdk_scope(case)
         if (SDK_CLI_PARITY in case["prerequisites"]) != (key == SDK_CLI_PARITY_CASE):
             raise ValueError("missing native CLI adapter for a mapped SDK parity case")
         runtime_proof = provider_prerequisite(key)
@@ -437,16 +478,27 @@ def case_assertion_sources(upstream, cases):
                 assertions_by_source[source] = {
                     f"{source}:{node.lineno}"
                     for node in ast.walk(tree)
-                    if isinstance(node, ast.Assert) or (
-                        source == INCLUDE_SOURCE and isinstance(node, ast.With)
-                        and any(
-                            isinstance(item.context_expr, ast.Call)
-                            and ast.unparse(item.context_expr.func) == "pytest.raises"
-                            for item in node.items
+                    if (
+                        isinstance(node, ast.Assert) or (
+                            source == INCLUDE_SOURCE and isinstance(node, ast.With)
+                            and any(
+                                isinstance(item.context_expr, ast.Call)
+                                and ast.unparse(item.context_expr.func) == "pytest.raises"
+                                for item in node.items
+                            )
                         )
-                    )
+                    ) and f"{source}:{node.lineno}" != EMPTY_SCOPE_ASSERTION
                 }
-            if assertion not in assertions_by_source[source]:
+                if source == EMPTY_SCOPE_ASSERTION.rpartition(":")[0] and any(
+                    isinstance(node, ast.Expr)
+                    and f"{source}:{node.lineno}" == EMPTY_SCOPE_ASSERTION
+                    and ast.unparse(node) == "mock_grep.assert_not_called()"
+                    for node in ast.walk(tree)
+                ):
+                    assertions_by_source[source].add(EMPTY_SCOPE_ASSERTION)
+            if assertion not in assertions_by_source[source] or (
+                assertion == EMPTY_SCOPE_ASSERTION and key != EMPTY_SCOPE
+            ):
                 raise ValueError(f"{key}: inventory points outside original assertions")
             sources.add(source)
         sources_by_case[key] = sources
@@ -633,14 +685,23 @@ def pytest_worker(args):
     import pytest
 
     benchmark = cases.pop(BENCHMARK_CASE, None)
+    manifest_cases = {key: cases.pop(key) for key in tuple(cases) if key in MANIFEST_CASES}
     corpus = {key: case for key, case in cases.items() if case["source"] == CORPUS_SOURCE}
     cases = {key: case for key, case in cases.items() if key not in corpus}
     sys.path.insert(0, str(args.upstream))
-    sys.modules["skylos_fast"] = None
+    accelerator = args.variant == ACCELERATOR_VARIANT
+    if not accelerator:
+        sys.modules["skylos_fast"] = None
+    else:
+        from phase03_reference import BASELINE
+        import tomllib
+
+        lock_digest = tomllib.loads(BASELINE.read_text(encoding="utf-8"))["accelerator"]["lockfile_sha256"]
+        verify_reference_accelerator(args.upstream, args.accelerator_wheel, lock_digest)
     from skylos.core.fast import FAST_AVAILABLE
 
-    if FAST_AVAILABLE:
-        raise RuntimeError("reference case requires the Python backend")
+    if FAST_AVAILABLE != accelerator:
+        raise RuntimeError(f"reference backend did not match the required {variant['backend']} variant")
     assertion_sources = case_assertion_sources(args.upstream, cases)
 
     live_router = bool(cases) and set(cases) == FASTAPI_CASES and all(
@@ -681,6 +742,8 @@ def pytest_worker(args):
             self.import_scope_prerequisites = {}
             self.runtime_results = {}
             self.replacements = {}
+            self.qualification_proofs = {}
+            self.benchmark_scans = {}
 
         @pytest.hookimpl(wrapper=True)
         def pytest_runtest_call(self, item):
@@ -693,6 +756,16 @@ def pytest_worker(args):
             scans_with_cache = []
             fact_cache = None
             parity_cli = None
+            qualification = set()
+            control = None
+            wrapper = None
+            accelerator_replay = None
+
+            def scan_raw(path, options):
+                return scan_candidate(args.sdk_python, path, options)
+
+            def scan(path, options):
+                return json.loads(scan_raw(path, options))
 
             def analyze(path, **options):
                 runtime = provider_prerequisite(key)
@@ -856,6 +929,14 @@ def pytest_worker(args):
                     for issue in report.get("runtime_evidence_issues", [])
                 ):
                     self.trace_rejections.add(key)
+                if control is not None:
+                    projected = control.observe(path, options, report)
+                    qualification.add(SDK_SOURCE_ADMISSION)
+                    return json.dumps(projected)
+                if SDK_SOURCE_ADMISSION in case["prerequisites"]:
+                    projected = qualification_report(case, path, options, report, scan)
+                    qualification.add(SDK_SOURCE_ADMISSION)
+                    return projected
                 if "native-framework-evidence" in case["prerequisites"]:
                     self.framework_evidence.add(key)
                     if "native-unittest-evidence" in case["prerequisites"]:
@@ -893,7 +974,10 @@ def pytest_worker(args):
 
                         patch.setattr(item.module, "default_search_dirs", project_venv_roots)
                     if variant["layer"] == "cli":
-                        if key in CONTROL_PAIR_CASES:
+                        if key in PACKAGE_CLI_CASES:
+                            cli = PackageIdentityCli(args.artifact, item.funcargs["tmp_path"], key)
+                            patch.setattr(item.module, "subprocess", cli)
+                        elif key in CONTROL_PAIR_CASES:
                             cli = PairedSourceCli(args.artifact)
                             patch.setattr(item.module, "subprocess", cli)
                         elif key in CLEANUP_CASES:
@@ -912,6 +996,19 @@ def pytest_worker(args):
                         else:
                             cli = WorkflowCaseCli(args.artifact, item.funcargs["tmp_path"], key)
                             patch.setattr(item.module.cli, "main", cli.run)
+                    elif key in WRAPPER_CASES:
+                        wrapper = BenchmarkWrapper(key, scan_raw)
+                        wrapper.install(patch, item)
+                    elif key == ACCELERATOR_CASE:
+                        accelerator_replay = AcceleratorReplay(
+                            item.funcargs["tmp_path"], scan,
+                            item.module._run_dead_code_parity_scans_in_subprocess,
+                        )
+                        patch.setattr(item.module, "_run_dead_code_parity_scans_in_subprocess", accelerator_replay.run)
+                    elif SDK_SOURCE_ADMISSION in case["prerequisites"]:
+                        if key in SDK_CONTROL_CASES:
+                            control = ControlReplay(key, item.funcargs["tmp_path"], scan)
+                        patch_sdk_analysis(patch, item, analyze)
                     elif key == SDK_CLI_PARITY_CASE:
                         parity_cli = GrepParityCli(args.native_cli, item.funcargs["tmp_path"])
                         patch.setattr(item.module, "subprocess", parity_cli)
@@ -964,6 +1061,18 @@ def pytest_worker(args):
                     sys.settrace(old_trace)
                     if cli is not None and cli.proved:
                         self.scans.add(key)
+                        if key in PACKAGE_CLI_CASES:
+                            qualification.add(CLI_PACKAGE_IDENTITY)
+                    if control is not None and control.proved:
+                        qualification.add(SDK_QUALIFICATION_CONTROLS)
+                    if accelerator_replay is not None and accelerator_replay.proved:
+                        self.scans.add(key)
+                        qualification.update((REFERENCE_ACCELERATOR, SDK_ACCELERATOR_PARITY))
+                    if wrapper is not None and wrapper.proved:
+                        self.scans.add(key)
+                        qualification.update(wrapper.prerequisites)
+                        self.benchmark_scans[key] = wrapper.observed
+                    self.qualification_proofs[key] = qualification
                     if len(scans_with_cache) == 2:
                         self.source_edit_cache.add(key)
                     if fact_cache is not None and fact_cache.proved:
@@ -1014,7 +1123,7 @@ def pytest_worker(args):
         lines = capture.lines.get(key, set())
         prerequisites = {}
         for required in case["prerequisites"]:
-            proven = required in lines
+            proven = required in lines or required in capture.qualification_proofs.get(key, ())
             if required == "installed-sdk":
                 proven = args.mode == "candidate"
             elif required in {
@@ -1100,6 +1209,8 @@ def pytest_worker(args):
             report[key]["completed_combined_assertion"] = CLICK_OMITTED
         if key in capture.diagnostic_failures:
             report[key]["diagnostic_failure"] = capture.diagnostic_failures[key]
+        if key in capture.benchmark_scans:
+            report[key]["benchmark_scans"] = capture.benchmark_scans[key]
         runtime_results = capture.runtime_results.get(key, ())
         if len(runtime_results) == 1 and (
             outcome == "passed" or outcome == "failed" and key in capture.failed_assertions
@@ -1109,10 +1220,12 @@ def pytest_worker(args):
         report[BENCHMARK_CASE] = run_basic_benchmark(args, benchmark)
     corpus_results = run_framework_corpus_cases(args, corpus)
     report.update(corpus_results)
+    manifest_results = run_manifest_cases(args, manifest_cases, scan_candidate)
+    report.update(manifest_results)
     args.output.write_text(json.dumps(report), encoding="utf-8")
     return int(status) or int(
         benchmark is not None and report[BENCHMARK_CASE]["status"] != "passed"
-        or any(result["status"] != "passed" for result in corpus_results.values())
+        or any(result["status"] != "passed" for result in (*corpus_results.values(), *manifest_results.values()))
     )
 
 
@@ -1125,6 +1238,9 @@ def write_receipt(args):
     artifact_digest = sha256(args.artifact)
     native_cli = args.native_cli if SDK_CLI_PARITY_CASE in cases else None
     native_cli_digest = sha256(native_cli) if native_cli is not None else None
+    accelerator_wheel = getattr(args, "accelerator_wheel", None)
+    accelerator_digest = sha256(accelerator_wheel) if accelerator_wheel is not None else None
+    accelerator_lock_digest = sha256(args.upstream / "rust/Cargo.lock") if accelerator_wheel is not None else None
     env = environment()
     with TemporaryDirectory(prefix="skarmory-phase03-") as temporary:
         work = Path(temporary).resolve()
@@ -1147,6 +1263,8 @@ def write_receipt(args):
             common.extend(("--fastapi-wheels", str(args.fastapi_wheels)))
         if native_cli is not None:
             common.extend(("--native-cli", str(native_cli)))
+        if accelerator_wheel is not None:
+            common.extend(("--accelerator-wheel", str(accelerator_wheel)))
         if args.diagnostics:
             common.append("--diagnostics")
         for mode in ("reference", "candidate"):
@@ -1190,6 +1308,11 @@ def write_receipt(args):
         errors.append("candidate artifact changed during execution")
     if native_cli is not None and sha256(native_cli) != native_cli_digest:
         errors.append("companion native CLI artifact changed during execution")
+    if accelerator_wheel is not None and (
+        sha256(accelerator_wheel) != accelerator_digest
+        or sha256(args.upstream / "rust/Cargo.lock") != accelerator_lock_digest
+    ):
+        errors.append("reference accelerator wheel or lock changed during execution")
     results = []
     for case_id, case in cases.items():
         reference = reports.get("reference", {}).get(case_id, {})
@@ -1216,6 +1339,8 @@ def write_receipt(args):
                 errors.append(f"{case_id}: missing or non-executed diagnostic result")
             if "diagnostic_failure" in candidate:
                 result["candidate_failure"] = candidate["diagnostic_failure"]
+        if "benchmark_scans" in candidate:
+            result["benchmark_scans"] = candidate["benchmark_scans"]
         if "reviewed_runtime" in candidate:
             result["reviewed_runtime"] = candidate["reviewed_runtime"]
             if candidate.get("failed_assertion"):
@@ -1226,17 +1351,18 @@ def write_receipt(args):
                 "original_candidate_assertions", "candidate_failed_assertion",
             ):
                 result[field] = candidate.get(field)
-        if case_id == BENCHMARK_CASE:
+        if case_id == BENCHMARK_CASE or case_id in MANIFEST_CASES and case["source"] == BENCHMARK_SOURCE:
             result["benchmark"] = {
                 "reference": reference.get("benchmark"),
                 "candidate": candidate.get("benchmark"),
             }
-        if case["source"] == CORPUS_SOURCE:
+        if case["source"] == CORPUS_SOURCE or case_id in MANIFEST_CASES:
             fixture_hashes = candidate.get("fixture_sha256")
             if fixture_hashes and fixture_hashes == reference.get("fixture_sha256"):
                 result["fixture_sha256"] = fixture_hashes
             else:
                 errors.append(f"{case_id}: missing or different reference and candidate fixture hashes")
+        if case["source"] == CORPUS_SOURCE:
             result["corpus"] = {
                 "reference": reference.get("corpus"),
                 "candidate": candidate.get("corpus"),
@@ -1263,6 +1389,9 @@ def write_receipt(args):
     }
     if args.diagnostics:
         receipt["diagnostic_only"] = True
+    if accelerator_wheel is not None:
+        receipt["reference_accelerator_sha256"] = accelerator_digest
+        receipt["reference_accelerator_lock_sha256"] = accelerator_lock_digest
     args.output.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     for error in errors:
         print(error, file=sys.stderr)
@@ -1280,6 +1409,7 @@ def main():
     parser.add_argument("--provider-runtime-python", type=Path)
     parser.add_argument("--native-cli", type=Path)
     parser.add_argument("--fastapi-wheels", type=Path)
+    parser.add_argument("--accelerator-wheel", type=Path)
     parser.add_argument("--artifact", required=True, type=Path)
     parser.add_argument("--candidate-revision")
     parser.add_argument("--output", required=True, type=Path)
@@ -1287,7 +1417,10 @@ def main():
     parser.add_argument("--mode", choices=("reference", "candidate"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     args.upstream = args.upstream.resolve()
-    for name in ("inventory", "sdk_python", "provider_runtime_python", "native_cli", "fastapi_wheels", "output", "artifact"):
+    for name in (
+        "inventory", "sdk_python", "provider_runtime_python", "native_cli", "fastapi_wheels",
+        "accelerator_wheel", "output", "artifact",
+    ):
         path = getattr(args, name)
         if path is not None:
             # Preserve the venv interpreter symlink and its sys.prefix.

@@ -197,6 +197,26 @@ to select both branches across normal and optimized interpreter runs. The
 materializer preserves the original assertions and pytest IDs. The release
 job publishes the frozen Skylos results alongside the paired derived replay.
 
+### Qualification of the 130 matching variants
+
+The [qualification batch](https://github.com/eddiethedean/skarmory/issues/184)
+adds 127 regular SDK variants, two native CLI variants, and one SDK variant
+with the pinned Skylos accelerator and its fallback. The 11 frozen package
+export expected failures retain their original markers and failing assertion
+locations. The candidate must pass those assertions without the markers.
+
+The replay checks the selected Python sources as well as native coverage.
+The benchmark wrappers exercise valid files and invalid twins through the
+pinned scorers. They require the original parse diagnostics and verify that
+invalid input stays unscored. The rule-ignore case checks that the original
+source produces `SKY-UC001` with its ignore entry removed and keeps the same
+unrelated findings when the entry is in place. The native CLI checks that a
+real package and a same-named top-level module retain independent symbol
+identity. The Linux
+gate builds the Skylos accelerator from the pinned Rust lock in an isolated
+environment, checks the installed extension against its wheel, and binds the
+reference wheel and the installed Skarmory wheel to the parity receipt.
+
 ### Closure safety audit
 
 The release inventory requires all 26 cases in the pinned Skylos 5.7.0

@@ -25,6 +25,7 @@ mod javascript;
 mod package_entrypoints;
 mod runtime_evidence;
 pub use runtime_evidence::Input as EvidenceInput;
+mod unreachable;
 mod wildcards;
 pub mod workflow;
 
@@ -144,6 +145,26 @@ struct Finding {
     deprecated_api: bool,
     rule_id: &'static str,
     reason: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct QualityFinding {
+    rule_id: &'static str,
+    kind: &'static str,
+    severity: &'static str,
+    #[serde(rename = "type")]
+    finding_type: &'static str,
+    name: String,
+    simple_name: String,
+    value: &'static str,
+    threshold: u8,
+    message: String,
+    file: String,
+    #[serde(skip)]
+    relative_file: Option<String>,
+    basename: String,
+    line: usize,
+    col: usize,
 }
 
 const WEAK_HELPER_FUNCTION: &str = "weak_helper_function";
@@ -665,7 +686,7 @@ pub struct Report {
     runtime_evidence_issues: Vec<Issue>,
     dead_code_abstentions: Vec<Issue>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    quality: Option<Vec<dependencies::Finding>>,
+    quality: Option<Vec<QualityFinding>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     dependency_usage_evidence: Vec<dependencies::Evidence>,
     suppressed: Vec<Diagnostic>,
@@ -774,9 +795,13 @@ impl Report {
                 "details": self.categories.iter().map(|finding| format!(
                     "{}:{}  unused {} {}", finding.file, finding.line, finding.kind,
                     finding.name.as_deref().unwrap_or(&finding.basename)
-                )).chain(self.quality.iter().flatten().map(|finding| format!(
-                    "{}:{}  unused dependency {}", finding.file, finding.line, finding.name
-                ))).collect::<Vec<_>>(),
+                )).chain(self.quality.iter().flatten().map(|finding| {
+                    if finding.rule_id == dependencies::RULE {
+                        format!("{}:{}  unused dependency {}", finding.file, finding.line, finding.name)
+                    } else {
+                        format!("{}:{}  {}", finding.file, finding.line, finding.message)
+                    }
+                })).collect::<Vec<_>>(),
                 "hint": null,
             })).collect::<Vec<_>>(),
             "coverage_status": self.coverage.status,
@@ -813,7 +838,7 @@ impl Report {
             })
         }).chain(self.quality.iter().flatten().map(|finding| {
             let mut result = json!({
-                "ruleId": dependencies::RULE,
+                "ruleId": finding.rule_id,
                 "level": "warning",
                 "message": {"text": finding.message},
             });
@@ -826,13 +851,7 @@ impl Report {
             result
         })).collect();
         let mut rule_ids: BTreeSet<_> = self.categories.iter().map(|item| item.rule_id).collect();
-        if self
-            .quality
-            .as_ref()
-            .is_some_and(|quality| !quality.is_empty())
-        {
-            rule_ids.insert(dependencies::RULE);
-        }
+        rule_ids.extend(self.quality.iter().flatten().map(|finding| finding.rule_id));
         let notifications: Vec<_> = self
             .coverage
             .issues
@@ -1021,7 +1040,7 @@ fn scan_selected(
         FactCache::for_project(
             directory,
             if project_wildcards {
-                "phase03-module-v56/ruff-0.0.12/py311/utf8-universal"
+                "phase03-module-v57/ruff-0.0.12/py311/utf8-universal"
             } else {
                 "phase02-module-v39/ruff-0.0.12/py311/utf8-universal"
             },
@@ -1632,6 +1651,26 @@ fn scan_selected(
             })
         })
         .collect();
+    let (mut quality, unused_dependency_analysis, dependency_usage_evidence) =
+        if let Some(result) = dependency_result {
+            (Some(result.findings), Some(result.receipt), result.evidence)
+        } else {
+            (None, None, Vec::new())
+        };
+    if let Some(quality) = &mut quality
+        && include_dead_code
+        && python_complete
+    {
+        for file in &files {
+            let effective = file_configs
+                .get(&file.path)
+                .map_or(&config, |index| &local_configs[*index]);
+            if !effective.ignores_rule(unreachable::RULE) && !generated_sources.contains(&file.path)
+            {
+                quality.extend(unreachable::findings(file, project.base()));
+            }
+        }
+    }
     let file_config_sources = file_configs
         .into_iter()
         .map(|(path, index)| (path, local_configs[index].sources.clone()))
@@ -1676,12 +1715,6 @@ fn scan_selected(
             retained_evidence.classifications(),
         )
     });
-    let (quality, unused_dependency_analysis, dependency_usage_evidence) =
-        if let Some(result) = dependency_result {
-            (Some(result.findings), Some(result.receipt), result.evidence)
-        } else {
-            (None, None, Vec::new())
-        };
     Ok(Report {
         schema_version: if phase03 { 2 } else { 1 },
         profile: if phase03 {

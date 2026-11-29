@@ -633,6 +633,31 @@ class SdkTests(unittest.TestCase):
                 skylos.analyze(project, changed_files=[worker], diff="HEAD", **options)
 
     @unittest.skipUnless(NATIVE_PRESENT or NATIVE_REQUIRED, "requires an installed wheel")
+    def test_phase03_empty_changed_scope_preserves_full_baseline_verification(self):
+        with TemporaryDirectory() as directory:
+            project = Path(directory)
+            options = {"profile": "skylos-0.3", "conf": 0}
+            (project / "handlers.py").write_text(
+                "def payment_webhook():\n    return 'ok'\n", encoding="utf-8",
+            )
+            baseline = project / "baseline.json"
+            saved = json.loads(skylos.analyze(
+                project, grep_verify=False, write_baseline=baseline, **options,
+            ))
+            self.assertEqual(saved["analysis_summary"]["baseline"]["status"], "written")
+            (project / "routes.yaml").write_text("handler_module: handlers.py\n", encoding="utf-8")
+
+            report = json.loads(skylos.analyze(
+                project, changed_files=[], grep_verify=True, baseline=baseline, **options,
+            ))
+            self.assertEqual(report["report_scope"], "changed_files")
+            self.assertEqual(report["coverage"]["status"], "complete")
+            self.assertFalse(report["unused_functions"])
+            self.assertEqual(report["analysis_summary"]["grep_verify"]["rescued_count"], 1)
+            self.assertEqual(report["analysis_summary"]["baseline"]["matched_count"], 0)
+            self.assertEqual(report["analysis_summary"]["baseline"]["stale_count"], 1)
+
+    @unittest.skipUnless(NATIVE_PRESENT or NATIVE_REQUIRED, "requires an installed wheel")
     def test_phase03_javascript_file_reachability_and_cli_parity(self):
         with TemporaryDirectory() as directory:
             project = Path(directory)

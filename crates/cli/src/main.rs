@@ -150,7 +150,7 @@ struct SkylosArgs {
     #[arg(long)]
     all_advice: bool,
 
-    /// Enable the Phase 0.3 Python unused-dependency quality rule.
+    /// Enable the supported Phase 0.3 Python quality rules.
     #[arg(long)]
     quality: bool,
 
