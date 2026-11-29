@@ -86,7 +86,8 @@ from phase03_qualification_controls import (
 from phase03_qualification_sdk import SDK_SOURCE_ADMISSION, patch_sdk_analysis, qualification_report, validate_sdk_scope
 from phase03_registry import (
     PINNED_INPUTS as REGISTRY_INPUTS, SDK_PREFIX as REGISTRY_PREFIX, SDK_PROOF as REGISTRY_PROOF,
-    TYPE_INPUTS, TYPE_PROOF, TYPE_SDK_ABSTENTIONS, TYPE_SDK_CASES,
+    TRACE_CASE as REGISTRY_TRACE, TRACE_INPUTS as REGISTRY_TRACE_INPUTS, TRACE_PROOF as REGISTRY_TRACE_PROOF,
+    TYPE_INPUTS, TYPE_PROOF, TYPE_SDK_ABSTENTIONS, TYPE_SDK_CASES, TraceRegistryReplay,
 )
 from phase03_wildcards import (
     FROZEN_CAPTURE as WILDCARD_CAPTURE,
@@ -761,6 +762,7 @@ def pytest_worker(args):
             self.replacements = {}
             self.qualification_proofs = {}
             self.benchmark_scans = {}
+            self.registry_traces = {}
 
         @pytest.hookimpl(wrapper=True)
         def pytest_runtest_call(self, item):
@@ -777,6 +779,7 @@ def pytest_worker(args):
             control = None
             wrapper = None
             accelerator_replay = None
+            registry_trace = None
 
             def scan_raw(path, options):
                 return scan_candidate(args.sdk_python, path, options)
@@ -1027,6 +1030,10 @@ def pytest_worker(args):
                             if key in TYPE_WRAPPER_CASES else BenchmarkWrapper(key, scan_raw)
                         )
                         wrapper.install(patch, item)
+                    elif key == REGISTRY_TRACE:
+                        directory = stack.enter_context(TemporaryDirectory(prefix="skarmory-registry-trace-"))
+                        registry_trace = TraceRegistryReplay(item.funcargs["tmp_path"], Path(directory), scan)
+                        registry_trace.install(patch, item)
                     elif key == ACCELERATOR_CASE:
                         accelerator_replay = AcceleratorReplay(
                             item.funcargs["tmp_path"], scan,
@@ -1100,6 +1107,10 @@ def pytest_worker(args):
                         self.scans.add(key)
                         qualification.update(wrapper.prerequisites)
                         self.benchmark_scans[key] = wrapper.observed
+                    if registry_trace is not None and registry_trace.observed is not None:
+                        self.scans.add(key)
+                        qualification.update((REGISTRY_TRACE_INPUTS, REGISTRY_TRACE_PROOF))
+                        self.registry_traces[key] = registry_trace.observed
                     self.qualification_proofs[key] = qualification
                     if len(scans_with_cache) == 2:
                         self.source_edit_cache.add(key)
@@ -1239,6 +1250,8 @@ def pytest_worker(args):
             report[key]["diagnostic_failure"] = capture.diagnostic_failures[key]
         if key in capture.benchmark_scans:
             report[key]["benchmark_scans"] = capture.benchmark_scans[key]
+        if key in capture.registry_traces:
+            report[key]["registry_trace"] = capture.registry_traces[key]
         runtime_results = capture.runtime_results.get(key, ())
         if len(runtime_results) == 1 and (
             outcome == "passed" or outcome == "failed" and key in capture.failed_assertions
@@ -1369,6 +1382,9 @@ def write_receipt(args):
                 result["candidate_failure"] = candidate["diagnostic_failure"]
         if "benchmark_scans" in candidate:
             result["benchmark_scans"] = candidate["benchmark_scans"]
+        for field in ("registry_proof", "registry_trace"):
+            if field in candidate:
+                result[field] = candidate[field]
         if "reviewed_runtime" in candidate:
             result["reviewed_runtime"] = candidate["reviewed_runtime"]
             if candidate.get("failed_assertion"):

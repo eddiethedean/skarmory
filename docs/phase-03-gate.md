@@ -243,10 +243,24 @@ alias uses the current table, and that importing a package alone leaves its
 submodules unattached. The installed SDK ports compare uncached results with
 cold single-worker and warm multi-worker scans.
 
-The explicit abstention controls verify that escaping receivers, unknown
-inputs, or unsupported effects leave no certain registry-owner or target
-evidence. The mixed framework and plugin benchmarks and the remaining
-unmapped variants still require qualification.
+The engine ports follow a known raise through source calls and failed
+imports, and preserve handler evidence from independent module initializers.
+The budget port checks the native proof with the pinned cap and an uncapped
+paired control. The installed SDK rechecks a cached negative result after a
+source-fingerprinted trace observes the inactive callback.
+
+The decorator-factory benchmark verifies possible targets across the finite
+command-line key partition, including a miss and an absent argument. The
+dotted-class benchmark verifies source declarations for the two registered
+classes and retains the original unused-class controls.
+
+The `extreme-grounding-framework-dead-code` and
+`static-blind-plugin-dispatch-dead-code` fixtures still return incomplete
+coverage. Their original scorers require a complete scan. The native scan
+reports the remaining dynamic and external operations separately from its
+registry evidence. The framework scorer labels `admin_query_route` as live.
+Its local `App.route` supplies an identity decorator, which leaves the
+handler dormant under the paired decorator-factory contract.
 
 ### Closure safety audit
 

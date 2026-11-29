@@ -305,6 +305,9 @@ fn pinned_nested_registry_targets() {
     use std::{fs, path::PathBuf};
 
     let fixture = PathBuf::from(std::env::var_os("SKARMORY_PHASE03_REGISTRY_FIXTURE").unwrap());
+    let limit = std::env::var("SKARMORY_PHASE03_REGISTRY_STEPS")
+        .ok()
+        .map(|value| value.parse().unwrap());
     let options = Options {
         profile: Profile::SkylosPhase03,
         grep_verify: Some(false),
@@ -314,27 +317,31 @@ fn pinned_nested_registry_targets() {
         workers: 1,
         ..Options::default()
     };
-    let report = scan(&fixture, &options).unwrap().to_json().unwrap();
-    let expected: serde_json::Value = serde_json::from_str(&report).unwrap();
+    let audited_scan = |options: &Options| {
+        let (report, audit) =
+            closed_type_registry::audit_execution(limit, || scan(&fixture, options));
+        let mut report: serde_json::Value =
+            serde_json::from_str(&report.unwrap().to_json().unwrap()).unwrap();
+        report["registry_execution"] = serde_json::to_value(audit).unwrap();
+        report
+    };
+    let expected = audited_scan(&options);
     let files = expected["selected_paths"].as_array().unwrap().len();
     let cache = tempfile::tempdir().unwrap();
     for (workers, hits) in [(1, 0), (4, files)] {
-        let cached = scan(
-            &fixture,
-            &Options {
-                cache_dir: Some(cache.path().into()),
-                workers,
-                ..options.clone()
-            },
-        )
-        .unwrap()
-        .to_json()
-        .unwrap();
-        let mut cached: serde_json::Value = serde_json::from_str(&cached).unwrap();
+        let mut cached = audited_scan(&Options {
+            cache_dir: Some(cache.path().into()),
+            workers,
+            ..options.clone()
+        });
         let stats = cached.as_object_mut().unwrap().remove("cache").unwrap();
         assert_eq!(stats["hits"], hits);
         assert_eq!(stats["misses"], files - hits);
         assert_eq!(cached, expected);
     }
-    fs::write(fixture.join("native-registry.json"), report).unwrap();
+    fs::write(
+        fixture.join("native-registry.json"),
+        serde_json::to_vec(&expected).unwrap(),
+    )
+    .unwrap();
 }

@@ -765,33 +765,52 @@ impl Project {
                     key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit())
                 })
         }
-        std::fs::read_dir(&self.base).is_ok_and(|mut entries| {
-            entries.all(|entry| {
-                entry.is_ok_and(|entry| {
-                    entry.file_type().is_ok_and(|kind| {
-                        let path = entry.path();
-                        kind.is_file()
-                            && (self.files_by_path.contains_key(&path)
-                                || cached_fact(&entry.file_name()))
-                            || kind.is_dir()
-                                && (entry.file_name() == ".git"
-                                    || std::fs::read_dir(path).is_ok_and(|mut children| {
-                                        children.all(|child| {
-                                            child.is_ok_and(|child| {
-                                                child.file_type().is_ok_and(|kind| kind.is_file())
-                                                    && (cached_fact(&child.file_name())
-                                                        || entry.file_name().to_str().is_some_and(
-                                                            |name| packages.contains(name),
-                                                        ) && self
-                                                            .files_by_path
-                                                            .contains_key(&child.path()))
-                                            })
-                                        })
-                                    }))
+        fn directory_is_closed(
+            project: &Project,
+            packages: &BTreeSet<&str>,
+            path: &Path,
+            prefix: &str,
+        ) -> bool {
+            std::fs::read_dir(path).is_ok_and(|mut entries| {
+                entries.all(|entry| {
+                    entry.is_ok_and(|entry| {
+                        entry.file_type().is_ok_and(|kind| {
+                            let path = entry.path();
+                            let name = entry.file_name();
+                            if kind.is_file() {
+                                return project.files_by_path.contains_key(&path)
+                                    || cached_fact(&name);
+                            }
+                            if !kind.is_dir() {
+                                return false;
+                            }
+                            if prefix.is_empty() && name == ".git" {
+                                return true;
+                            }
+                            if let Some(name) = name.to_str() {
+                                let dotted = if prefix.is_empty() {
+                                    name.to_owned()
+                                } else {
+                                    format!("{prefix}.{name}")
+                                };
+                                if packages.contains(dotted.as_str()) {
+                                    return directory_is_closed(project, packages, &path, &dotted);
+                                }
+                            }
+                            std::fs::read_dir(path).is_ok_and(|mut children| {
+                                children.all(|child| {
+                                    child.is_ok_and(|child| {
+                                        child.file_type().is_ok_and(|kind| kind.is_file())
+                                            && cached_fact(&child.file_name())
+                                    })
+                                })
+                            })
+                        })
                     })
                 })
             })
-        })
+        }
+        directory_is_closed(self, packages, &self.base, "")
     }
 
     pub(super) fn direct_submodule_absent(

@@ -276,6 +276,11 @@ pub enum StatementKind {
     },
     RegistryBreak,
     RegistryContinue,
+    AugmentRegistryAttribute {
+        receiver: Expression,
+        member: String,
+        addend: i64,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -360,6 +365,25 @@ pub struct Import {
 // CPython 3.11 typing.__all__ and the documented FastAPI top-level re-exports.
 fn provider_wildcard_members(module: &str) -> Option<&'static str> {
     match module {
+        "builtins" => Some(
+            "ArithmeticError AssertionError AttributeError BaseException BaseExceptionGroup BlockingIOError \
+             BrokenPipeError BufferError BytesWarning ChildProcessError ConnectionAbortedError \
+             ConnectionError ConnectionRefusedError ConnectionResetError DeprecationWarning EOFError \
+             Ellipsis EncodingWarning EnvironmentError Exception ExceptionGroup False FileExistsError \
+             FileNotFoundError FloatingPointError FutureWarning GeneratorExit IOError ImportError \
+             ImportWarning IndentationError IndexError InterruptedError IsADirectoryError KeyError \
+             KeyboardInterrupt LookupError MemoryError ModuleNotFoundError NameError None NotADirectoryError \
+             NotImplemented NotImplementedError OSError OverflowError PendingDeprecationWarning \
+             PermissionError ProcessLookupError RecursionError ReferenceError ResourceWarning RuntimeError \
+             RuntimeWarning StopAsyncIteration StopIteration SyntaxError SyntaxWarning SystemError \
+             SystemExit TabError TimeoutError True TypeError UnboundLocalError UnicodeDecodeError \
+             UnicodeEncodeError UnicodeError UnicodeTranslateError UnicodeWarning UserWarning ValueError \
+             Warning ZeroDivisionError abs aiter all anext any ascii bin bool breakpoint bytearray bytes \
+             callable chr classmethod compile complex delattr dict dir divmod enumerate eval exec filter \
+             float format frozenset getattr globals hasattr hash hex id input int isinstance issubclass iter \
+             len list locals map max memoryview min next object oct open ord pow print property range repr \
+             reversed round set setattr slice sorted staticmethod str sum super tuple type vars zip",
+        ),
         "fastapi" => Some(
             "APIRouter BackgroundTasks Body Cookie Depends FastAPI File Form HTTPException Header \
              Path Query Request Response Security UploadFile WebSocket WebSocketDisconnect \
@@ -605,6 +629,8 @@ pub enum ExpressionKind {
     Addition(Vec<Expression>),
     Divide(Vec<Expression>),
     Operands(Vec<Expression>),
+    RegistryDeferredLambda,
+    LiteralTextSet(Vec<String>),
 }
 
 /// Parse the non-executable subset of a quoted type annotation.
@@ -1451,6 +1477,7 @@ impl Lowering<'_> {
             if name == "*" {
                 if from
                     && level == 0
+                    && (self.4 || module != "builtins")
                     && let Some(members) = provider_wildcard_members(module)
                 {
                     let at = self.0.locate(alias.start());
@@ -2118,6 +2145,18 @@ impl Lowering<'_> {
                         edit,
                     }
                 }
+                Stmt::AugAssign(node)
+                    if self.4
+                        && node.op == Operator::Add
+                        && let Expr::Attribute(target) = node.target.as_ref()
+                        && let Some(addend) = signed_integer(&node.value) =>
+                {
+                    StatementKind::AugmentRegistryAttribute {
+                        receiver: expression(&target.value)?,
+                        member: self.attribute_name(target.attr.as_str()),
+                        addend,
+                    }
+                }
                 Stmt::Delete(node) if node.targets.len() == 1 => match &node.targets[0] {
                     Expr::Name(name) => {
                         StatementKind::DeleteName(self.binding_name(name.id.as_str(), name)?)
@@ -2646,6 +2685,12 @@ impl Lowering<'_> {
             {
                 ExpressionKind::DeferredBoolLambda
             }
+            Expr::Lambda(node) if self.4 && lambda_parameter(node).is_some()
+                && matches!(node.body.as_ref(), Expr::Name(name)
+                    if matches!(name.id.as_str(), "bool" | "bytes" | "int" | "str" | "object" | "type")) =>
+            {
+                ExpressionKind::RegistryDeferredLambda
+            }
             Expr::Lambda(node)
                 if self.4
                     && let Some(parameter) = lambda_parameter(node)
@@ -2679,6 +2724,14 @@ impl Lowering<'_> {
             Expr::BytesLiteral(_) | Expr::EllipsisLiteral(_) => ExpressionKind::Scalar(None),
             Expr::Tuple(node) => ExpressionKind::Sequence { items: self.expressions(&node.elts, next)?, list: false },
             Expr::List(node) => ExpressionKind::Sequence { items: self.expressions(&node.elts, next)?, list: true },
+            Expr::Set(node) if self.4 && node.elts.len() <= 256 => {
+                ExpressionKind::LiteralTextSet(node.elts.iter().map(|item| {
+                    let Expr::StringLiteral(item) = item else {
+                        return Err(self.0.unsupported(item, "set membership requires literal strings"));
+                    };
+                    Ok(item.value.to_str().to_owned())
+                }).collect::<Result<_, _>>()?)
+            }
             Expr::Dict(node) if node.items.iter().all(|item| item.key.is_some()) => {
                 let values = node
                     .items

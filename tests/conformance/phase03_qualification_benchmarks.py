@@ -7,7 +7,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from phase03_framework_corpus import MANIFEST as CORPUS_SOURCE, corpus_assertions
-from phase03_registry import TYPE_BENCHMARK_EVIDENCE, TYPE_INPUTS, TYPE_PROOF, TYPE_SOURCE, verify_type_evidence
+from phase03_registry import (
+    TYPE_BENCHMARK_EVIDENCE, TYPE_INPUTS, TYPE_PROOF, TYPE_SOURCE,
+    verify_cache_and_workers, verify_type_evidence,
+)
 
 BENCHMARK_SOURCE = "benchmarks/dead_code/manifest.json"
 TYPE_REGISTRY_SOURCE = "benchmarks/dead_code/adversarial_manifest.json"
@@ -15,15 +18,25 @@ TYPE_REGISTRY_FIXTURES = ("closure", "hierarchy", "mismatch", "owner", "private"
 TYPE_REGISTRY_CASES = frozenset(
     f"{TYPE_REGISTRY_SOURCE}::corpus-type-registry-{name}" for name in TYPE_REGISTRY_FIXTURES
 )
+FINITE_REGISTRY_PROOF = "native-finite-registry-targets-and-cache"
+FINITE_REGISTRY_CASES = {
+    f"{BENCHMARK_SOURCE}::decorator-factory-registry": {
+        "closed_registry_owner": {"routes.ConversionTable.convert"},
+        "closed_registry_target": {"app._encode_upper", "app._encode_hex"},
+    },
+    f"{CORPUS_SOURCE}::python-dotted-path-registry": {
+        "dotted_registry_target": {"plugpkg.models.alpha_model.AlphaModel", "plugpkg.models.beta_model.BetaModel"},
+    },
+}
 CORPUS_CASES = frozenset(
     f"{CORPUS_SOURCE}::{name}"
-    for name in ("python-public-api-exports", "python-pyproject-entrypoint", "python-type-checking-imports")
+    for name in ("python-public-api-exports", "python-pyproject-entrypoint", "python-type-checking-imports", "python-dotted-path-registry")
 )
 _DEFAULT_CONFIDENCE_CASES = {"python-module-variable-same-name", "wildcard-provider-binding"}
 BENCHMARK_CASES = frozenset(
     f"{BENCHMARK_SOURCE}::{name}"
     for name in ("annotation-metadata-import-scope", "celery-task-entrypoints", "fastapi-route-used",
-                 "package-entrypoints", "dynamic-registry-used", "local-registration-decorator-entrypoints",
+                 "package-entrypoints", "dynamic-registry-used", "local-registration-decorator-entrypoints", "decorator-factory-registry",
                  *_DEFAULT_CONFIDENCE_CASES)
 )
 MANIFEST_CASES = CORPUS_CASES | BENCHMARK_CASES | TYPE_REGISTRY_CASES
@@ -184,6 +197,23 @@ def _dead_code_assertions(original):
     return labels
 
 
+def _finite_registry_evidence(case_id, report):
+    identities = {(row["name"], row["file"], row["line"]) for row in report["definitions"].values()}
+    result = {}
+    for kind, expected in FINITE_REGISTRY_CASES[case_id].items():
+        events = {
+            ((row["qualified_name"], row["file"], row["line"]), event["certainty"])
+            for row in report["dead_code_evidence"]["symbols"]
+            for event in row["evidence"] if event["kind"] == kind
+        }
+        selected = {identity for identity, _ in events}
+        if ({identity[0] for identity in selected} != expected or selected - identities
+                or {certainty for _, certainty in events} != {"possible"}):
+            raise ValueError(f"Unexpected native {kind} evidence: {events}")
+        result[kind] = sorted(selected)
+    return result
+
+
 def run_manifest_cases(args, cases, scan_candidate):
     """Run only the exact selected manifest cases and preserve scorer results."""
     from skylos.benchmarks import corpus_ci, dead_code
@@ -224,6 +254,11 @@ def run_manifest_cases(args, cases, scan_candidate):
                 _verify_native_scan(report, paths, native_options)
                 if case_id in TYPE_REGISTRY_CASES:
                     registry = verify_type_evidence(report, TYPE_BENCHMARK_EVIDENCE[name.removeprefix("corpus-type-registry-")])
+                if case_id in FINITE_REGISTRY_CASES:
+                    registry = _finite_registry_evidence(case_id, report)
+                    verify_cache_and_workers(path, native_options, report, lambda project, settings: json.loads(
+                        scan_candidate(args.sdk_python, project, settings)
+                    ))
                 return raw
             raw = frozen_analyze(path, **options)
             if json.loads(raw)["analysis_summary"]["total_files"] != len(paths):
@@ -257,6 +292,7 @@ def run_manifest_cases(args, cases, scan_candidate):
             f"confidence={expected_options['conf']}": calls == 1,
             "grep-verification": calls == 1,
             TYPE_PROOF: registry is not None,
+            FINITE_REGISTRY_PROOF: registry is not None,
             "present and absent corpus categories, exact location ranges for object labels": corpus and passed,
             "simple kind/file/symbol match, strict_labels=false, original max_seconds when specified": (
                 not corpus and passed

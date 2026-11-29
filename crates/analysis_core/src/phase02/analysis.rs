@@ -45,6 +45,7 @@ mod django_template_paths;
 mod django_templates;
 mod django_urls;
 mod django_views;
+mod dotted_registry;
 mod drf;
 mod fastapi;
 mod field_dispatch;
@@ -763,6 +764,7 @@ pub(super) fn analyze_with_verification(
         namespace_exports: BTreeMap::new(),
         source_registry_writers: BTreeMap::new(),
         callback_registries: callback_registries::Model::default(),
+        dotted_registry: None,
         factory_returns: BTreeMap::new(),
         direct: BTreeSet::new(),
         conditional: BTreeMap::new(),
@@ -963,11 +965,17 @@ pub(super) fn analyze_with_verification(
         graph.index_failed_django_view_initializers();
         graph.index_flask_context();
         graph.index_callback_registries();
+        graph.index_dotted_registry();
     }
-    if !graph.prove_closed_type_registries() {
+    let leaf_registry_trace = entrypoints.is_empty()
+        && package_entrypoints.is_none_or(|snapshot| snapshot.entries.is_empty())
+        && runtime.is_some_and(|snapshot| graph.registry_trace_is_leaf_only(snapshot));
+    if !graph.prove_closed_type_registries(leaf_registry_trace) {
         for scope in 0..graph.scopes.len() {
             let body = graph.scopes[scope].body;
-            graph.suite(scope, body);
+            if !graph.consume_dotted_registry(scope) {
+                graph.suite(scope, body);
+            }
         }
     }
     if phase03 {
@@ -1076,6 +1084,7 @@ struct Graph<'a> {
     namespace_exports: BTreeMap<ScopeId, Vec<Export>>,
     source_registry_writers: BTreeMap<SymbolId, (ScopeId, Location)>,
     callback_registries: callback_registries::Model,
+    dotted_registry: Option<dotted_registry::PackageFactory>,
     factory_returns: BTreeMap<SymbolId, FactoryReturns>,
     direct: BTreeSet<SymbolId>,
     conditional: BTreeMap<SymbolId, Vec<RangeInclusive<[usize; 2]>>>,
@@ -1730,19 +1739,22 @@ impl<'a> Graph<'a> {
                 let module = self.nested_packages.resolve(row.file, &import.module);
                 !self.modules.contains_key(module.as_ref())
             })
-            && row
-                .body
-                .iter()
-                .take_while(|statement| position(statement.at) < position(at))
-                .all(|statement| {
-                    matches!(
-                        &statement.kind,
-                        StatementKind::Evaluate(Expression {
-                            kind: ExpressionKind::Text(_),
-                            ..
-                        })
-                    )
-                })
+            && (imports
+                .first()
+                .is_some_and(|import| import.module == "builtins")
+                || row
+                    .body
+                    .iter()
+                    .take_while(|statement| position(statement.at) < position(at))
+                    .all(|statement| {
+                        matches!(
+                            &statement.kind,
+                            StatementKind::Evaluate(Expression {
+                                kind: ExpressionKind::Text(_),
+                                ..
+                            })
+                        )
+                    }))
             && row
                 .body
                 .iter()
@@ -5406,6 +5418,13 @@ impl<'a> Graph<'a> {
                     }
                 }
                 Value::Callable(invocation) if self.phase03 => {
+                    if let Some(result) = self
+                        .dotted_registry
+                        .as_ref()
+                        .and_then(|factory| factory.result(invocation, scope, expression.at))
+                    {
+                        return result;
+                    }
                     if arguments.is_empty() && keywords.is_empty() {
                         if let Some(callback) = self.returned_local_callable(invocation) {
                             return callback;
@@ -5951,6 +5970,7 @@ impl<'a> Graph<'a> {
             ExpressionKind::IdentityDecoratorLambda => Value::IdentityDecoratorFactory,
             ExpressionKind::DeferredLambda(_)
             | ExpressionKind::DeferredBoolLambda
+            | ExpressionKind::RegistryDeferredLambda
             | ExpressionKind::DeferredCallbackLambda => Value::DeferredLambda,
             ExpressionKind::EmptyListComprehension => Value::Sequence(Vec::new()),
             ExpressionKind::Divide(operands) if self.phase03 => {
@@ -5986,6 +6006,7 @@ impl<'a> Graph<'a> {
             ExpressionKind::Sequence { items, .. } => {
                 Value::Sequence(items.iter().map(|expr| recurse(self, expr)).collect())
             }
+            ExpressionKind::LiteralTextSet(_) => Value::BuiltinIterable,
             ExpressionKind::Dictionary(items) => {
                 Value::Mapping(items.iter().map(|expr| recurse(self, expr)).collect())
             }
@@ -6054,6 +6075,11 @@ impl<'a> Graph<'a> {
                 contains,
             } => {
                 let element = recurse(self, element);
+                if let (Value::Text(element), ExpressionKind::LiteralTextSet(items)) =
+                    (&element, &container.kind)
+                {
+                    return Value::Bool(items.contains(element) == *contains);
+                }
                 let container = recurse(self, container);
                 match (element, container) {
                     (Value::Text(element), Value::Mapping(items)) => {
@@ -8659,6 +8685,11 @@ impl<'a> Graph<'a> {
                 self.walk(scope, container, before);
                 let mapping = self.identity(scope, container, before, 0);
                 let key = self.identity(scope, element, before, 0);
+                if matches!(container.kind, ExpressionKind::LiteralTextSet(_))
+                    && key.is_builtin_scalar()
+                {
+                    return;
+                }
                 if !Self::has_literal_mapping_keys(&mapping)
                     || !(key.is_builtin_scalar()
                         || self.is_module_getattr_parameter(scope, element, before))
@@ -8698,6 +8729,8 @@ impl<'a> Graph<'a> {
             | ExpressionKind::IdentityDecoratorLambda
             | ExpressionKind::DeferredLambda(_)
             | ExpressionKind::DeferredBoolLambda
+            | ExpressionKind::RegistryDeferredLambda
+            | ExpressionKind::LiteralTextSet(_)
             | ExpressionKind::DeferredCallbackLambda
                 if !self.phase03 =>
             {
@@ -10505,6 +10538,11 @@ impl<'a> Graph<'a> {
                     "unsupported_construct",
                     "registry iteration requires a closed receiver and sequence",
                 ),
+                StatementKind::AugmentRegistryAttribute { receiver, .. } => {
+                    self.walk(scope, receiver, at);
+                    self.scope_issue(scope, at, "unresolved_attribute_write",
+                        "augmented attribute assignment requires a proven plain receiver and integer field");
+                }
                 StatementKind::ModuleSubclassLoop { .. } => self.scope_issue(
                     scope,
                     at,
@@ -10623,7 +10661,11 @@ impl<'a> Graph<'a> {
                     }
                 }
                 StatementKind::ProviderWildcardImport(imports) => {
-                    if !self.supported_provider_wildcard(scope, at, imports) {
+                    if imports
+                        .first()
+                        .is_some_and(|import| import.module == "builtins")
+                        || !self.supported_provider_wildcard(scope, at, imports)
+                    {
                         self.scope_issue(
                             scope,
                             at,
@@ -13560,6 +13602,7 @@ impl<'a> Graph<'a> {
                         | "metaclass_creation"
                         | "generator_creation"
                         | callback_registries::DECLARATION
+                        | dotted_registry::TARGET
                         | "flask_factory_failed_call"
                         | "flask_initializer_failed_call"
                         | "django_settings_failed_initializer_call"
@@ -14811,6 +14854,7 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
                 expressions.push(receiver);
                 expressions.extend(value);
             }
+            StatementKind::AugmentRegistryAttribute { receiver, .. } => expressions.push(receiver),
             StatementKind::WriteCeleryConfigEntry {
                 mapping,
                 key,
@@ -14950,6 +14994,8 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
             | ExpressionKind::ConstantLambda
             | ExpressionKind::NullaryConstantLambda
             | ExpressionKind::DeferredBoolLambda
+            | ExpressionKind::RegistryDeferredLambda
+            | ExpressionKind::LiteralTextSet(_)
             | ExpressionKind::DeferredCallbackLambda
             | ExpressionKind::IdentityLambda
             | ExpressionKind::EmptyListComprehension

@@ -44,11 +44,11 @@ TYPE_BENCHMARK_EVIDENCE = {
 }
 
 
-def registry_targets(report):
+def registry_targets(report, certainty="certain"):
     return {
         (row["qualified_name"], row["file"], row["line"])
         for row in report["dead_code_evidence"]["symbols"]
-        if {"kind": EVIDENCE_KIND, "certainty": "certain"} in row["evidence"]
+        if {"kind": EVIDENCE_KIND, "certainty": certainty} in row["evidence"]
     }
 
 
@@ -195,6 +195,39 @@ ENGINE_CASES = {
     },
 }
 
+EXECUTION_CASES = {
+    "test_budget_exhaustion_discards_all_partial_retention": (394, 395, 396),
+    "test_nested_uncalled_scopes_are_visited_once": (413, 414),
+}
+ENGINE_CASES.update({
+    f"{SOURCE}::{function}": (function, (), [f"{SOURCE}:{line}" for line in lines])
+    for function, lines in EXECUTION_CASES.items()
+})
+ENGINE_CASES.update({
+    f"{SOURCE}::test_bound_builtin_alias_keeps_its_capture_before_reassignment[from builtins import *-getattr]": (
+        "test_bound_builtin_alias_keeps_its_capture_before_reassignment",
+        ("from builtins import *", "getattr"), [f"{SOURCE}:141"],
+    ),
+    **{
+        f"{SOURCE}::{function}": (function, (), [f"{SOURCE}:{line}"])
+        for function, line in {
+            "test_builtin_alias_captured_before_provider_replacement_remains_real": 181,
+            "test_nested_guaranteed_raise_stops_callers_without_stopping_other_modules": 471,
+            "test_failed_source_import_cannot_complete_a_later_importer": 495,
+            "test_both_raising_unknown_branches_stop_the_source_caller": 480,
+            "test_unknown_early_normal_return_is_not_a_guaranteed_raise": 487,
+        }.items()
+    },
+    **_variants("test_all_terminal_unknown_branches_do_not_execute_following_lookup", 365, (
+        ("raise ValueError()", "raise ValueError()"), ("return None", "raise ValueError()"),
+        ("return None", "return None"),
+    )),
+    **_variants("test_inactive_or_rebound_lookup_does_not_retain_handler", 80, (
+        'def inspect():\n    name = TABLE["row"].get("create_method")\n'
+        '    yield getattr(handlers, name)\ninspect()\n',
+    )),
+})
+
 ENGINE_ABSTENTION_CASES = {
     **_variants("test_invalid_constructor_cannot_supply_an_executing_method", 256, (
         ("def __init__(self, required): pass", "Carrier()"),
@@ -242,6 +275,10 @@ ENGINE_ABSTENTION_CASES = {
 }
 ENGINE_CASES.update(ENGINE_ABSTENTION_CASES)
 ENGINE_TEST = "phase02::analysis::read_only_registry::pinned_nested_registry_targets"
+_UNCERTAIN_FLOW = {
+    "test_both_raising_unknown_branches_stop_the_source_caller",
+    "test_unknown_early_normal_return_is_not_a_guaranteed_raise",
+}
 
 
 def replay_engine(key, source, fixture, argv, env, trace):
@@ -253,6 +290,9 @@ def replay_engine(key, source, fixture, argv, env, trace):
     import sys
     from unittest.mock import patch
 
+    import pytest
+    from skylos.deadcode import nested_registry_proofs as proof
+
     function, arguments, _ = ENGINE_CASES[key]
     original = source[function]
     outcome = None
@@ -260,9 +300,22 @@ def replay_engine(key, source, fixture, argv, env, trace):
     observed = None
     coverage = None
     abstentions = []
+    execution = None
+
+    def run_native(steps=None):
+        native_env = {**env, "SKARMORY_PHASE03_REGISTRY_FIXTURE": str(fixture)}
+        if steps is not None:
+            native_env["SKARMORY_PHASE03_REGISTRY_STEPS"] = str(steps)
+        process = subprocess.run(argv, env=native_env, capture_output=True, text=True, timeout=60, check=False)
+        path = fixture / "native-registry.json"
+        if process.returncode:
+            return process, None
+        report = json.loads(path.read_text(encoding="utf-8"))
+        path.unlink()
+        return process, report
 
     def native_targets(definitions, parsed):
-        nonlocal outcome, hashes, observed, coverage, abstentions
+        nonlocal outcome, hashes, observed, coverage, abstentions, execution
         files = sorted(Path(item.path).resolve().relative_to(fixture).as_posix() for item in parsed)
         expected = {
             "test_unrelated_table_is_not_the_source_of_the_lookup": ["dispatch.py", "handlers.py", "unloaded.py"],
@@ -270,28 +323,47 @@ def replay_engine(key, source, fixture, argv, env, trace):
             "test_imported_list_tuple_registry_and_nested_config_values": ["dispatch.py", "handlers.py", "registry.py"],
             "test_package_attribute_needs_its_actual_submodule_import": ["dispatch.py", "pkg/__init__.py", "pkg/handlers.py"],
             "test_relative_import_preserves_real_module_and_table_binding": ["pkg/__init__.py", "pkg/dispatch.py", "pkg/handlers.py", "pkg/registry.py"],
+            "test_all_terminal_unknown_branches_do_not_execute_following_lookup": ["dispatch.py", "handlers.py", "other.py"],
+            "test_nested_guaranteed_raise_stops_callers_without_stopping_other_modules": ["app.py", "handlers.py", "other.py"],
+            "test_failed_source_import_cannot_complete_a_later_importer": ["app.py", "failing.py", "handlers.py"],
+            "test_both_raising_unknown_branches_stop_the_source_caller": ["app.py", "handlers.py"],
+            "test_unknown_early_normal_return_is_not_a_guaranteed_raise": ["app.py", "handlers.py"],
         }.get(function, ["dispatch.py", "handlers.py"])
         if outcome is not None or files != expected:
             raise ValueError("The original nested registry fixture changed its source set")
         hashes = {name: hashlib.sha256((fixture / name).read_bytes()).hexdigest() for name in files}
-        outcome = subprocess.run(
-            argv, env={**env, "SKARMORY_PHASE03_REGISTRY_FIXTURE": str(fixture)},
-            capture_output=True, text=True, timeout=60, check=False,
-        )
+        steps = proof._MAX_STEPS if function == "test_budget_exhaustion_discards_all_partial_retention" else None
+        outcome, report = run_native(steps)
         if outcome.returncode:
             raise ValueError("The native nested registry test process failed")
-        report = json.loads((fixture / "native-registry.json").read_text(encoding="utf-8"))
         coverage = report["coverage"]
+        execution = report["registry_execution"]
         if report["selected_paths"] != files:
             raise ValueError("Native nested registry replay changed the selected source set")
         observed = sorted(registry_targets(report))
-        if key in ENGINE_ABSTENTION_CASES:
+        if steps is not None:
+            if coverage["status"] != "incomplete" or observed or registry_targets(report, "possible"):
+                raise ValueError("An exhausted registry proof must discard its partial targets")
+            control, result = run_native()
+            if control.returncode or registry_targets(result) != {("handlers.obsolete", "handlers.py", 2)}:
+                raise ValueError("The uncapped control must establish the original registry target")
+        elif function in _UNCERTAIN_FLOW:
+            if coverage["status"] != "incomplete" or observed or not any(
+                row["kind"] == "unresolved_registry_input" for row in coverage["issues"]
+            ):
+                raise ValueError("An unbound registry input must remain explicitly incomplete")
+            observed = sorted(registry_targets(report, "possible"))
+        elif key in ENGINE_ABSTENTION_CASES:
             abstentions = [
                 row
                 for row in report["dead_code_abstentions"]
                 if row["kind"] == "nested_registry_abstention"
             ]
-            if not abstentions or observed:
+            terminal = execution["complete"] and function in {
+                "test_invalid_constructor_cannot_supply_an_executing_method",
+                "test_source_callee_completion_controls_following_lookup",
+            }
+            if not (terminal or abstentions) or observed:
                 raise ValueError("An unresolved registry lookup requires explicit native abstention")
         elif coverage["status"] != "complete" or coverage["issues"]:
             raise ValueError(f"Native registry proof did not cover the original sources: {coverage}")
@@ -301,12 +373,24 @@ def replay_engine(key, source, fixture, argv, env, trace):
                 raise ValueError("Native nested registry evidence identifies a different definition")
         return [definitions[name] for name, _, _ in observed]
 
+    def collect_native(definitions, parsed):
+        targets = native_targets(definitions, parsed)
+        return SimpleNamespace(
+            complete=execution["complete"], incomplete_reason=execution["incomplete_reason"],
+            targets=targets, steps=execution["steps"],
+        )
+
     previous = sys.gettrace()
     failure = None
     try:
-        with patch.dict(original.__globals__, {"find_nested_dict_getattr_targets": native_targets}):
+        with patch.object(proof, "collect_nested_registry_targets", collect_native), patch.dict(
+            original.__globals__, {"find_nested_dict_getattr_targets": native_targets},
+        ), pytest.MonkeyPatch.context() as monkeypatch:
             sys.settrace(trace)
-            original(fixture, *arguments)
+            if function == "test_budget_exhaustion_discards_all_partial_retention":
+                original(fixture, monkeypatch)
+            else:
+                original(fixture, *arguments)
     except (AssertionError, OSError, ValueError) as error:
         failure = str(error)
     finally:
@@ -325,12 +409,112 @@ def replay_engine(key, source, fixture, argv, env, trace):
                 trace.completed.add(label)
     return outcome, hashes, {
         "assertion_error": failure, "registry_targets": observed,
-        "coverage": coverage, "registry_abstentions": abstentions,
+        "coverage": coverage, "registry_abstentions": abstentions, "registry_execution": execution,
     }
 
 
 REVIEW_SOURCE = "test/test_closed_type_registry_independent_review.py"
 REVIEW_INPUTS = "Sources and original helper negative_names at test/test_closed_type_registry_independent_review.py:29–93. Target source is parsed, not executed."
+TRACE_CASE = f"{REVIEW_SOURCE}::test_later_trace_evidence_revokes_cached_negative_registry_proof"
+TRACE_INPUTS = REVIEW_INPUTS + " Run real initial analysis, inject one source-owned trace-hit event at the evidence boundary and refresh the active graph."
+TRACE_PROOF = "native-registry-refresh-with-verified-trace"
+_TRACE_SOURCES = {
+    "app.py": (
+        "b4b2d1ace1560cf7bcd510d11fe1ab367d19234d4579300c887ea9872b668501",
+        "3b015823da6f55f4c6440d3cc6066c24f794f31ad8cb637802af4f227e44e42f",
+    ),
+    "routes.py": (
+        "77657c26878205dba8b5957fb5146c4386ca21f6ef406d85d55d61a877bf76c0",
+        "fdbeace1ad73c58e267057f400410e49878fac095e243e63f2401a85907ec58e",
+    ),
+}
+_TRACE_REVISION = "9d0aff59b41e3b46ae91ade3ea173a5cc8405236d24fb56c7a9632acbd4c2ff8"
+_TRACED_HANDLER = "app.run.number_handler"
+
+
+class TraceRegistryReplay:
+    def __init__(self, fixture, work, scan):
+        self.fixture = fixture.resolve()
+        self.cache = work / "cache"
+        self.artifact = work / "trace.json"
+        self.scan = scan
+        self.options = {"conf": 60, "grep_verify": False, "trace_file": False}
+        self.defs = {}
+        self.unreachable_keys = set()
+        self.observed = None
+
+    def install(self, patch, item):
+        from skylos import analyzer
+        from test import test_closed_type_registry_independent_review as helper
+
+        # The pinned helper stages its source tree before the tested SDK call.
+        patch.setattr(helper, "closed_type_registry_unused", lambda *_: set())
+        patch.setattr(item.module, "negative_names", helper.negative_names)
+        patch.setattr(analyzer, "Skylos", lambda: self)
+
+    @property
+    def _python_reachability_report(self):
+        return self
+
+    def _scan_pair(self, options, hits):
+        reference = self.scan(self.fixture, options)
+        candidate = self.scan(self.fixture, {**options, "cache_dir": self.cache, "workers": 4})
+        cache = candidate.pop("cache")
+        if candidate != reference or cache["hits"] != hits or cache["misses"] != 2 - hits:
+            raise ValueError("Registry refresh did not use the same native graph with and without a fact cache")
+        if candidate["coverage"]["status"] != "complete" or candidate["selected_paths"] != list(_TRACE_SOURCES):
+            raise ValueError("Registry refresh did not analyze both original fixture files")
+        return candidate
+
+    def analyze(self, path, thr, grep_verify):
+        import hashlib
+        import json
+
+        if Path(path).resolve() != self.fixture or (thr, grep_verify) != (60, False) or self.defs:
+            raise ValueError("The original registry refresh scan inputs changed")
+        for filename, (expected, _) in _TRACE_SOURCES.items():
+            if hashlib.sha256((self.fixture / filename).read_bytes()).hexdigest() != expected:
+                raise ValueError("The pinned fixture changed before injecting its source-bound trace")
+        report = self._scan_pair(self.options, 0)
+        verify_type_evidence(report, ({"routes.Router.deliver"}, {"app.run.text_handler"}))
+        self.defs = {
+            key: SimpleNamespace(simple_name=row["name"].rsplit(".", 1)[-1], name=row["name"],
+                                 heuristic_refs={}, references=0)
+            for key, row in report["definitions"].items()
+        }
+        self._update_unreachable(report)
+        return json.dumps(report)
+
+    def _update_unreachable(self, report):
+        unused = {row["full_name"] for row in report["unused_functions"]}
+        self.unreachable_keys = {key for key, row in self.defs.items() if row.name in unused}
+
+    def refresh(self, definitions):
+        import json
+
+        injected = [(row.name, row.heuristic_refs) for row in definitions.values() if row.heuristic_refs]
+        if definitions is not self.defs or injected != [(_TRACED_HANDLER, {"trace_hit": 1.0})]:
+            raise ValueError("The refresh requires one original trace event for the inactive callback")
+        self.artifact.write_text(json.dumps({
+            "version": 2, "revision": _TRACE_REVISION,
+            "fingerprints": {name: digest for name, (_, digest) in _TRACE_SOURCES.items()},
+            "calls": [{"file": "app.py", "function": "number_handler", "line": 7}],
+        }), encoding="utf-8")
+        report = self._scan_pair({**self.options, "trace_file": self.artifact}, 2)
+        evidence = report["runtime_evidence"]
+        if len(evidence) != 1 or any(
+            evidence[0][field] != value for field, value in {
+                "file": "app.py", "line": 7, "full_name": _TRACED_HANDLER,
+                "kind": "runtime_trace", "provenance": "verified",
+            }.items()
+        ) or report.get("runtime_evidence_issues"):
+            raise ValueError("The native refresh did not match the trace to the exact callback declaration")
+        registry = verify_type_evidence(report, ({"routes.Router.deliver"}, {"app.run.text_handler"}))
+        self._update_unreachable(report)
+        next(row for row in definitions.values() if row.name == _TRACED_HANDLER).references = len(evidence)
+        self.observed = {"runtime_evidence": evidence, "registry": registry, "warm_cache_hits": 2}
+
+
 LIMIT_SOURCE = "test/test_closed_type_registry_proof_limits.py"
 LIMIT_INPUTS = "Generate the exact bounded fixture with negative_names, then exercise the real bounded proof."
 TYPE_ENGINE_CASES = {
@@ -367,6 +551,7 @@ TYPE_ENGINE_CASES[f"{TYPE_SOURCE}::test_unknown_registration_callable_before_dec
     [f"{TYPE_SOURCE}:200"], TYPE_INPUTS,
 )
 for body in (
+    "type = lambda value: bytes\nprint(router.deliver('text'))",
     "def print(value):\n    number_handler(1)\nprint(router.deliver('text'))",
     "__builtins__ = {}\nprint(router.deliver('text'))",
 ):

@@ -476,3 +476,26 @@ fn nested_registry_evidence_credits_the_selected_module_member() {
         "{report}"
     );
 }
+
+#[test]
+fn literal_string_set_membership_preserves_the_selected_branch() {
+    let (code, report) = scan(&[(
+        "app.py",
+        "def retained(): return 1\ndef dormant(): return 2\n\
+         if 'selected' in {'other', 'selected'}:\n    retained()\nelse:\n    dormant()\n",
+    )]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    let unused = findings(&report, "unused_functions");
+    assert_eq!(unused.len(), 1, "{report}");
+    assert_eq!(unused[0]["full_name"], "app.dormant", "{report}");
+
+    assert_incomplete(
+        &[(
+            "app.py",
+            "def run(value):\n    return value in {'selected'}\nrun(input())\n",
+        )],
+        "unresolved_membership",
+        "app.py",
+    );
+}
