@@ -186,7 +186,7 @@ impl<'a> Python<'a> {
                     self.expression(positional, &bindings);
                     self.expression(keywords, &bindings);
                 }
-                Stmt::SetGlobalName { value, .. } => {
+                Stmt::SetGlobalName { value, .. } | Stmt::SetClassGlobal { value, .. } => {
                     self.expression(value, &bindings);
                 }
                 Stmt::SetNonlocalName { value, .. } => {

@@ -24,6 +24,14 @@ _RUST_CASE = f"{_RUST_SOURCE}::{_RUST_TEST}"
 _RUST_ASSERTION = 204
 _RUST_OMITTED = (205, 207, 208, 214, 215, 216)
 _PRAGMA_CASE = "test/test_dispatched_hook_precision.py::test_ignored_unused_method_does_not_protect_its_helper["
+_HOOK_CASES = (
+    "test/test_dispatched_hook_precision.py::test_dead_magic_method_does_not_protect_its_helper[",
+    "test/test_dispatched_hook_precision.py::test_called_constructor_keeps_its_helper[",
+)
+_PROPERTY_SOURCE = "test/test_python_property_factory_kinds.py"
+_CTYPES_SOURCE = "test/test_nested_ctypes_layout.py"
+_FUTURE_SOURCE = "test/test_future_callback_decorators.py"
+_TYPING_SOURCE = "test/test_typing_protocol_binding_identity.py"
 _IGNORE_CASE = (
     "test/test_analyzer.py::TestIgnorePragmas::"
     "test_config_ignore_turns_off_exactly_the_named_rule[SKY-UC001-unreachable]"
@@ -122,6 +130,8 @@ def patch_sdk_analysis(patch, item, analyze):
                 self.defs = analyzer_definitions(json.loads(report))
             elif item.nodeid.startswith(f"{CALLBACK_SOURCE}::"):
                 self.defs = callback_definitions(json.loads(report))
+            elif item.nodeid.startswith((*_HOOK_CASES, f"{_PROPERTY_SOURCE}::")):
+                self.defs = class_binding_definitions(json.loads(report))
             return report
 
     def reject_original(*args, **kwargs):
@@ -137,6 +147,76 @@ def patch_sdk_analysis(patch, item, analyze):
     patch.setattr(reference, "analyze", analyze_function)
     patch.setattr(reference, "Skylos", CandidateAnalyzer)
     patch.setattr(original_class, "analyze", reject_original)
+
+
+def class_binding_definitions(report):
+    evidence = {
+        (row["file"], row["line"], row["qualified_name"]): row["evidence"]
+        for row in report["dead_code_evidence"]["symbols"]
+    }
+    definitions = {}
+    for row in report["definitions"].values():
+        descriptor = row.get("declaration") == "property_descriptor"
+        definitions[row["name"]] = SimpleNamespace(
+            name=row["name"], confidence=row.get("candidate_confidence"), is_descriptor=descriptor,
+            references=len(evidence.get((row["file"], row["line"], row["name"]), ())),
+            called_by=row.get("dispatch_callers", ()),
+            skip_reason="source-proven property descriptor declaration" if descriptor else None,
+        )
+    return definitions
+
+
+def verify_constructor_evidence(key, report):
+    rows = {row["qualified_name"]: row for row in report["dead_code_evidence"]["symbols"]}
+    if key.startswith(_HOOK_CASES[1]):
+        for name, line, kind in (("app.Active.__init__", 3, "constructor"), ("app.prepare_value", 1, "direct_call")):
+            if (rows[name]["file"], rows[name]["line"]) != ("app.py", line) or {
+                "kind": kind, "certainty": "certain",
+            } not in rows[name]["evidence"]:
+                raise ValueError(f"Native constructor replay did not activate {name}")
+    else:
+        method = key.split("[", 1)[1].rsplit("-", 1)[0]
+        name = f"app.Abandoned.{method}"
+        [definition] = [row for row in report["definitions"].values() if row["name"] == name]
+        orphan = rows["app.orphan_helper"]
+        if ((definition["file"], definition["line"], definition.get("candidate_confidence")) != ("app.py", 3, 0)
+                or name in rows or orphan["evidence"] != [{"kind": "no_reachable_callers", "certainty": "certain"}]):
+            raise ValueError("A dormant magic method supplied live caller evidence")
+
+
+def verify_class_binding_evidence(case, report):
+    definitions = report["definitions"].values()
+    evidence = report["dead_code_evidence"]["symbols"]
+    if case["source"] == _CTYPES_SOURCE:
+        native = {
+            (row["file"], row["line"], row["qualified_name"])
+            for row in evidence
+            if row["qualified_name"].endswith("._fields_")
+            and {"kind": "framework_class_attribute_declaration", "certainty": "possible"} in row["evidence"]
+        }
+        declarations = {
+            (row["file"], row["line"], row["name"])
+            for row in definitions if row["name"].endswith(".ACL._fields_")
+        }
+        if native != declarations or any(file != "paths.py" for file, _, _ in native):
+            raise ValueError("Native ctypes field evidence has a different declaration owner")
+    elif case["source"] == _FUTURE_SOURCE:
+        retained = "registers_only_its_function" in case["id"]
+        attached = {(row["file"], row["line"], row["name"]) for row in definitions
+                    if row.get("declaration") == "future_callback_attachment"}
+        expected = {(row["file"], row["line"], row["name"]) for row in definitions
+                    if retained and row["name"] == "app.callback"}
+        dispatched = {(row["file"], row["line"], row["qualified_name"]) for row in evidence
+                      if any(item["kind"] == "future_callback_dispatch" for item in row["evidence"])}
+        if len(expected) != int(retained) or attached != expected or dispatched != expected:
+            raise ValueError("Native Future evidence attached or dispatched a different callback")
+    elif case["source"] == _TYPING_SOURCE:
+        if not any(row["name"] == "app.Repo" and row.get("declaration") == "typing_protocol"
+                   for row in definitions) or any(
+            row["name"].rsplit(".", 1)[-1] in {"STALE", "forgotten"}
+            and row.get("declaration") == "typing_protocol_field" for row in definitions
+        ):
+            raise ValueError("A non-attribute binding gained a native typing protocol field contract")
 
 
 def _exact_coverage(target, report, *, require_complete=True):
@@ -212,6 +292,13 @@ def qualification_report(case, path, options, report, scan=None):
 
     if key.startswith(REGISTRY_SDK_PREFIX):
         verify_sdk_registry(key, target, options, report, scan)
+    if key.startswith(_HOOK_CASES) or case["source"] == _PROPERTY_SOURCE:
+        if key.startswith(_HOOK_CASES):
+            verify_constructor_evidence(key, report)
+        verify_cache_and_workers(target, options, report, scan)
+    if case["source"] in {_CTYPES_SOURCE, _FUTURE_SOURCE, _TYPING_SOURCE}:
+        verify_class_binding_evidence(case, report)
+        verify_cache_and_workers(target, options, report, scan)
     if DISPATCH_PROOF in case.get("prerequisites", ()):
         verify_dispatch(case, target, options, report, scan)
     if key in TYPE_SDK_CASES:

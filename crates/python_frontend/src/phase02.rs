@@ -196,6 +196,10 @@ pub enum StatementKind {
         name: Name,
         value: Expression,
     },
+    SetClassGlobal {
+        name: Name,
+        value: Expression,
+    },
     SetNonlocalName {
         name: Name,
         value: Expression,
@@ -2095,6 +2099,36 @@ impl Lowering<'_> {
                     }) =>
                 {
                     let class = node.name.as_str().trim_start_matches('_');
+                    let class_lowering = Lowering(
+                        self.0,
+                        SyntaxScope::Class,
+                        BTreeMap::new(),
+                        self.3,
+                        self.4,
+                        (self.4 && !class.is_empty()).then_some(class),
+                        None,
+                        self.7,
+                    );
+                    let (body, global_reads) = if self.4
+                        && let [Stmt::Global(declare), Stmt::Assign(assign)] = node.body.as_slice()
+                        && let [name] = declare.names.as_slice()
+                        && let [Expr::Name(target)] = assign.targets.as_slice()
+                        && target.id.as_str() == name.as_str()
+                        && !name.as_str().starts_with("__")
+                    {
+                        (
+                            vec![Statement {
+                                at: self.0.locate(assign.start()),
+                                kind: StatementKind::SetClassGlobal {
+                                    name: class_lowering.binding_name(name.as_str(), target)?,
+                                    value: class_lowering.expression(&assign.value, next + 1)?,
+                                },
+                            }],
+                            vec![name.to_string()],
+                        )
+                    } else {
+                        (class_lowering.suite(&node.body, next, false)?, Vec::new())
+                    };
                     StatementKind::Define(Definition {
                         name: self.binding_name(node.name.as_str(), &node.name)?,
                         kind: DefinitionKind::Class,
@@ -2124,19 +2158,9 @@ impl Lowering<'_> {
                             .map(|keyword| expression(&keyword.value))
                             .transpose()?,
                         is_generator: false,
-                        body: Lowering(
-                            self.0,
-                            SyntaxScope::Class,
-                            BTreeMap::new(),
-                            self.3,
-                            self.4,
-                            (self.4 && !class.is_empty()).then_some(class),
-                            None,
-                            self.7,
-                        )
-                        .suite(&node.body, next, false)?,
+                        body,
                         body_coverage_lines: Vec::new(),
-                        global_reads: Vec::new(),
+                        global_reads,
                         decorators: self.definition_decorators(
                             &node.decorator_list,
                             node.arguments.as_ref().is_none_or(|arguments| {
@@ -2859,13 +2883,15 @@ impl Lowering<'_> {
                 ExpressionKind::SecondArgumentIdentityLambda
             }
             Expr::Lambda(node)
-                if matches!(node.body.as_ref(), Expr::NoneLiteral(_))
+                if (matches!(node.body.as_ref(), Expr::NoneLiteral(_)) || self.4
+                    && matches!(node.body.as_ref(), Expr::NumberLiteral(_) | Expr::StringLiteral(_)))
                     && node.parameters.as_ref().is_none_or(|parameters| parameters.is_empty()) =>
             {
                 ExpressionKind::NullaryConstantLambda
             }
             Expr::Lambda(node)
-                if matches!(node.body.as_ref(), Expr::NoneLiteral(_))
+                if (matches!(node.body.as_ref(), Expr::NoneLiteral(_)) || self.4
+                    && matches!(node.body.as_ref(), Expr::NumberLiteral(_) | Expr::StringLiteral(_)))
                     && node.parameters.as_ref().is_none_or(|parameters| {
                         parameters
                             .iter_non_variadic_params()
@@ -2873,6 +2899,17 @@ impl Lowering<'_> {
                     }) =>
             {
                 ExpressionKind::ConstantLambda
+            }
+            Expr::Lambda(node)
+                if self.4
+                    && node.parameters.as_ref().is_none_or(|parameters| parameters.is_empty())
+                    && let Expr::Named(assignment) = node.body.as_ref()
+                    && let Expr::Name(target) = assignment.target.as_ref()
+                    && matches!(assignment.value.as_ref(), Expr::NumberLiteral(_) | Expr::StringLiteral(_)) =>
+            {
+                self.binding_name(target.id.as_str(), target)?;
+                // This store is local to the lambda and produces its literal.
+                ExpressionKind::NullaryConstantLambda
             }
             Expr::Lambda(node) if node.parameters.as_ref().is_none_or(|parameters| parameters.is_empty()) => {
                 ExpressionKind::DeferredLambda(Box::new(lower(&node.body)?))

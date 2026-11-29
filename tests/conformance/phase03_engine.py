@@ -16,6 +16,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from phase03_wildcards import SOURCE as WILDCARD_SOURCE
+from phase03_class_engine import (
+    PROOF as CLASS_BINDING_PROOF, TEST as CLASS_BINDING_TEST, class_engine_case, replay_class_engine,
+)
 from phase03_dispatch_engine import (
     ENGINE_CASES as DISPATCH_ENGINE_CASES, ENGINE_PROOF as DISPATCH_ENGINE_PROOF,
     ENGINE_TEST as DISPATCH_ENGINE_TEST, replay_dispatch_engine,
@@ -202,6 +205,14 @@ TRACED_ENGINE_CASES = {
 }
 ENGINE_CASES = {CASE, IMPORT_ROOT_CASE, *TRACED_ENGINE_CASES, *EXCEPTION_CONTROLS}
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def traced_engine_case(key, case):
+    return key in TRACED_ENGINE_CASES or class_engine_case(key, case)
+
+
+def registered_engine_case(key, case):
+    return key in ENGINE_CASES or class_engine_case(key, case)
 
 
 def locate_test_artifact(messages, source):
@@ -1060,6 +1071,10 @@ def engine_case(args, key, case, env, trace=None):
     elif key in DISPATCH_ENGINE_CASES:
         _, _, assertions = DISPATCH_ENGINE_CASES[key]
         source_file, prerequisites, test = key.split("::", 1)[0], [DISPATCH_ENGINE_PROOF], DISPATCH_ENGINE_TEST
+    elif class_engine_case(key, case):
+        source_file, assertions, prerequisites, test = (
+            key.split("::", 1)[0], case["assertions"], [CLASS_BINDING_PROOF], CLASS_BINDING_TEST,
+        )
     elif key in EXCEPTION_CONTROLS:
         source_file, _, test, assertions, prerequisites = EXCEPTION_CONTROLS[key]
     else:
@@ -1104,6 +1119,8 @@ def engine_case(args, key, case, env, trace=None):
             outcome, fixtures, details = replay_type_engine(key, source, fixture, argv, env, trace)
         elif key in DISPATCH_ENGINE_CASES:
             outcome, fixtures, details = replay_dispatch_engine(key, source, fixture, argv, env, trace)
+        elif class_engine_case(key, case):
+            outcome, fixtures, details = replay_class_engine(key, source, fixture, argv, env, trace)
         elif key in EXCEPTION_CONTROLS:
             outcome, fixtures, details = replay_exception_control(
                 key, source, fixture, argv, env, "reviewed_replacement" in case,
@@ -1120,7 +1137,7 @@ def engine_case(args, key, case, env, trace=None):
         else:
             stage_import_roots(source, fixture)
             fixture_env = {"SKARMORY_PHASE03_IMPORT_ROOT_FIXTURE": str(fixture)}
-        if key not in TRACED_ENGINE_CASES and key not in EXCEPTION_CONTROLS:
+        if not traced_engine_case(key, case) and key not in EXCEPTION_CONTROLS:
             fixtures = {
                 path.relative_to(fixture).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
                 for path in sorted(fixture.rglob("*")) if path.is_file()
@@ -1130,7 +1147,7 @@ def engine_case(args, key, case, env, trace=None):
                 capture_output=True, text=True, timeout=60, check=False,
             )
     passed = passed_exact_test(outcome, test)
-    if key in TRACED_ENGINE_CASES:
+    if traced_engine_case(key, case):
         passed = passed and details["assertion_error"] is None and set(assertions) <= trace.completed
     sys.stdout.write(outcome.stdout)
     sys.stderr.write(outcome.stderr)

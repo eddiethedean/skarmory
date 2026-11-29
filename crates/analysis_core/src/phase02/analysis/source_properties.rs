@@ -2,6 +2,18 @@
 
 use super::*;
 
+#[cfg(test)]
+#[derive(Default, serde::Serialize)]
+pub(super) struct PropertyProofAudit {
+    pub(super) admitted: bool,
+    pub(super) mutations: BTreeSet<String>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static PROPERTY_PROOF_AUDIT: std::cell::RefCell<Option<PropertyProofAudit>> = const { std::cell::RefCell::new(None) };
+}
+
 pub(super) struct SourcePropertyInvocation {
     caller: ScopeId,
     at: Location,
@@ -11,6 +23,131 @@ pub(super) struct SourcePropertyInvocation {
 }
 
 impl<'a> Graph<'a> {
+    pub(super) fn index_property_declarations(&mut self) {
+        if !self.full_phase03_sources {
+            return;
+        }
+        let has_classes = (0..self.symbols.len()).any(|id| self.is_class(id));
+        #[cfg(test)]
+        PROPERTY_PROOF_AUDIT.with_borrow_mut(|audit| {
+            if let Some(audit) = audit {
+                audit.admitted = has_classes;
+                audit.mutations = self.property_mutation_audit();
+            }
+        });
+        if !has_classes {
+            return;
+        }
+        for id in 0..self.symbols.len() {
+            let symbol = &self.symbols[id];
+            let Binding::Variable(Some(value), at) = symbol.binding else {
+                continue;
+            };
+            let scope = symbol.scope;
+            let Some(owner) = self.scopes[scope].owner else {
+                continue;
+            };
+            let Binding::Definition(class, _) = self.symbols[owner].binding else {
+                continue;
+            };
+            if class.kind != DefinitionKind::Class
+                || !class.bases.is_empty()
+                || class.has_class_keywords()
+                || !class.decorators.is_empty()
+                || self.binding_depends_on_branch(id, END)
+                || self.local(scope, &symbol.name.text, END) != Some(id)
+                || self
+                    .class_discovery_write(owner, &symbol.name.text, self.scopes[scope].file)
+                    .is_some()
+                || self.source_class_may_change(owner, (self.scopes[scope].file, END))
+            {
+                continue;
+            }
+            if self.property_initializer(scope, value, at) {
+                self.declaration_contracts.insert(id, "property_descriptor");
+            }
+        }
+    }
+
+    fn property_initializer(
+        &mut self,
+        scope: ScopeId,
+        value: &'a Expression,
+        at: Location,
+    ) -> bool {
+        let ExpressionKind::Call {
+            function,
+            arguments,
+            keywords,
+        } = &value.kind
+        else {
+            return false;
+        };
+        if !keywords.is_empty() {
+            return false;
+        }
+        match self.probe_identity(scope, function, at) {
+            Value::Provider(provider) if provider == "builtins.property" => {
+                self.literal_property_arguments(scope, at, arguments)
+            }
+            Value::Callable(call)
+                if !call.verified && matches!(call.receiver, Receiver::Ordinary) =>
+            {
+                let Binding::Definition(factory, body) = self.symbols[call.target].binding else {
+                    return false;
+                };
+                let Some((result, preceding)) = body_without_docstring(factory).split_last() else {
+                    return false;
+                };
+                if factory.kind != DefinitionKind::Function || factory.is_generator
+                    || !factory.decorators.is_empty() || !factory.simple_positional_parameters
+                    || !(factory.required_positional_parameter_count..=factory.positional_parameter_count)
+                        .contains(&arguments.len())
+                    || !preceding.iter().all(|entry| matches!(&entry.kind,
+                        StatementKind::Define(definition) if definition.kind == DefinitionKind::Function
+                            && closures::passive_definition(definition)))
+                {
+                    return false;
+                }
+                let StatementKind::Return(Some(Expression {
+                    kind:
+                        ExpressionKind::Call {
+                            function,
+                            arguments,
+                            keywords,
+                        },
+                    ..
+                })) = &result.kind
+                else {
+                    return false;
+                };
+                keywords.is_empty()
+                    && matches!(self.probe_identity(body, function, result.at),
+                        Value::Provider(provider) if provider == "builtins.property")
+                    && self.literal_property_arguments(body, result.at, arguments)
+            }
+            _ => false,
+        }
+    }
+
+    fn literal_property_arguments(
+        &mut self,
+        scope: ScopeId,
+        at: Location,
+        arguments: &'a [Expression],
+    ) -> bool {
+        !self.has_module_binding_write(self.scopes[scope].file, "property")
+            && self.module_member_write("builtins", "property", (scope, at)).is_none()
+            && self.module_member_write("builtins", "property", (self.scopes[scope].file, END)).is_none()
+            && arguments.len() <= 3
+            && arguments.iter().all(|argument| {
+                matches!(argument.kind, ExpressionKind::None | ExpressionKind::ConstantLambda | ExpressionKind::NullaryConstantLambda)
+                    || matches!(self.probe_identity(scope, argument, at), Value::Callable(call)
+                        if !call.verified && matches!(call.receiver, Receiver::Ordinary)
+                            && matches!(self.symbols[call.target].binding, Binding::Definition(definition, _)
+                                if definition.kind == DefinitionKind::Function))
+            })
+    }
     pub(super) fn source_property_value(&self, value: Value) -> Value {
         match value {
             Value::Callable(invocation)

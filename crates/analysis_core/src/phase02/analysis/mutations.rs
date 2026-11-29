@@ -15,6 +15,7 @@ enum ReceiverKey {
     FastapiBase,
     McpServer(Object),
     McpServerBase,
+    Future(Object),
 }
 
 #[derive(Clone)]
@@ -97,6 +98,30 @@ pub(super) const JSON_ENCODER_GLOBALS: &[&str] = &[
 fn proof_provider_members() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
     const MODULE_MEMBERS: &[(&str, &[&str])] = &[
         (
+            "ctypes",
+            &[
+                "Structure",
+                "Union",
+                "Array",
+                "c_int",
+                "c_uint32",
+                "c_char",
+                "POINTER",
+            ],
+        ),
+        (futures::FUTURE_MODULE, &["Future", "ThreadPoolExecutor"]),
+        (
+            futures::FUTURE_CLASS,
+            &[
+                "__init__",
+                "__new__",
+                "add_done_callback",
+                "set_result",
+                "result",
+            ],
+        ),
+        (futures::THREAD_POOL, &["__init__", "__new__", "submit"]),
+        (
             "typing",
             &[
                 "cast",
@@ -135,6 +160,7 @@ fn proof_provider_members() -> impl Iterator<Item = (&'static str, &'static [&'s
                 "print",
                 "classmethod",
                 "staticmethod",
+                "property",
                 "setattr",
                 "type",
                 "globals",
@@ -203,6 +229,25 @@ fn tracked_deferred_member(member: &str) -> bool {
 }
 
 impl<'a> Graph<'a> {
+    #[cfg(test)]
+    pub(super) fn property_mutation_audit(&self) -> BTreeSet<String> {
+        let mut mutations = BTreeSet::new();
+        if self
+            .mutations
+            .members
+            .get(&ReceiverKey::Module("builtins".into()))
+            .is_some_and(|members| members.contains_key("property"))
+        {
+            mutations.insert("builtins.property".into());
+        }
+        for (&file, globals) in &self.mutations.module_globals {
+            if globals.contains_key("property") {
+                mutations.insert(format!("{}.*", self.files[file].module));
+            }
+        }
+        mutations
+    }
+
     pub(super) fn index_framework_mutations(&mut self) {
         let track_framework_escapes = self.symbols.iter().any(|symbol| {
             matches!(symbol.binding, Binding::Import(import) if import.level == 0
@@ -277,7 +322,7 @@ impl<'a> Graph<'a> {
         });
     }
 
-    fn visit_statement_proof_calls(
+    pub(super) fn visit_statement_proof_calls(
         &mut self,
         scope: ScopeId,
         statement: &'a Statement,
@@ -1029,12 +1074,21 @@ impl<'a> Graph<'a> {
                     mapping,
                     module: name,
                     value: Some(value),
+                } if name == "property" && self.property_globals(file, mapping, at) => {
+                    let replacement = self.probe_identity(file, value, at);
+                    self.index_module_global_value(file, at, name, replacement, conditional);
+                }
+                StatementKind::WriteModuleEntry {
+                    mapping,
+                    module: name,
+                    value: Some(value),
                 } if !name.starts_with("__")
                     && let Value::ModuleNamespace(owner) =
                         self.probe_identity(file, mapping, at)
-                    && self
-                        .local(owner, name, if owner == file { at } else { END })
-                        .is_some() =>
+                    && (name == "property"
+                        || self
+                            .local(owner, name, if owner == file { at } else { END })
+                            .is_some()) =>
                 {
                     let value = self.probe_identity(file, value, at);
                     if owner == file {
@@ -1520,11 +1574,28 @@ impl<'a> Graph<'a> {
             }
             _ => None,
         };
+        let property_replacement = match (&receiver, value) {
+            (ReceiverKey::Module(module), Some(value))
+                if !conditional
+                    && module == "builtins"
+                    && member == "property"
+                    && matches!(
+                        value.kind,
+                        ExpressionKind::ConstantLambda | ExpressionKind::NullaryConstantLambda
+                    ) =>
+            {
+                Some(self.probe_identity(file, value, at))
+            }
+            _ => None,
+        };
         // A write to a provider or hook invalidates the corresponding proof.
         // Unless the replacement is modeled, later dispatch stays unresolved.
         let value = if replaces_subclass_lookup {
             MemberWriteValue::Replacement(Value::EmptyListFunction)
-        } else if let Some(replacement) = login_replacement.or(warning_replacement) {
+        } else if let Some(replacement) = login_replacement
+            .or(warning_replacement)
+            .or(property_replacement)
+        {
             MemberWriteValue::Replacement(replacement)
         } else if changes_lazy_lookup
             || changes_truth_hook
@@ -1545,6 +1616,7 @@ impl<'a> Graph<'a> {
                     ReceiverKey::FlaskApplication(_)
                         | ReceiverKey::FlaskLoginManager(_)
                         | ReceiverKey::Fastapi(_)
+                        | ReceiverKey::Future(_)
                 )
             {
                 // A direct write to an instance stores the function without
@@ -2715,6 +2787,18 @@ impl<'a> Graph<'a> {
             || self.mutations.modules.contains_key(module)
     }
 
+    pub(super) fn property_globals(
+        &mut self,
+        scope: ScopeId,
+        mapping: &Expression,
+        at: Location,
+    ) -> bool {
+        matches!(&mapping.kind, ExpressionKind::Call { function, arguments, keywords }
+            if arguments.is_empty() && keywords.is_empty()
+                && matches!(self.probe_identity(scope, function, at), Value::Provider(provider)
+                    if provider == "builtins.globals"))
+    }
+
     pub(super) fn module_global_write(
         &self,
         file: ScopeId,
@@ -2742,6 +2826,18 @@ impl<'a> Graph<'a> {
     fn modeled_mutation_member(&mut self, receiver: &ReceiverKey, member: &str) -> bool {
         match receiver {
             ReceiverKey::Class(class) => {
+                if !member.starts_with("__")
+                    && let Binding::Definition(definition, body) = self.symbols[*class].binding
+                    && definition.bases.is_empty()
+                    && definition.decorators.is_empty()
+                    && !definition.has_class_keywords()
+                    && self.local(body, member, END).is_some_and(|binding| {
+                        matches!(self.symbols[binding].binding, Binding::Variable(Some(_), _))
+                            && !self.binding_depends_on_branch(binding, END)
+                    })
+                {
+                    return true;
+                }
                 if self.wildcard_static_method(*class, member).is_some() {
                     return true;
                 }
@@ -2876,6 +2972,9 @@ impl<'a> Graph<'a> {
                     || member == "connect" && is_django_signal(module)
             }
             ReceiverKey::Signal(_) => member == "connect",
+            ReceiverKey::Future(_) => {
+                matches!(member, "add_done_callback" | "set_result" | "result")
+            }
             ReceiverKey::McpServer(_) => {
                 matches!(member, "tool" | "add_tool" | "_tool_manager" | "__class__")
             }
@@ -2937,6 +3036,7 @@ impl<'a> Graph<'a> {
                 Some(ReceiverKey::FastapiBase)
             }
             Value::McpServer(site) => Some(ReceiverKey::McpServer(*site)),
+            Value::Future(future) => Some(ReceiverKey::Future(future.site)),
             Value::Provider(provider) if mcp_tools::is_server_provider(provider) => {
                 Some(ReceiverKey::McpServerBase)
             }
@@ -3166,6 +3266,28 @@ impl<'a> Graph<'a> {
         access: (ScopeId, Location),
     ) -> Option<MemberWriteValue> {
         self.member_write(&ReceiverKey::Module(module.into()), name, access)
+    }
+
+    pub(super) fn future_instance_write(
+        &self,
+        future: Object,
+        name: &str,
+        access: (ScopeId, Location),
+    ) -> Option<MemberWriteValue> {
+        self.member_write(&ReceiverKey::Future(future), name, access)
+    }
+
+    pub(super) fn foreign_module_member_write(
+        &self,
+        module: &str,
+        name: &str,
+        file: ScopeId,
+    ) -> bool {
+        self.mutations
+            .members
+            .get(&ReceiverKey::Module(module.into()))
+            .and_then(|members| members.get(name))
+            .is_some_and(|writes| writes.iter().any(|write| write.file != file))
     }
 
     pub(super) fn wildcard_scalar_writes(&self, module: &str, name: &str) -> Option<Vec<Value>> {
@@ -3449,6 +3571,7 @@ impl<'a> Graph<'a> {
             | ReceiverKey::FlaskApplication(site)
             | ReceiverKey::Fastapi(site)
             | ReceiverKey::McpServer(site)
+            | ReceiverKey::Future(site)
             | ReceiverKey::TyperApp(site) => Some(site.0),
         };
         self.write_value(

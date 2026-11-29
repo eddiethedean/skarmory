@@ -54,6 +54,7 @@ mod finite_dictionary;
 mod flask;
 mod frame_locals;
 mod frameworks;
+mod futures;
 mod gin;
 mod gunicorn;
 mod instance_replacement;
@@ -85,6 +86,7 @@ mod tensor_startup;
 mod terminal;
 mod traitlets;
 mod typing_generics;
+mod typing_protocols;
 mod wagtail;
 mod weakref_proxy;
 mod wildcard_registry;
@@ -157,8 +159,10 @@ enum Value {
     CallbackGenerator(Vec<Invocation>),
     ComprehensionResult,
     DeferredLambda,
-    Executor,
-    Submit,
+    Executor(bool),
+    Submit(bool),
+    Future(futures::Future),
+    FutureMethod(futures::Future, String),
     Process(Box<Value>),
     Start(Box<Value>),
     Text(String),
@@ -851,6 +855,12 @@ pub(super) fn analyze_with_verification(
         framework_declaration_whitelists: BTreeMap::new(),
         framework_roots: Vec::new(),
         framework_fields: BTreeSet::new(),
+        declaration_contracts: BTreeMap::new(),
+        class_global_symbols: BTreeSet::new(),
+        future_callbacks: BTreeMap::new(),
+        future_callback_parameters: BTreeMap::new(),
+        future_decorated: BTreeSet::new(),
+        completed_futures: BTreeSet::new(),
         typed_override_methods: BTreeSet::new(),
         pydantic_serialization: pydantic::Serialization::default(),
         mcp_registrations: BTreeMap::new(),
@@ -963,6 +973,8 @@ pub(super) fn analyze_with_verification(
     }
     graph.index_base_classes();
     if phase03 {
+        graph.index_typing_protocols();
+        graph.index_property_declarations();
         graph.index_django_global_writes();
         graph.index_failed_flask_provider_initializers();
         graph.index_failed_django_view_initializers();
@@ -1051,6 +1063,7 @@ pub(super) fn analyze_with_verification(
             graph.runtime_roots(snapshot, &mut roots, &mut possible_roots)
         });
     graph.report_failed_terminal_module_consumers();
+    graph.report_class_global_reads();
     let mut analysis = graph.finish(
         roots,
         possible_roots,
@@ -1169,6 +1182,12 @@ struct Graph<'a> {
     framework_declaration_whitelists: BTreeMap<SymbolId, &'static str>,
     framework_roots: Vec<Edge>,
     framework_fields: BTreeSet<SymbolId>,
+    declaration_contracts: BTreeMap<SymbolId, &'static str>,
+    class_global_symbols: BTreeSet<SymbolId>,
+    future_callbacks: BTreeMap<futures::Future, Vec<SymbolId>>,
+    future_callback_parameters: BTreeMap<SymbolId, futures::Future>,
+    future_decorated: BTreeSet<SymbolId>,
+    completed_futures: BTreeSet<futures::Future>,
     typed_override_methods: BTreeSet<SymbolId>,
     pydantic_serialization: pydantic::Serialization,
     mcp_registrations: BTreeMap<(Object, String), Vec<mcp_tools::Registration>>,
@@ -1358,6 +1377,16 @@ impl<'a> Graph<'a> {
                     for name in names {
                         self.bind(scope, name, Binding::Variable(value.as_ref(), statement.at));
                     }
+                }
+                StatementKind::SetClassGlobal { name, .. } => {
+                    // A class-suite global store contributes a module source
+                    // definition. Its value depends on executing the class.
+                    let id = self.bind(
+                        self.scopes[scope].file,
+                        name,
+                        Binding::Variable(None, statement.at),
+                    );
+                    self.class_global_symbols.insert(id);
                 }
                 StatementKind::GuardedLazyUnpack { names, .. } => {
                     for name in names {
@@ -1797,7 +1826,9 @@ impl<'a> Graph<'a> {
                 .any(|global| self.lexical_binding_key(origin, global) == key)
         {
             scope = self.scopes[origin].file;
-            before = END;
+            if !self.immediately_encloses_class_body(origin, scope) {
+                before = END;
+            }
         }
         loop {
             let row = &self.scopes[scope];
@@ -1863,6 +1894,25 @@ impl<'a> Graph<'a> {
         matches!(self.symbols[id].binding, Binding::Definition(def, _) if def.kind == DefinitionKind::Class)
     }
 
+    fn report_class_global_reads(&mut self) {
+        for id in std::mem::take(&mut self.class_global_symbols) {
+            let symbol = &self.symbols[id];
+            if self.read.contains(&id)
+                || self.scopes[symbol.scope]
+                    .names
+                    .get(symbol.name.text.as_str())
+                    .is_some_and(|bindings| bindings.len() > 1)
+            {
+                self.issue(
+                    symbol.scope,
+                    symbol.name.at,
+                    "unresolved_global_write",
+                    "a global store in a class body can affect another binding",
+                );
+            }
+        }
+    }
+
     fn index_base_classes(&mut self) {
         for id in 0..self.symbols.len() {
             let scope = self.symbols[id].scope;
@@ -1904,6 +1954,10 @@ impl<'a> Graph<'a> {
                 file: file.clone(),
                 line,
                 column,
+                declaration: self.declaration_contracts.get(&id).copied(),
+                candidate_confidence: (kind == "function"
+                    && conventional_dunder(&symbol.name.text))
+                .then_some(0),
                 dispatch_callers: BTreeSet::new(),
             },
         ))
@@ -2896,6 +2950,11 @@ impl<'a> Graph<'a> {
         if let Some(replacement) = self.callback_registry_replacement(id) {
             return replacement;
         }
+        if self.future_decorated.contains(&id) {
+            // Future.add_done_callback returns None even when it runs the
+            // callback synchronously for an already-completed Future.
+            return Value::None;
+        }
         let symbol = &self.symbols[id];
         let scope = symbol.scope;
         let file = self.scopes[scope].file;
@@ -2986,6 +3045,9 @@ impl<'a> Graph<'a> {
             Binding::Variable(None, _) => Value::Unknown,
             Binding::Deleted => Value::DeletedModuleBinding,
             Binding::Parameter => {
+                if let Some(&future) = self.future_callback_parameters.get(&id) {
+                    return Value::Future(future);
+                }
                 if let Some(&class) = self.instance_receivers.get(&id) {
                     return if self.subclassed.contains(&class)
                         || self.scopes[scope].owner.is_some_and(|owner| {
@@ -4149,7 +4211,13 @@ impl<'a> Graph<'a> {
                 }
             },
             Value::Object(object, kind) => Value::Method(object, kind, name.into()),
-            Value::Executor if name == "submit" => Value::Submit,
+            Value::Executor(native) if name == "submit" => Value::Submit(
+                native
+                    && self
+                        .module_member_write(futures::THREAD_POOL, "submit", access)
+                        .is_none(),
+            ),
+            Value::Future(future) => self.future_member(future, name, access),
             Value::Process(target) if name == "start" => Value::Start(target),
             _ => Value::Unknown,
         }
@@ -4442,6 +4510,32 @@ impl<'a> Graph<'a> {
                 .module_member_write("typing.Protocol", "__init_subclass__", site)
                 .is_none()
             && body_without_docstring(definition).iter().all(|statement| {
+                if matches!(statement.kind, StatementKind::SetClassGlobal { .. }) {
+                    return self.declaration_contracts.get(&class) == Some(&"typing_protocol");
+                }
+                if let StatementKind::Assign {
+                    names,
+                    value,
+                    annotation,
+                } = &statement.kind
+                {
+                    return self.declaration_contracts.get(&class) == Some(&"typing_protocol")
+                        && names.iter().all(|name| !name.text.starts_with('_'))
+                        && annotation.as_ref().is_none_or(|expr| {
+                            self.bound_protocol_annotation(class_scope, statement.at, expr)
+                        })
+                        && value.as_ref().is_none_or(|expr| {
+                            matches!(
+                                expr.kind,
+                                ExpressionKind::None
+                                    | ExpressionKind::Scalar(_)
+                                    | ExpressionKind::Text(_)
+                                    | ExpressionKind::Bool(_)
+                                    | ExpressionKind::ConstantLambda
+                                    | ExpressionKind::NullaryConstantLambda
+                            )
+                        });
+                }
                 matches!(&statement.kind, StatementKind::Define(method)
                 if method.kind == DefinitionKind::Function
                     && !method.name.text.starts_with('_')
@@ -4616,6 +4710,14 @@ impl<'a> Graph<'a> {
                     None
                 }
                 Value::Provider(base)
+                    if self.phase03
+                        && matches!(base.as_str(), "ctypes.Structure" | "ctypes.Union")
+                        && matches!(name, "__new__" | "__init__" | "__init_subclass__")
+                        && self.bounded_ctypes_layout(decl_scope, definition) =>
+                {
+                    None
+                }
+                Value::Provider(base)
                     if name == "__init_subclass__" && builtin_noop_subclass_hook(&base) =>
                 {
                     None
@@ -4778,6 +4880,13 @@ impl<'a> Graph<'a> {
                 "unresolved_subclass_hook",
                 "ctypes structure layout is outside the bounded class model",
             );
+            return;
+        }
+        if self.phase03
+            && single_base
+            && matches!(&base, Value::Provider(provider) if provider == "ctypes.Array")
+            && self.bounded_ctypes_array(scope, subclass)
+        {
             return;
         }
         let hook = match base {
@@ -5435,6 +5544,22 @@ impl<'a> Graph<'a> {
                     }
                 }
                 Value::Callable(invocation) if self.phase03 => {
+                    if let Receiver::Bound(class) = invocation.receiver
+                        && !invocation.verified
+                        && keywords.is_empty()
+                        && let Binding::Definition(method, _) =
+                            self.symbols[invocation.target].binding
+                        && method.decorators.is_empty()
+                        && method.defaults.is_empty()
+                        && !method.is_generator
+                        && method.has_variadic_positional_parameter
+                        && !method.has_variadic_keyword_parameter
+                        && let [receiver, _varargs] = method.parameters.as_slice()
+                        && method.positional_parameter_count == 1
+                        && returns_parameter(method, receiver)
+                    {
+                        return Value::Instance(class);
+                    }
                     if let Some(result) = self
                         .dotted_registry
                         .as_ref()
@@ -5772,6 +5897,26 @@ impl<'a> Graph<'a> {
                 {
                     Value::Scalar
                 }
+                Value::Submit(true)
+                    if scope == self.scopes[scope].file
+                        && !arguments.is_empty()
+                        && self.unchanged_future_provider((scope, before), "Future") =>
+                {
+                    self.native_future(scope, expression.at, true)
+                }
+                Value::Provider(name)
+                    if name == futures::FUTURE_CLASS
+                        && scope == self.scopes[scope].file
+                        && arguments.is_empty()
+                        && keywords.is_empty()
+                        && self.unchanged_future_provider((scope, before), "Future")
+                        && ["__init__", "__new__"].iter().all(|method| {
+                            self.module_member_write(futures::FUTURE_CLASS, method, (scope, before))
+                                .is_none()
+                        }) =>
+                {
+                    self.native_future(scope, expression.at, false)
+                }
                 Value::Provider(name)
                     if matches!(
                         name.as_str(),
@@ -5994,7 +6139,13 @@ impl<'a> Graph<'a> {
                             | "concurrent.futures.ProcessPoolExecutor"
                     ) =>
                 {
-                    Value::Executor
+                    Value::Executor(
+                        name == futures::THREAD_POOL
+                            && arguments.is_empty()
+                            && keywords.is_empty()
+                            && self
+                                .unchanged_future_provider((scope, before), "ThreadPoolExecutor"),
+                    )
                 }
                 Value::Provider(name) if name == "multiprocessing.Process" => {
                     let target = keywords
@@ -7737,8 +7888,18 @@ impl<'a> Graph<'a> {
                             keywords,
                         });
                     }
-                    Value::Submit => {
+                    Value::Submit(_) => {
                         self.activate_submission(scope, before, expr.at, arguments, keywords);
+                    }
+                    Value::Provider(name) if name == futures::FUTURE_CLASS
+                        && matches!(self.identity(scope, expr, before, 0), Value::Future(_)) => {}
+                    Value::FutureMethod(future, method) => {
+                        if !self.native_future_call(future, &method, CallArguments {
+                            scope, before, at: expr.at, positional: arguments, keywords,
+                        }) {
+                            self.scope_issue(scope, expr.at, "unresolved_call",
+                                "Future method requires a bounded callback or completion");
+                        }
                     }
 
                     Value::Start(value) => match *value {
@@ -8281,6 +8442,10 @@ impl<'a> Graph<'a> {
                     {
                         // Exact built-in scalars cannot call user-defined numeric conversions.
                     }
+                    Value::Provider(name) if self.phase03 && name == "ctypes.POINTER"
+                        && keywords.is_empty()
+                        && matches!(arguments.as_slice(), [argument]
+                            if self.bounded_ctypes_pointee(scope, before, argument)) => {}
                     Value::Provider(name) if self.phase03 && gin::is_config_loader(&name) => {
                         self.gin_config_call(CallArguments { scope, at: expr.at, before, positional: arguments, keywords });
                     }
@@ -9346,6 +9511,19 @@ impl<'a> Graph<'a> {
         let target = arguments.first().map_or(Value::Unknown, |argument| {
             self.identity(scope, argument, before, 0)
         });
+        if self.phase03
+            && matches!(&target, Value::Provider(provider) if provider == "builtins.print")
+            && keywords.is_empty()
+            && arguments[1..].iter().all(|argument| {
+                self.probe_identity(scope, argument, before)
+                    .is_builtin_scalar()
+            })
+            && self
+                .module_member_write("builtins", "print", (scope, before))
+                .is_none()
+        {
+            return;
+        }
         if let Value::Callable(invocation) = &target
             && let Binding::Definition(definition, _) = self.symbols[invocation.target].binding
         {
@@ -10316,6 +10494,9 @@ impl<'a> Graph<'a> {
                         self.record_django_global_write(scope, value, at);
                     }
                 }
+                StatementKind::SetClassGlobal { value, .. } => {
+                    self.walk(scope, value, at);
+                }
                 StatementKind::SetNonlocalName { .. } => {
                     if let Some(write) = self.proved_closure_cell_write(scope) {
                         self.walk(write.value_scope, write.value, write.value_before);
@@ -10752,7 +10933,10 @@ impl<'a> Graph<'a> {
                     if !self.phase03 || !self.walk_stdlib_import_patch(scope, items, body, at) {
                         for (expression, _) in items {
                             self.walk(scope, expression, at);
-                            if !matches!(self.identity(scope, expression, at, 0), Value::Executor) {
+                            if !matches!(
+                                self.identity(scope, expression, at, 0),
+                                Value::Executor(_)
+                            ) {
                                 self.scope_issue(
                                     scope,
                                     expression.at,
@@ -11007,6 +11191,16 @@ impl<'a> Graph<'a> {
             graph.call_target_identity(scope, function, before, 0)
         });
         match decorator_value {
+            Value::FutureMethod(future, method)
+                if method == "add_done_callback"
+                    && !reads_rebound_global
+                    && !matches!(decorator.kind, ExpressionKind::Call { .. })
+                    && matches!(self.symbols[target].binding, Binding::Definition(definition, _) if definition.decorators.len() == 1)
+                    && self.future_callback(scope, future, target, decorator.at) =>
+            {
+                self.future_decorated.insert(target);
+                return false;
+            }
             Value::Method(_, ObjectKind::AiohttpRouteTable, name)
                 if aiohttp::is_http_decorator(&name)
                     && self.aiohttp_route_declaration(scope, target, decorator, before) =>
@@ -13763,6 +13957,7 @@ impl<'a> Graph<'a> {
                         | frameworks::CLASS_ATTRIBUTE_DECLARATION
                         | frameworks::BUILTIN_OVERRIDE_DECLARATION
                         | frameworks::STDLIB_PROTOCOL_DECLARATION
+                        | futures::ATTACHMENT
                 ) {
                     continue;
                 }
@@ -14571,7 +14766,7 @@ impl<'a> Graph<'a> {
                 definition.dispatch_callers = dispatch_callers.remove(&id).unwrap_or_default();
                 definitions.insert(key, definition);
             }
-            if name == "_" || (name.starts_with("__") && name.ends_with("__")) {
+            if name == "_" || conventional_dunder(name) {
                 continue;
             }
             let public = !name.starts_with('_');
@@ -14638,6 +14833,7 @@ impl<'a> Graph<'a> {
                 }
                 Binding::Variable(_, _) | Binding::UnpackItem { .. }
                     if !self.read.contains(&id)
+                        && !self.declaration_contracts.contains_key(&id)
                         && !(self.framework_fields.contains(&id)
                             && scope
                                 .owner
@@ -14892,6 +15088,10 @@ fn mapping_entries(keywords: BTreeMap<String, Value>) -> impl Iterator<Item = Va
         .flat_map(|(name, value)| [Value::Text(name), value])
 }
 
+fn conventional_dunder(name: &str) -> bool {
+    name.starts_with("__") && name.ends_with("__")
+}
+
 fn position(at: Location) -> [usize; 2] {
     [at.line, at.column]
 }
@@ -15095,6 +15295,7 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
             | StatementKind::Evaluate(value)
             | StatementKind::DjangoSettingsGlobalCall(value)
             | StatementKind::SetGlobalName { value, .. }
+            | StatementKind::SetClassGlobal { value, .. }
             | StatementKind::DiscardedComprehension(value) => expressions.push(value),
         }
     }
@@ -15792,7 +15993,7 @@ fn framework_class_provider(name: &str) -> Option<FrameworkClassRole> {
         "asyncio.Protocol" | "asyncio.protocols.Protocol" => {
             Some(FrameworkClassRole::StdlibAsyncProtocol)
         }
-        "ctypes.Structure" => Some(FrameworkClassRole::StdlibCtypesStructure),
+        "ctypes.Structure" | "ctypes.Union" => Some(FrameworkClassRole::StdlibCtypesStructure),
         "traitlets.config.LoggingConfigurable"
         | "traitlets.config.configurable.LoggingConfigurable"
         | "traitlets.config.Configurable"
@@ -23773,5 +23974,43 @@ class Command(BaseCommand):\n    def handle(self, *args, **options):\n        {c
                 result.evidence
             );
         }
+    }
+    #[test]
+    #[ignore = "requires the pinned class-binding fixture"]
+    fn pinned_class_binding_facts() {
+        let root =
+            std::path::PathBuf::from(std::env::var_os("SKARMORY_CLASS_BINDING_FIXTURE").unwrap());
+        let output = std::env::var_os("SKARMORY_CLASS_BINDING_REPORT").unwrap();
+        let options = super::super::Options {
+            profile: super::super::Profile::SkylosPhase03,
+            confidence: Some(0),
+            grep_verify: Some(false),
+            trace_file: super::super::EvidenceInput::Disabled,
+            coverage_file: super::super::EvidenceInput::Disabled,
+            ..Default::default()
+        };
+        let capture = |options: &super::super::Options| {
+            source_properties::PROPERTY_PROOF_AUDIT.replace(Some(Default::default()));
+            let report = super::super::scan(&root, options).unwrap();
+            let audit = source_properties::PROPERTY_PROOF_AUDIT.take().unwrap();
+            let mut report: serde_json::Value =
+                serde_json::from_str(&report.to_json().unwrap()).unwrap();
+            report["property_proof"] = serde_json::to_value(audit).unwrap();
+            report
+        };
+        let original = capture(&options);
+        let cache = tempfile::tempdir().unwrap();
+        let count = original["coverage"]["extracted_files"].as_u64().unwrap();
+        for (workers, hits) in [(1, 0), (4, count)] {
+            let mut cached = capture(&super::super::Options {
+                workers,
+                cache_dir: Some(cache.path().into()),
+                ..options.clone()
+            });
+            let stats = cached.as_object_mut().unwrap().remove("cache").unwrap();
+            assert_eq!(stats["hits"], hits);
+            assert_eq!(cached, original);
+        }
+        std::fs::write(output, serde_json::to_vec(&original).unwrap()).unwrap();
     }
 }

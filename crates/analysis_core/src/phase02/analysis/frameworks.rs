@@ -482,6 +482,13 @@ impl Graph<'_> {
                 (&["eof_received"], CLASS_ATTRIBUTE_DECLARATION)
             }
             FrameworkClassRole::StdlibCtypesStructure => {
+                let symbol = &self.symbols[class];
+                let Binding::Definition(definition, _) = symbol.binding else {
+                    return;
+                };
+                if !self.bounded_ctypes_layout(symbol.scope, definition) {
+                    return;
+                }
                 (&["_fields_"], CLASS_ATTRIBUTE_DECLARATION)
             }
             FrameworkClassRole::DjangoGuardianAdmin => (
@@ -589,12 +596,27 @@ impl Graph<'_> {
     }
 
     pub(super) fn bounded_ctypes_layout(&mut self, scope: ScopeId, class: &Definition) -> bool {
-        if class.has_class_keywords() {
+        if class.has_class_keywords()
+            || !class.decorators.is_empty()
+            || !self.unchanged_ctypes(scope, class.name.at)
+        {
             return false;
         }
+        let Some(&id) = self
+            .by_location
+            .get(&(scope, class.name.at.line, class.name.at.column))
+        else {
+            return false;
+        };
+        let Binding::Definition(_, body) = self.symbols[id].binding else {
+            return false;
+        };
         body_without_docstring(class).iter().all(|statement| {
             let StatementKind::Assign { names, value, .. } = &statement.kind else {
-                return matches!(statement.kind, StatementKind::Define(_));
+                return matches!(
+                    statement.kind,
+                    StatementKind::Define(_) | StatementKind::SetClassGlobal { .. }
+                );
             };
             if names.iter().any(|name| {
                 matches!(
@@ -620,10 +642,89 @@ impl Graph<'_> {
                 };
                 matches!(items.as_slice(), [name, ctype]
                     if matches!(name.kind, ExpressionKind::Text(_))
-                        && matches!(self.probe_identity(scope, ctype, statement.at),
-                            Value::Provider(provider) if provider == "ctypes.c_int"))
+                        && matches!(self.probe_identity(body, ctype, statement.at),
+                            Value::Provider(provider) if matches!(provider.as_str(),
+                                "ctypes.c_int" | "ctypes.c_uint32" | "ctypes.c_char")))
             })
         })
+    }
+
+    pub(super) fn bounded_ctypes_array(&mut self, scope: ScopeId, class: &Definition) -> bool {
+        if class.has_class_keywords()
+            || !class.decorators.is_empty()
+            || !self.unchanged_ctypes(scope, class.name.at)
+        {
+            return false;
+        }
+        let Some(&id) = self
+            .by_location
+            .get(&(scope, class.name.at.line, class.name.at.column))
+        else {
+            return false;
+        };
+        let Binding::Definition(_, body) = self.symbols[id].binding else {
+            return false;
+        };
+        let (Some(element), Some(length)) = (
+            self.local(body, "_type_", END),
+            self.local(body, "_length_", END),
+        ) else {
+            return false;
+        };
+        !["_type_", "_length_", "__slots__"].into_iter().any(|name| {
+            self.class_discovery_write(id, name, self.scopes[scope].file)
+                .is_some()
+        }) && !self.binding_depends_on_branch(element, END)
+            && !self.binding_depends_on_branch(length, END)
+            && matches!(self.binding(element, END, 0), Value::Provider(provider)
+                if matches!(provider.as_str(), "ctypes.c_int" | "ctypes.c_uint32" | "ctypes.c_char"))
+            && matches!(self.symbols[length].binding,
+                Binding::Variable(Some(Expression { kind: ExpressionKind::Scalar(Some(value)), .. }), _)
+                    if *value >= 0)
+    }
+
+    pub(super) fn bounded_ctypes_pointee(
+        &mut self,
+        scope: ScopeId,
+        before: Location,
+        value: &Expression,
+    ) -> bool {
+        if !self.unchanged_ctypes(scope, before)
+            || self
+                .module_member_write("ctypes", "POINTER", (scope, before))
+                .is_some()
+        {
+            return false;
+        }
+        let Value::Callable(target) = self.probe_identity(scope, value, before) else {
+            return false;
+        };
+        let symbol = &self.symbols[target.target];
+        let Binding::Definition(class, _) = symbol.binding else {
+            return false;
+        };
+        let decl = symbol.scope;
+        self.is_class(target.target)
+            && !target.verified
+            && matches!(
+                self.framework_class_role(target.target, &mut BTreeSet::new(), 0),
+                Some(FrameworkClassRole::StdlibCtypesStructure)
+            )
+            && self.bounded_ctypes_layout(decl, class)
+    }
+
+    fn unchanged_ctypes(&self, scope: ScopeId, before: Location) -> bool {
+        self.discovery
+            .is_some_and(|discovery| discovery.top_level_module_absent("ctypes"))
+            && self
+                .imported_module_write("ctypes", (scope, before))
+                .is_none()
+            && ["Structure", "Union", "Array", "c_int", "c_uint32", "c_char"]
+                .into_iter()
+                .all(|name| {
+                    self.module_member_write("ctypes", name, (scope, before))
+                        .is_none()
+                })
     }
 
     fn collect_dispatch_declaration(

@@ -43,7 +43,7 @@ from phase03_dependencies import (
     unused_dependencies,
 )
 from phase03_engine import (
-    CLICK_CASE, CLICK_OMITTED, ENGINE_CASES, INCLUDE_SOURCE, TRACED_ENGINE_CASES, engine_case,
+    CLICK_CASE, CLICK_OMITTED, INCLUDE_SOURCE, engine_case, registered_engine_case, traced_engine_case,
 )
 from phase03_factory import ACTIVE_PROXY_CASE, BOUNDED_FACTORY_CASES, PROXY_CASES, RECEIVER_ESCAPE_CASES
 from phase03_factory import METHOD_CASES as FACTORY_METHOD_CASES
@@ -325,9 +325,7 @@ def port_cases(args):
     cases = {key: case for key, case in expected[args.variant].items() if case.get(port) == PORT}
     if not cases:
         raise ValueError(f"no seed port mappings for {args.variant}")
-    if (layer == "engine" and not cases.keys() <= ENGINE_CASES) or (
-        layer != "engine" and cases.keys() & ENGINE_CASES
-    ):
+    if any(registered_engine_case(key, case) != (layer == "engine") for key, case in cases.items()):
         raise ValueError("a mapped engine case requires a registered native port and engine variant")
     if layer == "cli" and any(
         key not in CONTROL_PAIR_CASES and key not in PACKAGE_CLI_CASES
@@ -425,6 +423,16 @@ class AssertionTrace:
 
     def __init__(self, root, sources):
         self.sources = {str((root / source).resolve()): source for source in sources}
+        self.assertion_ends = {}
+        for filename, source in self.sources.items():
+            path = Path(filename)
+            if not path.is_file():
+                continue
+            for node in ast.walk(ast.parse(path.read_bytes(), filename=filename)):
+                if isinstance(node, ast.Assert) and node.lineno != node.test.end_lineno:
+                    start = f"{source}:{node.lineno}"
+                    end = f"{source}:{node.test.end_lineno}"
+                    self.assertion_ends[end] = start
         self.pending = {}
         self.completed = set()
 
@@ -434,9 +442,15 @@ class AssertionTrace:
             return None
         if event == "exception":
             self.pending.pop(frame, None)
+            failed = self.assertion_ends.get(f"{source}:{frame.f_lineno}")
+            if failed is not None:
+                self.completed.discard(failed)
         elif event in {"line", "return"}:
             if frame in self.pending:
-                self.completed.add(self.pending.pop(frame))
+                line = self.pending.pop(frame)
+                self.completed.add(line)
+                if line in self.assertion_ends:
+                    self.completed.add(self.assertion_ends[line])
             if event == "line":
                 self.pending[frame] = f"{source}:{frame.f_lineno}"
         return self
@@ -697,7 +711,7 @@ def pytest_worker(args):
         results = {
             key: engine_case(
                 args, key, case, env,
-                AssertionTrace(args.upstream, {case["source"]}) if key in TRACED_ENGINE_CASES else None,
+                AssertionTrace(args.upstream, {case["source"]}) if traced_engine_case(key, case) else None,
             )
             for key, case in cases.items()
         }
@@ -1436,7 +1450,7 @@ def write_receipt(args):
                 "reference": reference.get("corpus"),
                 "candidate": candidate.get("corpus"),
             }
-        if case_id in ENGINE_CASES:
+        if registered_engine_case(case_id, case):
             result["native_test"] = candidate.get("native_test")
         if (case_id == SDK_CLI_PARITY_CASE
                 and result["prerequisites"].get(SDK_CLI_PARITY) == "passed"):
