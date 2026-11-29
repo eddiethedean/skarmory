@@ -208,6 +208,50 @@ pub(super) fn is_django_signal_edge(kind: &str) -> bool {
 }
 
 impl Graph<'_> {
+    pub(super) fn bounded_abc_class(&mut self, scope: ScopeId, class: &Definition) -> bool {
+        let [base] = class.bases.as_slice() else {
+            return false;
+        };
+        let access = (scope, class.name.at);
+        !class.has_class_keywords()
+            && class.decorators.is_empty()
+            && self.native_class_provider_available("abc")
+            && self.imported_module_write("abc", access).is_none()
+            && ["ABC", "ABCMeta", "_abc_init", "abstractmethod"]
+                .into_iter()
+                .all(|member| self.module_member_write("abc", member, access).is_none())
+            && self
+                .module_member_write("abc.ABC", "__init_subclass__", access)
+                .is_none()
+            && matches!(self.probe_identity(scope, base, class.name.at),
+                Value::Provider(provider) if provider == "abc.ABC")
+            && body_without_docstring(class).iter().all(|statement| {
+                matches!(&statement.kind,
+                StatementKind::Define(method) if method.kind == DefinitionKind::Function)
+            })
+    }
+
+    pub(super) fn abstract_method_declaration(&mut self, scope: ScopeId, method: SymbolId) -> bool {
+        let Some(owner) = self.scopes[scope].owner else {
+            return false;
+        };
+        let symbol = &self.symbols[owner];
+        let Binding::Definition(class, _) = symbol.binding else {
+            return false;
+        };
+        if class.kind != DefinitionKind::Class
+            || !matches!(self.symbols[method].binding, Binding::Definition(method, _)
+                if method.kind == DefinitionKind::Function && method.decorators.len() == 1)
+            || !self.bounded_abc_class(symbol.scope, class)
+        {
+            return false;
+        }
+        self.declaration_contracts
+            .insert(method, "abstract_method_declaration");
+        self.edge(scope, method, CLASS_ATTRIBUTE_DECLARATION, "certain");
+        true
+    }
+
     pub(super) fn register_attrs_fields(&mut self, class: SymbolId) -> bool {
         let Binding::Definition(definition, class_scope) = self.symbols[class].binding else {
             return false;

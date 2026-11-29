@@ -23,6 +23,102 @@ pub(super) struct SourcePropertyInvocation {
 }
 
 impl<'a> Graph<'a> {
+    pub(super) fn property_descriptor_slot(&mut self, owner: SymbolId, name: &str) -> bool {
+        let Binding::Definition(class, body) = self.symbols[owner].binding else {
+            return false;
+        };
+        let Some(binding) = self.local(body, name, END) else {
+            return false;
+        };
+        let Binding::Variable(Some(value), at) = self.symbols[binding].binding else {
+            return false;
+        };
+        !name.starts_with("__")
+            && class.bases.is_empty()
+            && class.decorators.is_empty()
+            && !class.has_class_keywords()
+            && !self.binding_depends_on_branch(binding, END)
+            && self.property_initializer(body, value, at)
+    }
+
+    pub(super) fn declare_property_method(
+        &mut self,
+        scope: ScopeId,
+        decorator: &Expression,
+        target: SymbolId,
+        before: Location,
+    ) -> bool {
+        let Some(owner) = self.scopes[scope].owner else {
+            return false;
+        };
+        let Binding::Definition(class, _) = self.symbols[owner].binding else {
+            return false;
+        };
+        let Binding::Definition(method, _) = self.symbols[target].binding else {
+            return false;
+        };
+        if class.kind != DefinitionKind::Class
+            || !class.bases.is_empty()
+            || !class.decorators.is_empty()
+            || class.has_class_keywords()
+            || method.decorators.len() != 1
+            || !method.annotations.is_empty()
+            || self.source_class_may_change(owner, (self.scopes[scope].file, END))
+        {
+            return false;
+        }
+        let access = (scope, before);
+        let declared = if field_dispatch::method_parameters(method, 1) {
+            match self.probe_identity(scope, decorator, before) {
+                Value::Provider(provider)
+                    if provider == "builtins.property"
+                        && self
+                            .module_member_write("builtins", "property", access)
+                            .is_none()
+                        && !self.has_module_binding_write(self.scopes[scope].file, "property") =>
+                {
+                    self.walk(scope, decorator, before);
+                    Some("property_getter_declaration")
+                }
+                Value::Provider(provider)
+                    if provider == "functools.cached_property"
+                        && self.native_class_provider_available("functools")
+                        && self.imported_module_write("functools", access).is_none()
+                        && self
+                            .module_member_write("functools", "cached_property", access)
+                            .is_none() =>
+                {
+                    self.walk(scope, decorator, before);
+                    Some("cached_property_declaration")
+                }
+                _ => None,
+            }
+        } else if field_dispatch::method_parameters(method, 2)
+            && let ExpressionKind::Member(receiver, attribute) = &decorator.kind
+            && attribute == "setter"
+            && matches!(&receiver.kind, ExpressionKind::Name(name) if name == &method.name.text)
+            && let Some(getter) = self.local(scope, &method.name.text, before)
+            && self.declaration_contracts.get(&getter) == Some(&"property_getter_declaration")
+            && !self.binding_depends_on_branch(getter, before)
+        {
+            self.walk(scope, receiver, before);
+            Some("property_setter_declaration")
+        } else {
+            None
+        };
+        let Some(contract) = declared else {
+            return false;
+        };
+        self.declaration_contracts.insert(target, contract);
+        self.edge(
+            scope,
+            target,
+            frameworks::CLASS_ATTRIBUTE_DECLARATION,
+            "certain",
+        );
+        true
+    }
+
     pub(super) fn index_property_declarations(&mut self) {
         if !self.full_phase03_sources {
             return;
@@ -151,7 +247,15 @@ impl<'a> Graph<'a> {
     pub(super) fn source_property_value(&self, value: Value) -> Value {
         match value {
             Value::Callable(invocation)
-                if self.source_property_getter(invocation.target).is_some() =>
+                if self.source_property_getter(invocation.target).is_some()
+                    || matches!(
+                        self.declaration_contracts.get(&invocation.target).copied(),
+                        Some(
+                            "property_getter_declaration"
+                                | "property_setter_declaration"
+                                | "cached_property_declaration"
+                        )
+                    ) =>
             {
                 Value::SourceProperty(invocation)
             }

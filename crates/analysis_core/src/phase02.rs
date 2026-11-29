@@ -1295,6 +1295,7 @@ fn scan_selected(
         templates: django_templates.as_ref(),
         gin: gin.as_ref(),
         discovery: (phase03 && path.is_dir()).then_some(&project),
+        explicit_file_discovery: (phase03 && path.is_file()).then_some(&project),
         partial_sources: phase03
             && (path.is_file()
                 || project.exclusions.iter().any(|exclusion| {

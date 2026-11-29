@@ -936,6 +936,33 @@ impl Project {
             .all(|root| self.import_name_absent(root, module))
     }
 
+    pub(super) fn explicit_file_absent_providers<'a>(
+        &self,
+        modules: &[&'a str],
+    ) -> BTreeSet<&'a str> {
+        // An explicit-file scan does not discover sibling sources. Inspect
+        // only import names beside the selected file, with no new scan inputs.
+        let Ok(entries) = fs::read_dir(&self.base) else {
+            return BTreeSet::new();
+        };
+        let mut absent: BTreeSet<_> = modules.iter().copied().collect();
+        for (index, entry) in entries.enumerate() {
+            let Ok(entry) = entry else {
+                return BTreeSet::new();
+            };
+            let Ok(kind) = entry.file_type() else {
+                return BTreeSet::new();
+            };
+            if index >= MAX_SELECTED_FILES {
+                return BTreeSet::new();
+            }
+            if let Some(kind) = seen_entry(&entry.path(), kind, false) {
+                absent.retain(|module| !entry_may_supply_module(&entry.file_name(), kind, module));
+            }
+        }
+        absent
+    }
+
     pub(super) fn unambiguous_sibling_module(
         &self,
         document: &Path,

@@ -67,7 +67,7 @@ from phase03_fastapi import (
     verify_wheels,
 )
 from phase03_framework_corpus import MANIFEST as CORPUS_SOURCE
-from phase03_framework_corpus import corpus_assertions, framework_cases, score_corpus
+from phase03_framework_corpus import CLASS_CORPUS, class_corpus_evidence, corpus_assertions, framework_cases, score_corpus
 from phase03_qualification_benchmarks import (
     MANIFEST_CASES, MIXED_REGISTRY_CASES, TYPE_WRAPPER_CASES, WRAPPER_CASES, BenchmarkWrapper,
     TypeRegistryWrapper, run_manifest_cases,
@@ -646,16 +646,22 @@ def run_framework_corpus_cases(args, cases):
         fixtures = {name: args.upstream / name for name in case["fixtures"]}
         fixture_hashes = {name: sha256(path) for name, path in fixtures.items()}
         scanned = 0
+        class_binding_proved = False
         review = case.get("runtime_review")
         runtime_results = []
 
         def scan(path, options):
-            nonlocal scanned
+            nonlocal scanned, class_binding_proved
             scanned += 1
             def read(scope):
                 return json.loads(scan_candidate(args.sdk_python, scope, options))
 
             report = read(path)
+            if case_id in CLASS_CORPUS:
+                scope = Path(path).resolve()
+                class_binding_proved = list(fixtures.values()) == [scope] and class_corpus_evidence(
+                    case_id, scope, report,
+                )
             if review:
                 runtime_results.append(observe_review(report, path, review["assertions"], read))
             return report
@@ -672,6 +678,7 @@ def run_framework_corpus_cases(args, cases):
             name: "passed" if (
                 name == "pinned-framework-corpus" and outcome["analyzed_source_count"]
                 or name == "installed-sdk" and scanned == 1
+                or name == "native-class-corpus-evidence" and class_binding_proved
             ) else "blocked"
             for name in case["prerequisites"]
         }

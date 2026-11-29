@@ -39,6 +39,31 @@ OTHER_FRAMEWORK_CASES = {
     "starlette-add-route",
     "typer-callback",
 }
+CLASS_CORPUS = {
+    "python-abstract-base": {("BaseWorker.run", "abstract_method_declaration")},
+    "python-cached-property": {("Settings.timeout", "cached_property_declaration")},
+    "python-enum-members": {("Color.RED", "enum_member_declaration"), ("Color.BLUE", "enum_member_declaration")},
+    "python-property-chain": {("User.name", "property_getter_declaration"), ("User.name", "property_setter_declaration")},
+    "python-protocol-implementation": {("Runner", "typing_protocol")},
+    "typing-protocol-attributes": {("Repo", "typing_protocol"), ("Repo.table_name", "typing_protocol_field")},
+}
+
+
+def class_corpus_evidence(case, fixture, report):
+    label = fixture.name
+    expected = CLASS_CORPUS[case]
+    definitions = {
+        (row["name"].partition(".")[2], row["declaration"])
+        for row in report["definitions"].values()
+        if row.get("declaration") and row["file"] == label
+        and row["name"].startswith(f"{fixture.stem}.")
+    }
+    return (
+        report["selected_paths"] == [label]
+        and report["analysis_summary"]["grep_verify"]["enabled"] is True
+        and report["confidence_threshold"] == 0
+        and definitions == expected
+    )
 
 
 class MethodOccurrences(ast.NodeVisitor):
@@ -97,7 +122,7 @@ def framework_cases(manifest):
         case["id"]
         for case in manifest["cases"]
         if case["id"].startswith(FRAMEWORK_PREFIXES)
-        or case["id"] in OTHER_FRAMEWORK_CASES
+        or case["id"] in OTHER_FRAMEWORK_CASES or case["id"] in CLASS_CORPUS
     }
 
 

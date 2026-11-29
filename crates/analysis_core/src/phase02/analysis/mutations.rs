@@ -97,6 +97,10 @@ pub(super) const JSON_ENCODER_GLOBALS: &[&str] = &[
 
 fn proof_provider_members() -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
     const MODULE_MEMBERS: &[(&str, &[&str])] = &[
+        ("abc", &["ABC", "ABCMeta", "_abc_init", "abstractmethod"]),
+        ("abc.ABC", &["__init_subclass__"]),
+        ("enum", &["Enum", "EnumMeta", "EnumType"]),
+        ("functools", &["cached_property"]),
         (
             "ctypes",
             &[
@@ -1526,9 +1530,12 @@ impl<'a> Graph<'a> {
             && !conditional
             && matches!(&receiver, ReceiverKey::Class(class) if self.plain_subclass_base(*class))
             && value.is_some_and(subclass_discovery::empty_list_lambda);
+        let replaces_property = matches!(&receiver, ReceiverKey::Class(class)
+            if self.symbols[*class].scope == file && self.property_descriptor_slot(*class, member));
         if !changes_lazy_lookup
             && !changes_truth_hook
             && !replaces_subclass_lookup
+            && !replaces_property
             && !self.modeled_mutation_member(&receiver, member)
         {
             if let ReceiverKey::Class(class) = receiver {
@@ -2826,18 +2833,6 @@ impl<'a> Graph<'a> {
     fn modeled_mutation_member(&mut self, receiver: &ReceiverKey, member: &str) -> bool {
         match receiver {
             ReceiverKey::Class(class) => {
-                if !member.starts_with("__")
-                    && let Binding::Definition(definition, body) = self.symbols[*class].binding
-                    && definition.bases.is_empty()
-                    && definition.decorators.is_empty()
-                    && !definition.has_class_keywords()
-                    && self.local(body, member, END).is_some_and(|binding| {
-                        matches!(self.symbols[binding].binding, Binding::Variable(Some(_), _))
-                            && !self.binding_depends_on_branch(binding, END)
-                    })
-                {
-                    return true;
-                }
                 if self.wildcard_static_method(*class, member).is_some() {
                     return true;
                 }

@@ -21,6 +21,71 @@ impl<'a> Graph<'a> {
         self.string_enum_members(class, 0).is_some()
     }
 
+    pub(super) fn declare_native_enum(&mut self, class: SymbolId) -> bool {
+        let symbol = &self.symbols[class];
+        let Binding::Definition(definition, body) = symbol.binding else {
+            return false;
+        };
+        let [base] = definition.bases.as_slice() else {
+            return false;
+        };
+        let scope = symbol.scope;
+        let at = definition.name.at;
+        if definition.kind != DefinitionKind::Class
+            || definition.has_class_keywords()
+            || !definition.decorators.is_empty()
+            || !self.native_class_provider_available("enum")
+            || self.imported_module_write("enum", (scope, at)).is_some()
+            || self
+                .module_member_write("enum", "Enum", (scope, at))
+                .is_some()
+            || self
+                .module_member_write("enum", "EnumType", (scope, at))
+                .is_some()
+            || !matches!(self.probe_identity(scope, base, at), Value::Provider(provider) if provider == "enum.Enum")
+        {
+            return false;
+        }
+        let statements = body_without_docstring(definition);
+        if statements.len() > MAX_ENUM_MEMBERS {
+            return false;
+        }
+        let mut members = BTreeSet::new();
+        for statement in statements {
+            let StatementKind::Assign {
+                names,
+                annotation: None,
+                value:
+                    Some(Expression {
+                        kind: ExpressionKind::Text(_) | ExpressionKind::Scalar(Some(_)),
+                        ..
+                    }),
+            } = &statement.kind
+            else {
+                return false;
+            };
+            let [name] = names.as_slice() else {
+                return false;
+            };
+            if !name
+                .text
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_uppercase)
+                || !members.insert(name.text.as_str())
+            {
+                return false;
+            }
+        }
+        for name in members {
+            if let Some(target) = self.local(body, name, END) {
+                self.declaration_contracts
+                    .insert(target, "enum_member_declaration");
+            }
+        }
+        true
+    }
+
     pub(super) fn string_enum_members(
         &mut self,
         class: SymbolId,

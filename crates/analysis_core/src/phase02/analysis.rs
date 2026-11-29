@@ -721,6 +721,7 @@ pub(super) struct FrameworkInputs<'a> {
     pub(super) templates: Option<&'a TemplateProject<'a>>,
     pub(super) gin: Option<&'a GinProject<'a>>,
     pub(super) discovery: Option<&'a crate::preview_source::Project>,
+    pub(super) explicit_file_discovery: Option<&'a crate::preview_source::Project>,
     pub(super) partial_sources: bool,
     pub(super) changed_file_report: bool,
     pub(super) source_only_grep: bool,
@@ -744,6 +745,19 @@ pub(super) fn analyze_with_verification(
     let mut graph = Graph {
         files,
         discovery: framework.discovery,
+        file_native_providers: framework.explicit_file_discovery.map_or_else(
+            BTreeSet::new,
+            |project| {
+                project.explicit_file_absent_providers(&[
+                    "abc",
+                    "ctypes",
+                    "enum",
+                    "functools",
+                    "typing",
+                    "typing_extensions",
+                ])
+            },
+        ),
         external_classes: framework.external_classes,
         wildcard_guards: framework.wildcard_guards,
         wildcard_modules: framework.wildcard_modules,
@@ -1080,6 +1094,7 @@ pub(super) fn analyze_with_verification(
 struct Graph<'a> {
     files: &'a [AnalyzedFile],
     discovery: Option<&'a crate::preview_source::Project>,
+    file_native_providers: BTreeSet<&'static str>,
     external_classes: Option<&'a external_classes::ExternalClassIndex>,
     wildcard_guards: Option<&'a super::wildcards::Guards>,
     wildcard_modules: Option<&'a BTreeSet<String>>,
@@ -1892,6 +1907,12 @@ impl<'a> Graph<'a> {
 
     fn is_class(&self, id: SymbolId) -> bool {
         matches!(self.symbols[id].binding, Binding::Definition(def, _) if def.kind == DefinitionKind::Class)
+    }
+
+    fn native_class_provider_available(&self, module: &str) -> bool {
+        self.discovery
+            .is_some_and(|project| project.top_level_module_absent(module))
+            || self.file_native_providers.contains(module)
     }
 
     fn report_class_global_reads(&mut self) {
@@ -4211,12 +4232,17 @@ impl<'a> Graph<'a> {
                 }
             },
             Value::Object(object, kind) => Value::Method(object, kind, name.into()),
-            Value::Executor(native) if name == "submit" => Value::Submit(
-                native
-                    && self
-                        .module_member_write(futures::THREAD_POOL, "submit", access)
-                        .is_none(),
-            ),
+            Value::Executor(true) if name == "submit" => {
+                if self
+                    .module_member_write(futures::THREAD_POOL, "submit", access)
+                    .is_none()
+                {
+                    Value::Submit(true)
+                } else {
+                    Value::Unknown
+                }
+            }
+            Value::Executor(false) if name == "submit" => Value::Submit(false),
             Value::Future(future) => self.future_member(future, name, access),
             Value::Process(target) if name == "start" => Value::Start(target),
             _ => Value::Unknown,
@@ -4561,7 +4587,10 @@ impl<'a> Graph<'a> {
     ) -> bool {
         let file = self.scopes[scope].file;
         let ExpressionKind::Name(name) = &annotation.kind else {
-            return matches!(annotation.kind, ExpressionKind::Text(_));
+            return matches!(
+                annotation.kind,
+                ExpressionKind::Text(_) | ExpressionKind::None
+            );
         };
         if self.files[file].facts.postponed_annotations {
             return true;
@@ -4886,6 +4915,12 @@ impl<'a> Graph<'a> {
             && single_base
             && matches!(&base, Value::Provider(provider) if provider == "ctypes.Array")
             && self.bounded_ctypes_array(scope, subclass)
+        {
+            return;
+        }
+        if self.phase03
+            && matches!(&base, Value::Provider(provider) if provider == "abc.ABC")
+            && self.bounded_abc_class(scope, subclass)
         {
             return;
         }
@@ -10337,6 +10372,7 @@ impl<'a> Graph<'a> {
                     let literal_enum = self.phase03
                         && definition.kind == DefinitionKind::Class
                         && (self.literal_string_enum(target)
+                            || self.declare_native_enum(target)
                             || self.record_django_choice_declaration(target));
                     for base in &definition.bases {
                         self.walk(scope, base, at);
@@ -11098,6 +11134,9 @@ impl<'a> Graph<'a> {
         target: SymbolId,
         before: Location,
     ) -> bool {
+        if self.phase03 && self.declare_property_method(scope, decorator, target, before) {
+            return false;
+        }
         if self.apply_callback_registry_decorator(scope, decorator, target, before) {
             return true;
         }
@@ -11191,6 +11230,11 @@ impl<'a> Graph<'a> {
             graph.call_target_identity(scope, function, before, 0)
         });
         match decorator_value {
+            Value::Provider(provider)
+                if self.phase03
+                    && provider == "abc.abstractmethod"
+                    && !matches!(decorator.kind, ExpressionKind::Call { .. })
+                    && self.abstract_method_declaration(scope, target) => {}
             Value::FutureMethod(future, method)
                 if method == "add_done_callback"
                     && !reads_rebound_global

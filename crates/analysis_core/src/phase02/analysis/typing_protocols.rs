@@ -7,7 +7,7 @@ pub(super) const FIELD: &str = "typing_protocol_field";
 
 impl<'a> Graph<'a> {
     pub(super) fn index_typing_protocols(&mut self) {
-        if !self.full_phase03_sources {
+        if !self.full_phase03_sources && self.file_native_providers.is_empty() {
             return;
         }
         for id in 0..self.symbols.len() {
@@ -95,7 +95,7 @@ impl<'a> Graph<'a> {
         } else {
             access.1
         };
-        if !self.discovery?.top_level_module_absent(module)
+        if !self.native_class_provider_available(module)
             || self.imported_module_write(module, (file, end)).is_some()
             || self.foreign_module_member_write(module, "Protocol", file)
             || self.protocol_slot_exposed(file, self.scopes[file].body, end, module, 0)

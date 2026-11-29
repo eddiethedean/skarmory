@@ -1009,9 +1009,12 @@ impl<'a> Graph<'a> {
 }
 
 pub(super) fn plain_method(definition: &Definition, parameters: usize) -> bool {
+    definition.decorators.is_empty() && method_parameters(definition, parameters)
+}
+
+pub(super) fn method_parameters(definition: &Definition, parameters: usize) -> bool {
     definition.kind == DefinitionKind::Function
         && !definition.is_generator
-        && definition.decorators.is_empty()
         && definition.simple_positional_parameters
         && definition.defaults.is_empty()
         && definition.parameters.len() == parameters
