@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import subprocess
 import sys
 from importlib.machinery import ExtensionFileLoader
 from pathlib import Path
@@ -11,6 +12,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from phase03_cli import pinned_json_project, run_json_cli
+from phase03_registry import verify_cache_and_workers
 
 
 GREP_ORDER = "test/test_grep_verify.py::TestAnalyzerGrepVerifyOrdering"
@@ -20,6 +22,8 @@ EMPTY_SCOPE = f"{GREP_ORDER}::test_empty_changed_file_scope_skips_dead_code_veri
 FULL_SCOPE = f"{GREP_ORDER}::test_full_scan_keeps_all_dead_code_candidates"
 SAME_NAME_WRAPPERS = f"{GREP_INTEGRATION}::test_grep_verify_keeps_same_name_wrapper_dead"
 UNRELATED_PARAMETERS = f"{GREP_INTEGRATION}::test_grep_verify_matches_static_analysis_for_unrelated_parameters"
+MAPPED_PARAMETERS = ("test/test_dead_code_unnamed_members.py::"
+                     "test_parameters_of_a_method_called_on_an_unknown_receiver_stay_unreported")
 RUNTIME_EVIDENCE = "test/test_dead_code_evidence.py::test_trace_and_coverage_evidence_are_reported_from_analyzer"
 ACCELERATOR_CASE = "test/test_fast_parity.py::TestEndToEndParity::test_dead_private_helper_method_parity"
 ACCELERATOR_VARIANT = "linux-x86_64-cp311-python-and-skylos-fast-sdk"
@@ -34,6 +38,7 @@ SDK_CONTROL_PATHS = {
     FULL_SCOPE: ("first.py", "second.py"),
     SAME_NAME_WRAPPERS: ("app.py",),
     UNRELATED_PARAMETERS: ("first.py", "second.py"),
+    MAPPED_PARAMETERS: ("runner.py", "tools.py"),
     RUNTIME_EVIDENCE: ("app.py",),
 }
 SDK_CONTROL_CASES = frozenset(SDK_CONTROL_PATHS)
@@ -43,6 +48,7 @@ GREP_CALLS = {
     FULL_SCOPE: (False, False),
     SAME_NAME_WRAPPERS: (True,),
     UNRELATED_PARAMETERS: (True, False),
+    MAPPED_PARAMETERS: (True,),
     RUNTIME_EVIDENCE: (False,),
 }
 PROFILE = "skylos-5.7.0-python-dead-code-phase03"
@@ -81,10 +87,11 @@ def empty_findings(report):
 class ControlReplay:
     """Check raw SDK reports, including controls over evidence absent from the pinned view."""
 
-    def __init__(self, key, fixture, scan):
+    def __init__(self, key, fixture, scan, python=None):
         self.key = key
         self.fixture = Path(fixture).resolve()
         self.scan = scan
+        self.python = python
         self.observed = 0
 
     @property
@@ -95,7 +102,8 @@ class ControlReplay:
         calls = GREP_CALLS[self.key]
         require(
             Path(path).resolve() == self.fixture and self.observed < len(calls)
-            and options.get("conf") == 0 and options.get("grep_verify") is calls[self.observed],
+            and options.get("conf") == (60 if self.key == MAPPED_PARAMETERS else 0)
+            and options.get("grep_verify") is calls[self.observed],
             f"unexpected pinned SDK call in {self.key}",
         )
         require_complete(report, SDK_CONTROL_PATHS[self.key])
@@ -127,8 +135,51 @@ class ControlReplay:
             )
         elif self.key == RUNTIME_EVIDENCE:
             self.verify_runtime_evidence(options, report)
+        elif self.key == MAPPED_PARAMETERS:
+            self.verify_mapped_parameters(options, report)
         self.observed += 1
         return report
+
+    def verify_mapped_parameters(self, options, report):
+        paths = SDK_CONTROL_PATHS[self.key]
+        sources = {name: (self.fixture / name).read_bytes() for name in paths}
+        require({name: hashlib.sha256(data).hexdigest() for name, data in sources.items()} == {
+            "runner.py": "6e1e9cf425cda7bf8a141758ed0e4ecebc2e10f98417d04d996415e2e3e7bdbb",
+            "tools.py": "faaaff27e16898ac099ce9d7f86b8ec975815cd6a13a75d851800f387ca81073",
+        }, "the keyword dispatch fixture differs from the frozen source")
+        methods = {"tools.build.LocalTool._run", "tools.build.Sizer._measure"}
+
+        def calls(scanned):
+            return {row["qualified_name"] for row in scanned["dead_code_evidence"]["symbols"]
+                    if {"kind": "closed_registry_call", "certainty": "certain"} in row["evidence"]}
+
+        require("runner.run_job" in calls(report) and not (methods | {"runner.measure"}) & calls(report)
+                and not report["unused_parameters"],
+                "the empty keyword mapping must stop before either method body is activated")
+        verify_cache_and_workers(self.fixture, options, report, self.scan)
+        with TemporaryDirectory(prefix="skarmory-keyword-mapping-") as directory:
+            project = Path(directory)
+            for name, data in sources.items():
+                (project / name).write_bytes(data)
+            launch = "import runpy, sys; sys.path.insert(0, '.'); runpy.run_path('runner.py')"
+            args = [str(self.python), "-I", "-B", "-c", launch]
+            original = subprocess.run(args, cwd=project, capture_output=True, text=True, timeout=20)
+            require(original.returncode != 0 and not original.stdout and original.stderr.splitlines()[-1] ==
+                    "TypeError: build.<locals>.LocalTool._run() missing 3 required positional arguments: 'path', 'prompt', and 'focus'",
+                    "CPython no longer rejects the original empty keyword mapping")
+            (project / "runner.py").write_bytes(sources["runner.py"].replace(
+                b'"params": {}', b'"params": {"path": "x", "prompt": "p", "focus": "f"}'))
+            positive = self.scan(project, options)
+            require_complete(positive, paths)
+            require(methods <= calls(positive) and {
+                (row["full_name"], row["confidence"]) for row in positive["unused_parameters"]
+            } == {("tools.build.LocalTool._run.prompt", 100), ("tools.build.LocalTool._run.focus", 100),
+                  ("tools.build.Sizer._measure.unit", 100)},
+                    "the supplied keyword mapping must activate both methods and expose the unread parameters")
+            runtime = subprocess.run(args, cwd=project, capture_output=True, text=True, check=True, timeout=20)
+            require(runtime.stdout == "('x', 1)\n" and not runtime.stderr,
+                    "CPython did not complete the supplied keyword dispatch")
+            verify_cache_and_workers(project, options, positive, self.scan)
 
     def verify_scoped_rescue(self, options, report):
         changed = options.get("changed_files")

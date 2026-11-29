@@ -45,8 +45,18 @@ DISPATCH_BENCHMARKS = {
         ("channels.video.VideoChannel._cli_hot", "channels.dispatch.run"),
     },
 }
+PARAMETER_BENCHMARK = "python-direct-call-parameters"
+UNNAMED_RECEIVER_BENCHMARK = "python-unnamed-receiver-methods"
+PARAMETER_PROOF = "native-callable-parameter-contract-and-cache"
+PARAMETER_CONTRACTS = {
+    ("app.Base._step", 55), ("app.Impl._step", 59), ("app.Plain._hook", 64),
+    ("app.Special._hook", 69), ("app._alternative", 44), ("app._by_name", 33),
+    ("app._default_hook", 37), ("app._on_event", 17), ("app._variadic", 25),
+    ("app._wrapped", 21),
+}
 _DEFAULT_CONFIDENCE_CASES = {"python-module-variable-same-name", "wildcard-provider-binding",
-                             "finite-globals-dispatch", "finite-inherited-method-registry"}
+                             "finite-globals-dispatch", "finite-inherited-method-registry", PARAMETER_BENCHMARK,
+                             UNNAMED_RECEIVER_BENCHMARK}
 BENCHMARK_CASES = frozenset(
     f"{BENCHMARK_SOURCE}::{name}"
     for name in ("annotation-metadata-import-scope", "celery-task-entrypoints", "fastapi-route-used",
@@ -237,6 +247,7 @@ def run_manifest_cases(args, cases, scan_candidate):
     from skylos.benchmarks import corpus_ci, dead_code
 
     import phase03_mixed_registry as mixed_registry
+    import phase03_unnamed_receiver_review as unnamed_receiver
     from phase03_replacement import replacement_evidence, summarize
 
     if cases.keys() - MANIFEST_CASES:
@@ -263,12 +274,18 @@ def run_manifest_cases(args, cases, scan_candidate):
         calls = 0
         registry = None
         dispatch = None
+        parameter_contracts = None
         original_native = None
         scan_options = None
-        replacement = case_id in MIXED_REGISTRY_CASES and "reviewed_replacement" in case
+        replacement = (case_id in MIXED_REGISTRY_CASES or case_id == unnamed_receiver.BENCHMARK) and "reviewed_replacement" in case
+
+        def unscored_original(outcome):
+            if case_id == unnamed_receiver.BENCHMARK:
+                return unnamed_receiver.unscored_original(outcome)
+            return mixed_registry.unscored_original(case_id, outcome)
 
         def analyze(path, **options):
-            nonlocal calls, registry, dispatch, original_native, scan_options
+            nonlocal calls, registry, dispatch, parameter_contracts, original_native, scan_options
             calls += 1
             if _fixture_files(Path(path)) != expected_files:
                 raise ValueError("staged benchmark files differ from the pinned fixture tree")
@@ -278,7 +295,7 @@ def run_manifest_cases(args, cases, scan_candidate):
                 report = json.loads(raw)
                 if replacement:
                     _verify_native_scope(report, paths, native_options)
-                    original_native = summarize(report)
+                    original_native = report if case_id == unnamed_receiver.BENCHMARK else summarize(report)
                     scan_options = native_options
                 else:
                     _verify_native_scan(report, paths, native_options)
@@ -297,6 +314,11 @@ def run_manifest_cases(args, cases, scan_candidate):
                         scan_candidate(args.sdk_python, project, settings)
                     ))
                     dispatch = sorted(targets)
+                if name == PARAMETER_BENCHMARK:
+                    parameter_contracts = verify_parameter_contracts(report)
+                    verify_cache_and_workers(path, native_options, report, lambda project, settings: json.loads(
+                        scan_candidate(args.sdk_python, project, settings)
+                    ))
                 return raw
             raw = frozen_analyze(path, **options)
             if json.loads(raw)["analysis_summary"]["total_files"] != len(paths):
@@ -332,9 +354,10 @@ def run_manifest_cases(args, cases, scan_candidate):
             TYPE_PROOF: registry is not None,
             FINITE_REGISTRY_PROOF: registry is not None,
             DISPATCH_PROOF: dispatch is not None,
+            PARAMETER_PROOF: parameter_contracts is not None,
             "present and absent corpus categories, exact location ranges for object labels": corpus and passed,
             "simple kind/file/symbol match, strict_labels=false, original max_seconds when specified": (
-                not corpus and (passed or replacement and mixed_registry.unscored_original(case_id, outcome))
+                not corpus and (passed or replacement and unscored_original(outcome))
             ),
         }
         prerequisites = {
@@ -352,20 +375,26 @@ def run_manifest_cases(args, cases, scan_candidate):
         }
         if dispatch is not None:
             result["dispatch"] = dispatch
+        if parameter_contracts is not None:
+            result["parameter_contracts"] = parameter_contracts
         if replacement and args.mode == "candidate":
-            result.update(
-                original_candidate_status="blocked" if mixed_registry.unscored_original(case_id, outcome) else result["status"],
-                original_candidate_assertions=result["assertions"],
-                candidate_failed_assertion=None,
-                replacement_evidence={
+            def scan(project, settings):
+                return json.loads(scan_candidate(args.sdk_python, project, settings))
+
+            if case_id == unnamed_receiver.BENCHMARK:
+                observations = unnamed_receiver.observe(case_id, expected_files, scan_options, original_native, scan, args.sdk_python)
+            else:
+                observations = {
                     "original_tree_sha256": mixed_registry.tree_digest(expected_files),
                     "original": original_native,
-                    "controls": mixed_registry.observe_controls(
-                        case_id, expected_files, scan_options,
-                        lambda project, settings: json.loads(scan_candidate(args.sdk_python, project, settings)),
-                        args.sdk_python, summarize,
-                    ),
-                },
+                    "controls": mixed_registry.observe_controls(case_id, expected_files, scan_options, scan,
+                                                                args.sdk_python, summarize),
+                }
+            result.update(
+                original_candidate_status="blocked" if unscored_original(outcome) else result["status"],
+                original_candidate_assertions=result["assertions"],
+                candidate_failed_assertion=None,
+                replacement_evidence=observations,
             )
             result["assertions"] = replacement_evidence(case_id, result)
             result["status"] = "passed" if (
@@ -376,6 +405,21 @@ def run_manifest_cases(args, cases, scan_candidate):
         if registry is not None:
             results[case_id]["registry_proof"] = registry
     return results
+
+
+def verify_parameter_contracts(report):
+    contracts = {
+        (row["qualified_name"], row["file"], row["line"], event["certainty"])
+        for row in report["dead_code_evidence"]["symbols"]
+        for event in row["evidence"] if event["kind"] == "callable_parameter_contract"
+    }
+    expected = {(name, "app.py", line, "certain") for name, line in PARAMETER_CONTRACTS}
+    if contracts != expected:
+        raise ValueError(f"Unexpected native parameter contracts: {contracts}")
+    findings = {(row["full_name"], row["confidence"]) for row in report["unused_parameters"]}
+    if findings != {("app._scale.factor", 100), ("app.Report._line.width", 100)}:
+        raise ValueError(f"Unexpected directly called parameter findings: {findings}")
+    return sorted(contracts)
 
 
 class BenchmarkWrapper:

@@ -7,13 +7,16 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import phase03_mixed_registry as mixed_registry
+import phase03_open_receiver_review as open_receiver
 import phase03_assigned_receiver_review as assigned_receiver
 import phase03_enum_method_review as enum_method
 import phase03_opaque_callback_review as opaque_callback
 import phase03_parallel_dispatch_review as parallel_dispatch
+import phase03_parameter_contract_review as parameter_contract
 import phase03_runtime_name_review as runtime_name
 import phase03_signal_dispatch_review as signal_dispatch
 import phase03_typed_receiver_review as typed_receiver
+import phase03_unnamed_receiver_review as unnamed_receiver
 import phase03_registry_dispatch_review as registry_dispatch
 import phase03_subclass_registry_review as subclass_registry
 
@@ -69,6 +72,8 @@ def contract(case_id):
     """Return the exact layer, source, frozen assertions, and replacement assertions."""
     if case_id in mixed_registry.CASES:
         return mixed_registry.contract(case_id)
+    if case_id in unnamed_receiver.CASES:
+        return unnamed_receiver.contract(case_id)
     if case_id == assigned_receiver.CASE:
         return "sdk", assigned_receiver.SOURCE, assigned_receiver.FROZEN, assigned_receiver.ASSERTIONS
     if case_id == enum_method.CASE:
@@ -77,12 +82,16 @@ def contract(case_id):
         return "sdk", opaque_callback.SOURCE, opaque_callback.FROZEN, opaque_callback.ASSERTIONS
     if case_id in runtime_name.CASES:
         return runtime_name.contract(case_id)
+    if case_id in open_receiver.CASES:
+        return open_receiver.contract(case_id)
     if case_id == signal_dispatch.CASE:
         return "sdk", signal_dispatch.SOURCE, signal_dispatch.FROZEN, signal_dispatch.ASSERTIONS
     if case_id == typed_receiver.CASE:
         return "sdk", typed_receiver.SOURCE, typed_receiver.FROZEN, typed_receiver.ASSERTIONS
     if case_id == parallel_dispatch.CASE:
         return "sdk", parallel_dispatch.SOURCE, parallel_dispatch.FROZEN, parallel_dispatch.ASSERTIONS
+    if case_id == parameter_contract.CASE:
+        return "sdk", parameter_contract.SOURCE, parameter_contract.FROZEN, parameter_contract.ASSERTIONS
     if case_id in registry_dispatch.CASES:
         return "sdk", registry_dispatch.SOURCE, registry_dispatch.FROZEN, registry_dispatch.ASSERTIONS
     if case_id == subclass_registry.CASE:
@@ -103,6 +112,10 @@ def contract(case_id):
 def original_prerequisites(case_id):
     if case_id in mixed_registry.CASES:
         return mixed_registry.PREREQUISITES
+    if case_id == unnamed_receiver.TEST:
+        return unnamed_receiver.TEST_PREREQUISITES
+    if case_id == unnamed_receiver.BENCHMARK:
+        return unnamed_receiver.BENCHMARK_PREREQUISITES
     if case_id == assigned_receiver.CASE:
         return assigned_receiver.PREREQUISITES
     if case_id == enum_method.CASE:
@@ -111,12 +124,16 @@ def original_prerequisites(case_id):
         return opaque_callback.prerequisites(case_id)
     if case_id in runtime_name.CASES:
         return runtime_name.PREREQUISITES
+    if case_id in open_receiver.CASES:
+        return open_receiver.PREREQUISITES
     if case_id == signal_dispatch.CASE:
         return signal_dispatch.PREREQUISITES
     if case_id == typed_receiver.CASE:
         return typed_receiver.PREREQUISITES
     if case_id == parallel_dispatch.CASE:
         return parallel_dispatch.PREREQUISITES
+    if case_id == parameter_contract.CASE:
+        return parameter_contract.PREREQUISITES
     if case_id in registry_dispatch.CASES:
         return registry_dispatch.PREREQUISITES
     if case_id == subclass_registry.CASE:
@@ -158,6 +175,17 @@ def _replacement_evidence(case_id, result):
             return []
         benchmark = result["benchmark"]
         return mixed_registry.assertions(case_id, replacement, benchmark.get("candidate", benchmark))
+    if case_id in unnamed_receiver.CASES:
+        expected = unnamed_receiver.FROZEN_TEST if case_id == unnamed_receiver.TEST else []
+        if (result.get("original_candidate_status") != "blocked"
+            or result.get("original_candidate_assertions") != expected
+            or result.get("candidate_failed_assertion") is not None):
+            return []
+        if case_id == unnamed_receiver.BENCHMARK:
+            benchmark = result["benchmark"]
+            if not unnamed_receiver.unscored_original(benchmark.get("candidate", benchmark)):
+                return []
+        return unnamed_receiver.assertions(case_id, replacement)
     if case_id == FASTAPI_CASE:
         if (
             result.get("original_candidate_status") != "blocked"
@@ -191,6 +219,12 @@ def _replacement_evidence(case_id, result):
             or result.get("original_candidate_assertions") != []):
             return []
         return runtime_name.assertions(case_id, replacement)
+    if case_id in open_receiver.CASES:
+        if (result.get("original_candidate_status") != "failed"
+            or result.get("candidate_failed_assertion") != frozen[0]
+            or result.get("original_candidate_assertions") != []):
+            return []
+        return open_receiver.assertions(case_id, replacement)
     if case_id == signal_dispatch.CASE:
         if (result.get("original_candidate_status") != "failed"
             or result.get("candidate_failed_assertion") != frozen[-1]
@@ -209,6 +243,12 @@ def _replacement_evidence(case_id, result):
             or result.get("original_candidate_assertions") != []):
             return []
         return parallel_dispatch.assertions(replacement)
+    if case_id == parameter_contract.CASE:
+        if (result.get("original_candidate_status") != "failed"
+            or result.get("candidate_failed_assertion") != frozen[0]
+            or result.get("original_candidate_assertions") != []):
+            return []
+        return parameter_contract.assertions(replacement)
     if case_id in registry_dispatch.CASES:
         if (result.get("original_candidate_status") != "failed"
             or result.get("candidate_failed_assertion") != frozen[-1]
@@ -358,12 +398,19 @@ def sdk_observations(case_id, path, options, original, scan, python):
         return opaque_callback.observe(case_id, path, options, original, scan, python)
     if case_id in runtime_name.CASES:
         return runtime_name.observe(case_id, path, options, original, scan, python)
+    if case_id in open_receiver.CASES:
+        return open_receiver.observe(case_id, path, options, original, scan, python)
     if case_id == signal_dispatch.CASE:
         return signal_dispatch.observe(path, options, original, scan, python)
     if case_id == typed_receiver.CASE:
         return typed_receiver.observe(path, options, original, scan, python)
     if case_id == parallel_dispatch.CASE:
         return parallel_dispatch.observe(path, options, original, scan, python)
+    if case_id == parameter_contract.CASE:
+        return parameter_contract.observe(path, options, original, scan, python)
+    if case_id == unnamed_receiver.TEST:
+        sources = {file.relative_to(path).as_posix(): file.read_bytes() for file in path.rglob("*.py")}
+        return unnamed_receiver.observe(case_id, sources, options, original, scan, python)
     if case_id in registry_dispatch.CASES:
         return registry_dispatch.observe(case_id, path, options, original, scan, python)
     if case_id == subclass_registry.CASE:

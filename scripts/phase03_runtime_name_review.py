@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 
 
 SOURCE = "test/test_getattr_reachability.py"
+CONDITIONAL = f"{SOURCE}::test_unknown_receiver_expressions_keep_possible_targets_uncertain[Remote() if input() else object()]"
 CASES = {
     f"{SOURCE}::test_known_module_lookup_does_not_mask_other_modules": {
         "frozen": [18, 122, 123],
@@ -27,6 +28,14 @@ CASES = {
         "location": [5, 16],
         "caller": "dispatch.Dispatcher.dispatch",
         "targets": {"do_refund": "dispatch.Dispatcher.do_refund", "other_method": "dispatch.Dispatcher.other_method"},
+        "unrelated": [],
+    },
+    CONDITIONAL: {
+        "frozen": [18, 272, 274, 275],
+        "sources": {"dispatch.py": "39f0124a505a9ecc337be7825cd62d950381a04c11190624054f0eec9c719a58"},
+        "location": [5, 1],
+        "caller": None,
+        "targets": {"perform": "dispatch.Remote.perform"},
         "unrelated": [],
     },
 }
@@ -69,18 +78,26 @@ def assertions(case, observed):
     original = observed["original"]
     line, column = expected["location"]
     expected_calls = sorted([target, expected["caller"], ["possible"]] for target in targets.values())
+    runtime = {**dict.fromkeys(targets, ""), "unmatched": "AttributeError", "eof": "EOFError"}
+    complete = {**base, "status": "complete", "issues": []}
+    other_branch = True
+    if case == CONDITIONAL:
+        runtime.update(no_receiver="AttributeError", no_name="EOFError")
+        other_branch = observed["other_branch"] == {
+            "paths": paths, "coverage": complete, "calls": [], "unused": ["dispatch.Remote.perform"],
+        }
     checks = (
         original["paths"] == paths and original["unused"] == [] and original["calls"] == expected_calls
         and original["coverage"] == {**base, "status": "incomplete", "issues": [{
             "kind": "unresolved_call", "path": "dispatch.py", "line": line, "column": column,
             "message": "runtime attribute names outside the known source receiver remain outside the bounded model",
         }]},
-        all(observed["literals"][name]["paths"] == paths
-            and observed["literals"][name]["coverage"] == {**base, "status": "complete", "issues": []}
+        other_branch and all(observed["literals"][name]["paths"] == paths
+            and observed["literals"][name]["coverage"] == complete
             and observed["literals"][name]["calls"] == [[target, expected["caller"], ["certain"]]]
             and (set(targets.values()) - {target} | set(expected["unrelated"])) <= set(observed["literals"][name]["unused"])
             for name, target in targets.items()),
-        observed["runtime"] == {**dict.fromkeys(targets, ""), "unmatched": "AttributeError", "eof": "EOFError"}
+        observed["runtime"] == runtime
         and observed["cache_equivalence"] == [True, True],
     )
     return [name for name, passed in zip(ASSERTIONS, checks, strict=True) if passed]
@@ -114,9 +131,13 @@ except (AttributeError, EOFError) as error:
 else:
     print(json.dumps(""))
 """
-        for name in (*expected["targets"], "unmatched", "eof"):
+        inputs = {name: name + "\n" for name in (*expected["targets"], "unmatched")}
+        if case == CONDITIONAL:
+            inputs = {name: "yes\n" + data for name, data in inputs.items()}
+            inputs.update(no_receiver="\nperform\n", no_name="yes\n")
+        for name, data in {**inputs, "eof": ""}.items():
             runtime = subprocess.run([str(python), "-I", "-B", "-c", launch, str(project)],
-                                     cwd=project, input="" if name == "eof" else name + "\n",
+                                     cwd=project, input=data,
                                      capture_output=True, text=True, check=True, timeout=20)
             result["runtime"][name] = json.loads(runtime.stdout)
         count = len(sources)
@@ -124,7 +145,14 @@ else:
             report = scan(project, {**options, "cache_dir": root / "cache", "workers": workers})
             cache = report.pop("cache")
             result["cache_equivalence"].append(report == original and (cache["hits"], cache["misses"]) == (hits, count - hits))
+        file = project / "dispatch.py"
+        source = sources["dispatch.py"]
+        if case == CONDITIONAL:
+            alternative = b"Remote() if input() else object()"
+            file.write_bytes(source.replace(alternative, b"object()").replace(b"input()", b'"perform"'))
+            result["other_branch"] = summarize(scan(project, options))
+            source = source.replace(alternative, b"Remote()")
         for name in expected["targets"]:
-            (project / "dispatch.py").write_bytes(sources["dispatch.py"].replace(b"input()", json.dumps(name).encode()))
+            file.write_bytes(source.replace(b"input()", json.dumps(name).encode()))
             result["literals"][name] = summarize(scan(project, options))
     return result

@@ -304,11 +304,11 @@ The report records the optional `dispatch_callers` field on definitions with
 active dispatch edges. The client callback is possible because `m3u8.load`
 can follow either a URL or a local file path. [m3u8 source](https://github.com/globocom/m3u8/blob/master/m3u8/__init__.py)
 
-The remaining issue #187 variants stay required in the inventory. An opaque
-receiver or unbounded name can still leave coverage incomplete. Some frozen
-Skylos cases require prefix heuristics or legacy confidence classifications
-even when native dispatch resolves a concrete target. Those assertions remain
-pending review.
+The inventory requires all 177 issue #187 variants. Reviewed replacements
+retain the original outcomes when frozen confidence heuristics disagree with
+runtime behavior or when open receiver operations leave native coverage
+incomplete. The replacement receipts include exact native evidence and
+paired runtime controls.
 
 Two frozen class-registry variants expect `render_a` and `render_b` to be
 reported unused after `Formatter.MODES.update({})` or after assigning the
@@ -358,6 +358,31 @@ class name. The signal control records the original initializer's `TypeError`
 and checks finite signal names and the alias in runnable controls. The paired
 parallel fixture fixes the signal initializer, supplies an explicit import
 order, and observes the native worker threads on the installed SDK.
+
+The conditional receiver proof explores both truth values of the first input
+and partitions the independent second input by the concrete receiver's names.
+It retains the exact possible call, including when the other branch selects
+a plain object. The open receiver reviews check unbound bases, factories and
+tables, a shadowed `sys` parameter, and strings returned by `input`. Their
+bounded controls verify that only the matching source receiver owns the call.
+
+Callable parameter evidence tracks callbacks, partial application, variadic
+signatures, overrides, abstract methods, and name-based references. It lowers
+parameter-removal confidence without activating the declaration. The pinned
+benchmark still reports both directly called unused parameters. The helper
+review verifies that removing its spare parameter preserves behavior and
+that removing a callback parameter breaks its caller's contract. A bounded
+keyword-mapping call checks argument binding before activating a body. The
+frozen empty mapping raises `TypeError`, while the populated control reaches
+both source methods.
+
+The last receiver controls follow `__getattr__` through an ordinary source
+field. Publishing a bound callback records its declaration. Invoking it
+records the concrete caller separately. A bounded standard-library XML-RPC
+dispatcher records the selected public method on an explicit dispatch. The
+original network-server fixture registers an instance without dispatching
+it, and the original sink lacks the `flush` method that CPython calls at
+shutdown. Their original coverage and scorer outcomes remain in the receipts.
 
 ### Closure safety audit
 

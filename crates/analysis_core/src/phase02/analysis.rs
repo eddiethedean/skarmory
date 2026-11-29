@@ -13709,7 +13709,10 @@ impl<'a> Graph<'a> {
                     self.open_fastapi_effects(effects, reach, &mut pending);
                 }
                 reach.evidence.insert((edge.target, edge.kind, certainty));
-                if edge.kind == "django_configured_class_declaration" {
+                if matches!(
+                    edge.kind,
+                    "django_configured_class_declaration" | closed_type_registry::ABI_CONTRACT
+                ) {
                     continue;
                 }
                 reach.symbols.insert(edge.target);
@@ -14424,6 +14427,12 @@ impl<'a> Graph<'a> {
 
         let mut findings = Vec::new();
         let mut retained = Vec::new();
+        let parameter_contracts: BTreeSet<_> = evidence
+            .iter()
+            .filter_map(|&(target, kind, _)| {
+                (kind == closed_type_registry::ABI_CONTRACT).then_some(target)
+            })
+            .collect();
         let registered_callback_contracts: BTreeSet<_> = evidence
             .iter()
             .filter_map(|&(target, kind, _)| {
@@ -14667,6 +14676,7 @@ impl<'a> Graph<'a> {
                         if scope.owner.is_some_and(|owner| {
                             self.symbols[owner].name.text.starts_with('_')
                                 && self.direct.contains(&owner)
+                                && !parameter_contracts.contains(&owner)
                         }) {
                             100
                         } else {

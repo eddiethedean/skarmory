@@ -685,7 +685,10 @@ def run_framework_corpus_cases(args, cases):
 
 def pytest_worker(args):
     from check_dead_code_gate import matches_reviewed_failure
-    from phase03_replacement import assigned_receiver, opaque_callback, parallel_dispatch, replacement_evidence, runtime_name, sdk_observations
+    from phase03_replacement import (
+        assigned_receiver, opaque_callback, open_receiver, parallel_dispatch,
+        replacement_evidence, runtime_name, sdk_observations, unnamed_receiver,
+    )
     from phase03_review_assertions import observe_review
 
     _, _, variant, cases = port_cases(args)
@@ -1052,11 +1055,13 @@ def pytest_worker(args):
                             item.module._run_dead_code_parity_scans_in_subprocess,
                         )
                         patch.setattr(item.module, "_run_dead_code_parity_scans_in_subprocess", accelerator_replay.run)
-                    elif key in opaque_callback.CASES or key in runtime_name.CASES or key == parallel_dispatch.CASE:
+                    elif (key in opaque_callback.CASES or key in runtime_name.CASES
+                          or key in open_receiver.CASES or key == parallel_dispatch.CASE
+                          or key == unnamed_receiver.TEST):
                         patch_sdk_analysis(patch, item, analyze)
                     elif SDK_SOURCE_ADMISSION in case["prerequisites"]:
                         if key in SDK_CONTROL_CASES:
-                            control = ControlReplay(key, item.funcargs["tmp_path"], scan)
+                            control = ControlReplay(key, item.funcargs["tmp_path"], scan, args.sdk_python)
                         patch_sdk_analysis(patch, item, analyze)
                     elif key == SDK_CLI_PARITY_CASE:
                         parity_cli = GrepParityCli(args.native_cli, item.funcargs["tmp_path"])
@@ -1238,8 +1243,11 @@ def pytest_worker(args):
             and all(value == "passed" for value in prerequisites.values())
             and reached == case["assertions"]
         )
-        if args.mode == "candidate" and outcome == "passed" and not proved:
-            outcome = "blocked"
+        if args.mode == "candidate" and outcome == "passed":
+            if not proved or key == unnamed_receiver.TEST and (
+                capture.replacements.get(key, {}).get("original", {}).get("coverage", {}).get("status") == "incomplete"
+            ):
+                outcome = "blocked"
         report[key] = {
             "status": outcome,
             "assertions": reached,
