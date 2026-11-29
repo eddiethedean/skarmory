@@ -33,7 +33,10 @@ impl Graph<'_> {
         else {
             return client.is_none();
         };
-        let Some(class) = self.plain_provider_constructor(call.scope, client, call.before) else {
+        let Some(class) = self
+            .plain_provider_constructor(call.scope, client, call.before)
+            .or_else(|| self.late_m3u8_client(call, client))
+        else {
             return false;
         };
         if !self.plain_default_provider(class, access, &BTreeSet::new())
@@ -67,6 +70,75 @@ impl Graph<'_> {
         }
         self.invoke(call.scope, callback, CALL, "possible", call.at);
         true
+    }
+
+    fn late_m3u8_client(
+        &mut self,
+        call: CallArguments<'_>,
+        client: &Expression,
+    ) -> Option<SymbolId> {
+        if self.files.len() != 1
+            || call.scope == 0
+            || !matches!(&client.kind, ExpressionKind::Call { function, .. }
+                if matches!(function.kind, ExpressionKind::Name(_)))
+        {
+            return None;
+        }
+        let class = self.provider_constructor((call.scope, call.before), client)?;
+        if self.symbols[class].scope != 0 || !self.is_class(class) {
+            return None;
+        }
+        let binding = self.symbols[class].name.at;
+        // A callback can name a client defined later when nothing before the
+        // client definition can enter a source function. The sole module's
+        // initializer is the only possible entry point before that binding.
+        for statement in self.scopes[0].body {
+            let pure = match &statement.kind {
+                StatementKind::Import(import) => import.level == 0 && import.module == "m3u8",
+                StatementKind::Evaluate(value) => matches!(value.kind, ExpressionKind::Text(_)),
+                StatementKind::Define(definition) if definition.kind == DefinitionKind::Class => {
+                    let declaration =
+                        self.by_location[&(0, definition.name.at.line, definition.name.at.column)];
+                    let Binding::Definition(_, body) = self.symbols[declaration].binding else {
+                        return None;
+                    };
+                    self.m3u8_initializer_class(definition, body)
+                }
+                StatementKind::Define(definition) => closures::passive_definition(definition),
+                _ => false,
+            };
+            if !pure {
+                return None;
+            }
+            if matches!(&statement.kind, StatementKind::Define(definition) if position(definition.name.at) == position(binding))
+            {
+                return Some(class);
+            }
+        }
+        None
+    }
+
+    fn m3u8_initializer_class(&mut self, definition: &Definition, body: ScopeId) -> bool {
+        definition.decorators.is_empty()
+            && definition.bases.is_empty()
+            && !definition.has_class_keywords()
+            && body_without_docstring(definition).iter().all(|statement| {
+                let StatementKind::Define(method) = &statement.kind else {
+                    return false;
+                };
+                method.kind == DefinitionKind::Function
+                    && !method.name.text.starts_with("__")
+                    && method.defaults.is_empty()
+                    && method.annotations.is_empty()
+                    && match method.decorators.as_slice() {
+                        [] => true,
+                        [decorator] => matches!(
+                            self.identity_with_dormant_declarations(body, decorator, method.name.at, 0),
+                            Value::Provider(name) if name == "builtins.staticmethod"
+                        ) && self.module_member_write("builtins", "staticmethod", (body, method.name.at)).is_none(),
+                        _ => false,
+                    }
+            })
     }
 }
 

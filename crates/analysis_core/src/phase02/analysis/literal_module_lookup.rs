@@ -1,8 +1,112 @@
-//! An import and literal module lookup preceding a known missing dictionary key.
+//! Bounded runtime imports and lookups in source module namespaces.
 
 use super::*;
 
 impl Graph<'_> {
+    pub(super) fn passive_importlib_lookup(
+        &mut self,
+        loader: &Expression,
+        call: CallArguments<'_>,
+        depth: usize,
+    ) -> Option<ScopeId> {
+        let [name] = call.positional else {
+            return None;
+        };
+        if !self.full_phase03_sources
+            || !call.keywords.is_empty()
+            || depth >= MAX_BINDING_CHAIN
+            || self
+                .module_member_write("importlib", "import_module", (call.scope, call.before))
+                .is_some()
+            || !matches!(self.identity_with_dormant_declarations(call.scope, loader, call.before, depth + 1),
+                Value::Provider(provider) if provider == "importlib.import_module")
+        {
+            return None;
+        }
+        let Value::Text(name) = self.identity(call.scope, name, call.before, depth + 1) else {
+            return None;
+        };
+        let project = self.discovery?;
+        let &module = self.modules.get(name.as_str())?;
+        let access = (call.scope, call.before);
+        if self.scopes[call.scope].file == module
+            || !skarmory_python::simple_name(&name)
+            || super::super::wildcards::cpython_initial_module(&name)
+            || !project.top_level_module_absent("importlib")
+            || !project.root_flat_module_unambiguous(&self.files[module].path, &name)
+            || self.imported_module_write("importlib", access).is_some()
+            || self.imported_module_write(&name, access).is_some()
+            // Source can modify import search order or the module cache via
+            // a container operation outside the member-write index.
+            || self.symbols.iter().any(|symbol| {
+                matches!(symbol.binding, Binding::Import(import)
+                    if import.level == 0 && import.module == "sys")
+            })
+        {
+            return None;
+        }
+        self.scopes[module]
+            .body
+            .iter()
+            .all(|statement| {
+                text_statement(statement) || matches!(&statement.kind, StatementKind::Define(definition)
+                if definition.kind == DefinitionKind::Function && !definition.name.text.starts_with("__")
+                    && closures::passive_definition(definition))
+            })
+            .then_some(module)
+    }
+
+    pub(super) fn passive_importlib_member(
+        &mut self,
+        getter: &Expression,
+        call: CallArguments<'_>,
+        depth: usize,
+    ) -> Option<Value> {
+        let [receiver, name] = call.positional else {
+            return None;
+        };
+        if !call.keywords.is_empty()
+            || depth >= MAX_BINDING_CHAIN
+            || self
+                .module_member_write("builtins", "getattr", (call.scope, call.before))
+                .is_some()
+            || !matches!(self.identity_with_dormant_declarations(call.scope, getter, call.before, depth + 1),
+                Value::Provider(provider) if provider == "builtins.getattr")
+        {
+            return None;
+        }
+        let (loader, args) = positional_call(receiver)?;
+        let module = self.passive_importlib_lookup(
+            loader,
+            CallArguments {
+                positional: args,
+                ..call
+            },
+            depth + 1,
+        )?;
+        let Value::Text(name) = self.identity(call.scope, name, call.before, depth + 1) else {
+            return None;
+        };
+        if name.starts_with("__") {
+            return None;
+        }
+        let Value::Callable(invocation) = self.member(
+            Value::Module(module),
+            &name,
+            (call.scope, call.before),
+            depth + 1,
+        ) else {
+            return None;
+        };
+        if self.symbols[invocation.target].scope != module {
+            return None;
+        }
+        Some(Value::Callable(Invocation {
+            reflected: true,
+            ..invocation
+        }))
+    }
+
     pub(super) fn terminal_literal_module_lookup(
         &mut self,
         scope: ScopeId,

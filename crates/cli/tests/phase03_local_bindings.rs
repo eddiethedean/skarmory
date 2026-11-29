@@ -234,6 +234,130 @@ fn external_playlist_callbacks_require_a_live_source_caller() {
 }
 
 #[test]
+fn playlist_callback_reaches_only_the_selected_source_plugin() {
+    let source = "import importlib\nfrom m3u8 import load\n\
+                  PATHS = {'playlist': 'plugins:decode'}\n\
+                  class Client:\n\
+                  \x20   @staticmethod\n\
+                  \x20   def download(uri, *_):\n\
+                  \x20       path = PATHS['playlist']\n\
+                  \x20       module, name = path.split(':')\n\
+                  \x20       handler = getattr(importlib.import_module(module), name)\n\
+                  \x20       return handler(uri), ''\n\
+                  def fetch(uri): return load(uri, http_client=Client())\n";
+    let plugins = "def decode(uri): return uri\ndef unused(uri): return uri\n";
+    for (entry, replacement, active) in [
+        ("", None, false),
+        ("fetch('https://example.org/playlist')\n", None, true),
+        (
+            "fetch('https://example.org/playlist')\n",
+            Some("def import_module(name): return None\n"),
+            false,
+        ),
+    ] {
+        let entry = format!("{source}{entry}");
+        let mut files = vec![("playlist.py", entry.as_str()), ("plugins.py", plugins)];
+        if let Some(replacement) = replacement {
+            files.push(("importlib.py", replacement));
+        }
+        let (code, report) = scan_with_options(&files, &["--no-grep-verify"]);
+        let definitions = report["definitions"].as_object().unwrap();
+        let decode = definitions
+            .values()
+            .find(|row| row["name"] == "plugins.decode")
+            .unwrap();
+        if active {
+            assert_eq!(code, 0, "{report}");
+            assert_eq!(
+                decode["dispatch_callers"],
+                serde_json::json!([
+                    {"file": "playlist.py", "line": 6, "name": "playlist.Client.download", "kind": "finite_dispatch_call"},
+                ]),
+                "{report}"
+            );
+        } else {
+            assert!(decode.get("dispatch_callers").is_none(), "{report}");
+        }
+        assert_eq!(code, if replacement.is_some() { 2 } else { 0 }, "{report}");
+        assert!(definitions.values().any(|row| {
+            row["name"] == "plugins.unused" && row.get("dispatch_callers").is_none()
+        }));
+    }
+}
+
+#[test]
+fn external_callback_cycle_requires_its_client_bindings_and_a_live_root() {
+    let first = "from m3u8 import load\n\
+                 class First:\n\
+                 \x20   @staticmethod\n\
+                 \x20   def download(uri, *_): return load(uri, http_client=Second())\n";
+    let second = "class Second:\n\
+                  \x20   @staticmethod\n\
+                  \x20   def download(uri, *_): return load(uri, http_client=First())\n";
+    let entry = "load('https://example.org/playlist', http_client=First())\n";
+    for (source, second_caller, code) in [
+        (format!("{first}{second}"), None, 0),
+        (
+            format!("{first}{second}{entry}"),
+            Some("app.First.download"),
+            0,
+        ),
+        (format!("{first}{entry}{second}"), None, 2),
+    ] {
+        let (status, report) = scan_with_options(&[("app.py", &source)], &["--no-grep-verify"]);
+        assert_eq!(status, code, "{report}");
+        let callback = report["definitions"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|row| row["name"] == "app.Second.download")
+            .unwrap();
+        assert_eq!(
+            callback["dispatch_callers"][0]["name"].as_str(),
+            second_caller,
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn named_decorators_retain_only_the_callbacks_written_into_their_registry() {
+    let source = "COMMANDS = {}\nRESOLVERS = {}\n\
+                  def register(fn):\n\
+                  \x20   COMMANDS[fn.__name__] = fn\n\
+                  \x20   return fn\n\
+                  def resolves(kind):\n\
+                  \x20   def put(fn):\n\
+                  \x20       RESOLVERS[kind] = fn\n\
+                  \x20       return fn\n\
+                  \x20   return put\n\
+                  @register\n\
+                  def command(): return unmodeled_command()\n\
+                  @resolves(str)\n\
+                  def resolve(value): return unmodeled_resolver(value)\n\
+                  def unused(): return None\n";
+    let (code, report) = scan_with_options(&[("app.py", source)], &["--no-grep-verify"]);
+    assert_eq!(code, 0, "{report}");
+    let unused: Vec<_> = findings(&report, "unused_functions")
+        .iter()
+        .map(|row| row["full_name"].as_str().unwrap())
+        .collect();
+    assert_eq!(unused, ["app.unused"], "{report}");
+    for target in ["app.command", "app.resolve"] {
+        assert!(
+            findings(&report["dead_code_evidence"], "symbols")
+                .iter()
+                .any(|symbol| symbol["qualified_name"] == target
+                    && findings(symbol, "evidence")
+                        == [serde_json::json!({
+                            "kind": "callback_registry_declaration", "certainty": "certain",
+                        })]),
+            "{report}"
+        );
+    }
+}
+
+#[test]
 fn literal_globals_require_the_original_builtins_namespace() {
     let source = "__builtins__ = {}\nimport json\n\
                   def lookup(): return globals()['json']\nlookup()\n";

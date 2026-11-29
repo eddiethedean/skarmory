@@ -146,6 +146,76 @@ struct Function<'a> {
     passthrough_factory: bool,
 }
 
+impl<'a> Function<'a> {
+    fn bind_arguments(
+        &self,
+        arguments: Vec<Datum>,
+        keywords: Vec<(&str, Datum)>,
+    ) -> Option<impl Iterator<Item = (&'a Name, Datum)> + use<'a>> {
+        let definition = self.definition;
+        let positional = definition.positional_parameter_count;
+        let variadic = definition.has_variadic_positional_parameter;
+        let parameters = if self.passthrough_factory {
+            &definition.parameters[..1]
+        } else {
+            definition.parameters.as_slice()
+        };
+        if arguments.len() > positional && !variadic {
+            return None;
+        }
+        let mut supplied = vec![None; parameters.len()];
+        let mut arguments = arguments.into_iter();
+        for (slot, value) in supplied[..positional].iter_mut().zip(&mut arguments) {
+            *slot = Some(value);
+        }
+        if variadic && !self.passthrough_factory {
+            supplied[positional] = Some(Datum::Tuple(arguments.collect()));
+        }
+        for (name, value) in keywords {
+            let index = parameters
+                .iter()
+                .enumerate()
+                .find_map(|(index, parameter)| {
+                    (parameter.text == name && !(variadic && index == positional)).then_some(index)
+                });
+            let Some(index) = index else {
+                if self.passthrough_factory {
+                    continue;
+                }
+                return None;
+            };
+            if index < definition.positional_only_parameter_count
+                || supplied[index].replace(value).is_some()
+            {
+                return None;
+            }
+        }
+        let mut defaults = self.defaults.iter();
+        let first_keyword = positional + usize::from(variadic);
+        for (index, slot) in supplied.iter_mut().enumerate() {
+            let has_default = if index < positional {
+                index >= definition.required_positional_parameter_count
+            } else {
+                index >= first_keyword
+                    && !definition
+                        .required_keyword_only_parameters
+                        .contains(&(index - first_keyword))
+            };
+            if has_default {
+                let default = defaults.next()?;
+                if slot.is_none() {
+                    *slot = Some(default.clone());
+                }
+            }
+        }
+        if defaults.next().is_some() {
+            return None;
+        }
+        let values = supplied.into_iter().collect::<Option<Vec<_>>>()?;
+        Some(parameters.iter().zip(values))
+    }
+}
+
 struct Class {
     name: Rc<str>,
     base: Type,
@@ -1298,7 +1368,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
         let passthrough_factory = passthrough_factory(definition);
         if definition.kind != DefinitionKind::Function
             || !definition.annotations.is_empty()
-            || !(definition.simple_positional_parameters || passthrough_factory)
+            || (definition.has_variadic_keyword_parameter && !passthrough_factory)
             || definition.parameters.len() > 32
             || definition.defaults.len() > definition.parameters.len()
         {
@@ -1349,41 +1419,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     args.insert(0, Datum::Instance(receiver));
                 }
                 let function = &self.functions[function];
-                let parameters = if function.passthrough_factory {
-                    &function.definition.parameters[..1]
-                } else {
-                    function.definition.parameters.as_slice()
-                };
-                if args.len() > parameters.len() && !function.passthrough_factory {
-                    return None;
-                }
-                let mut supplied = vec![None; parameters.len()];
-                for (slot, argument) in supplied.iter_mut().zip(args) {
-                    *slot = Some(argument);
-                }
-                for (name, value) in keywords {
-                    let Some(index) = parameters.iter().position(|param| param.text == name) else {
-                        if function.passthrough_factory {
-                            continue;
-                        }
-                        return None;
-                    };
-                    if index < function.definition.positional_only_parameter_count
-                        || supplied[index].replace(value).is_some()
-                    {
-                        return None;
-                    }
-                }
-                let first_default = parameters.len() - function.defaults.len();
-                for (slot, default) in supplied
-                    .iter_mut()
-                    .skip(first_default)
-                    .zip(&function.defaults)
-                {
-                    if slot.is_none() {
-                        *slot = Some(default.clone());
-                    }
-                }
+                let supplied = function.bind_arguments(args, keywords)?;
                 let Function {
                     body,
                     parent,
@@ -1392,7 +1428,6 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     ..
                 } = *function;
                 let scope = self.frames[frame].scope;
-                let supplied = supplied.into_iter().collect::<Option<Vec<_>>>()?;
                 if definition.is_generator {
                     self.edges.insert((scope, target, "type_reference"));
                     return Some(Datum::Generator);
@@ -1410,7 +1445,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     parent: Some(parent),
                     slots: BTreeMap::new(),
                 });
-                for (parameter, value) in parameters.iter().zip(supplied) {
+                for (parameter, value) in supplied {
                     self.bind(child, parameter, value)?;
                 }
                 self.depth += 1;

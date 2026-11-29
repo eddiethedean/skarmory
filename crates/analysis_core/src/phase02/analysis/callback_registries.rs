@@ -41,6 +41,13 @@ struct NamedRegistration {
     registry: SymbolId,
     registrar: SymbolId,
     binder: Option<SymbolId>,
+    callback_name_key: bool,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum RegistrationKey<'a> {
+    Text(&'a str),
+    BuiltinType(&'a str),
 }
 
 #[derive(Default)]
@@ -140,7 +147,7 @@ impl<'a> Graph<'a> {
                     }
                     match definition.decorators.as_slice() {
                         [] => {
-                            if let Some((registry, binder)) =
+                            if let Some((registry, binder, callback_name_key)) =
                                 self.named_registrar(target, definition, &registries)
                             {
                                 registrars.insert(
@@ -149,6 +156,7 @@ impl<'a> Graph<'a> {
                                         registry,
                                         registrar: target,
                                         binder,
+                                        callback_name_key,
                                     },
                                 );
                             }
@@ -160,16 +168,44 @@ impl<'a> Graph<'a> {
                                     let (name, [argument]) = pos_call(decorator)? else {
                                         return None;
                                     };
-                                    let ExpressionKind::Text(key) = &argument.kind else {
-                                        return None;
+                                    let key = match &argument.kind {
+                                        ExpressionKind::Text(key) => RegistrationKey::Text(key),
+                                        ExpressionKind::Name(key)
+                                            if !self.scopes[file]
+                                                .names
+                                                .contains_key(key.as_str())
+                                                && matches!(
+                                                    key.as_str(),
+                                                    "str"
+                                                        | "int"
+                                                        | "float"
+                                                        | "bool"
+                                                        | "bytes"
+                                                        | "tuple"
+                                                        | "list"
+                                                        | "dict"
+                                                        | "set"
+                                                        | "type"
+                                                        | "object"
+                                                ) =>
+                                        {
+                                            RegistrationKey::BuiltinType(key)
+                                        }
+                                        _ => return None,
                                     };
-                                    (name, Some(key.as_str()))
+                                    (name, Some(key))
                                 }
                             };
                             let registration = registrars.get(name)?;
-                            if registration.binder.is_some() != key.is_some()
-                                || key.is_some_and(|key| !keys.insert((registration.registry, key)))
-                            {
+                            if registration.binder.is_some() != key.is_some() {
+                                return None;
+                            }
+                            let key = key.or_else(|| {
+                                registration
+                                    .callback_name_key
+                                    .then_some(RegistrationKey::Text(definition.name.text.as_str()))
+                            });
+                            if key.is_some_and(|key| !keys.insert((registration.registry, key))) {
                                 return None;
                             }
                             model
@@ -194,7 +230,7 @@ impl<'a> Graph<'a> {
         target: SymbolId,
         definition: &Definition,
         registries: &BTreeMap<&str, (SymbolId, bool)>,
-    ) -> Option<(SymbolId, Option<SymbolId>)> {
+    ) -> Option<(SymbolId, Option<SymbolId>, bool)> {
         if !definition.simple_positional_parameters {
             return None;
         }
@@ -255,7 +291,25 @@ impl<'a> Graph<'a> {
                     *self
                         .by_location
                         .get(&(scope, binder.name.at.line, binder.name.at.column))?;
-                Some((registry, Some(binder)))
+                Some((registry, Some(binder), false))
+            }
+            StatementKind::WriteDictionaryEntry {
+                mapping,
+                key,
+                value: Some(value),
+            } => {
+                let ExpressionKind::Name(registry) = &mapping.kind else {
+                    return None;
+                };
+                let &(registry_binding, true) = registries.get(registry.as_str())? else {
+                    return None;
+                };
+                (registry != &parameter.text
+                    && matches!(&key.kind, ExpressionKind::Member(receiver, member)
+                        if member == "__name__" && matches!(&receiver.kind, ExpressionKind::Name(name) if name == &parameter.text))
+                    && matches!(&value.kind, ExpressionKind::Name(name) if name == &parameter.text)
+                    && returns_parameter(second, parameter))
+                .then_some((registry_binding, None, true))
             }
             StatementKind::Evaluate(Expression {
                 kind:
@@ -278,7 +332,7 @@ impl<'a> Graph<'a> {
                 (method == "append" && receiver != &parameter.text
                     && matches!(arguments.as_slice(), [Expression { kind: ExpressionKind::Name(name), .. }] if name == &parameter.text)
                     && returns_parameter(second, parameter))
-                .then_some((registry, None))
+                .then_some((registry, None, false))
             }
             _ => None,
         }
@@ -505,6 +559,7 @@ impl<'a> Graph<'a> {
                 registry,
                 registrar,
                 binder,
+                ..
             } = *registration;
             self.read.insert(registry);
             self.edge(scope, registrar, DECLARATION, "certain");

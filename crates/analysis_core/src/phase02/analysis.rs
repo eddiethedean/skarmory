@@ -302,6 +302,7 @@ struct Invocation {
     receiver: Receiver,
     implicit_descriptor_receiver: bool,
     verified: bool,
+    reflected: bool,
 }
 
 impl Invocation {
@@ -311,6 +312,7 @@ impl Invocation {
             receiver: Receiver::Ordinary,
             implicit_descriptor_receiver: false,
             verified: false,
+            reflected: false,
         }
     }
 
@@ -5177,7 +5179,7 @@ impl<'a> Graph<'a> {
                 if name == "__name__" {
                     return Value::Unknown;
                 }
-                if ((self.resolve_dynamic_calls || lazy) && name == "getattr"
+                if ((self.resolve_dynamic_calls || self.phase03 || lazy) && name == "getattr"
                     || self.read_only_registries && matches!(name.as_str(), "getattr" | "hasattr")
                     || self.phase03 && matches!(name.as_str(), "setattr" | "delattr")
                     || name == "input" && self.is_wildcard_module(self.scopes[scope].file)
@@ -5523,11 +5525,42 @@ impl<'a> Graph<'a> {
                     }
                 }
                 Value::Provider(name)
-                    if self.resolve_dynamic_calls && name == "builtins.getattr" =>
+                    if (self.phase03 || self.resolve_dynamic_calls)
+                        && name == "builtins.getattr" =>
                 {
-                    self.verification_member(scope, arguments, keywords, before, depth)
-                        .map_or(Value::Unknown, |(value, _)| value)
+                    self.passive_importlib_member(
+                        function,
+                        CallArguments {
+                            scope,
+                            at: expression.at,
+                            before,
+                            positional: arguments,
+                            keywords,
+                        },
+                        depth,
+                    )
+                    .unwrap_or_else(|| {
+                        if self.resolve_dynamic_calls {
+                            self.verification_member(scope, arguments, keywords, before, depth)
+                                .map_or(Value::Unknown, |(value, _)| value)
+                        } else {
+                            Value::Unknown
+                        }
+                    })
                 }
+                Value::Provider(name) if self.phase03 && name == "importlib.import_module" => self
+                    .passive_importlib_lookup(
+                        function,
+                        CallArguments {
+                            scope,
+                            at: expression.at,
+                            before,
+                            positional: arguments,
+                            keywords,
+                        },
+                        depth,
+                    )
+                    .map_or(Value::Unknown, Value::Module),
                 Value::Provider(name) if name == "builtins.open" => {
                     Value::Provider("builtins.open.result".into())
                 }
@@ -6315,6 +6348,7 @@ impl<'a> Graph<'a> {
                 receiver: call.receiver,
                 implicit_descriptor_receiver: false,
                 verified: false,
+                reflected: false,
             }) {
                 self.scope_issue(
                     call.scope,
@@ -8178,6 +8212,18 @@ impl<'a> Graph<'a> {
                             keywords,
                         });
                     }
+                    Value::Provider(name) if self.phase03 && name == "importlib.import_module"
+                        && let Some(target) = self.passive_importlib_lookup(function, CallArguments {
+                            scope, at: expr.at, before, positional: arguments, keywords,
+                        }, 0) => {
+                            self.scopes[scope].imports.push(target);
+                    }
+                    Value::Provider(name) if self.phase03 && name == "builtins.getattr"
+                        && let Some(Value::Callable(target)) = self.passive_importlib_member(function, CallArguments {
+                            scope, at: expr.at, before, positional: arguments, keywords,
+                        }, 0) => {
+                            self.edge(scope, target.target, "type_reference", "certain");
+                    }
                     Value::Provider(name) if self.resolve_dynamic_calls && name == "builtins.getattr" => {
                         match self.verification_member(scope, arguments, keywords, before, 0) {
                             Some((Value::Callable(invocation), at)) => {
@@ -8913,6 +8959,8 @@ impl<'a> Graph<'a> {
             }
             let kind = if self.phase03 && self.literal_mapping_method_call(invocation, call) {
                 literal_mapping::CALL
+            } else if invocation.reflected {
+                closed_type_registry::REFLECTED_CALL
             } else {
                 "direct_call"
             };
@@ -14199,6 +14247,7 @@ impl<'a> Graph<'a> {
             scopes: reachable_scopes,
             symbols: reachable_symbols,
             evidence,
+            source_dispatch_callers,
             ..
         } = reach;
         // Coverage can omit diagnostics in dormant code. A claim about all
@@ -14393,25 +14442,34 @@ impl<'a> Graph<'a> {
         }
         let mut definitions = BTreeMap::new();
         let mut dispatch_callers = BTreeMap::<_, BTreeSet<_>>::new();
-        for &scope in &reachable_scopes {
-            for edge in &self.scopes[scope].edges {
-                if matches!(
+        let active_dispatch = reachable_scopes.iter().flat_map(|&scope| {
+            self.scopes[scope].edges.iter().filter_map(move |edge| {
+                matches!(
                     edge.kind,
                     external_protocols::CALL | closed_type_registry::REFLECTED_CALL
-                ) && reachable_symbols.contains(&edge.target)
-                {
-                    let file = &self.files[self.scopes[scope].file];
-                    let owner = self.scopes[scope].owner;
-                    dispatch_callers.entry(edge.target).or_default().insert(
-                        super::DispatchCaller {
-                            file: file.path.clone(),
-                            name: owner.map(|id| self.full_name(id)),
-                            line: owner.map_or(1, |id| self.symbols[id].name.at.line),
-                            kind: edge.kind,
-                        },
-                    );
-                }
+                )
+                .then_some((scope, edge.target, edge.kind))
+            })
+        });
+        for (scope, target, kind) in active_dispatch.chain(
+            source_dispatch_callers
+                .into_iter()
+                .map(|(scope, target)| (scope, target, closed_type_registry::REFLECTED_CALL)),
+        ) {
+            if !reachable_symbols.contains(&target) {
+                continue;
             }
+            let file = &self.files[self.scopes[scope].file];
+            let owner = self.scopes[scope].owner;
+            dispatch_callers
+                .entry(target)
+                .or_default()
+                .insert(super::DispatchCaller {
+                    file: file.path.clone(),
+                    name: owner.map(|id| self.full_name(id)),
+                    line: owner.map_or(1, |id| self.symbols[id].name.at.line),
+                    kind,
+                });
         }
         let mut unreachable_function_evidence = Vec::new();
         let deprecated_modules: BTreeSet<_> = if self.phase03 && !partial_sources {
@@ -14705,6 +14763,7 @@ struct Reachability {
     resolved_django_reloader_parameters: BTreeSet<usize>,
     resolved_static_parameter_calls: BTreeSet<usize>,
     resolved_source_provider_calls: BTreeSet<SymbolId>,
+    source_dispatch_callers: BTreeSet<(ScopeId, SymbolId)>,
     resolved_factory_method_calls: BTreeSet<usize>,
     closed_class_call_sites: BTreeSet<(ScopeId, [usize; 2], &'static str)>,
     fastapi_callbacks: BTreeSet<SymbolId>,

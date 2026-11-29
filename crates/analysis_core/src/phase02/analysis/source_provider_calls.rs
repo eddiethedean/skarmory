@@ -463,7 +463,7 @@ impl<'a> Graph<'a> {
         )
     }
 
-    fn provider_constructor(
+    pub(super) fn provider_constructor(
         &mut self,
         (scope, before): (ScopeId, Location),
         expression: &Expression,
@@ -754,9 +754,17 @@ impl<'a> Graph<'a> {
                     } else {
                         "direct_call"
                     };
-                    for kind in [Some(kind), factory.then_some(SOURCE_FACTORY_METHOD)]
-                        .into_iter()
-                        .flatten()
+                    let finite_dispatch = !factory && !shutdown && receiver.is_none();
+                    if finite_dispatch {
+                        reach.source_dispatch_callers.insert((site.scope, target));
+                    }
+                    for kind in [
+                        Some(kind),
+                        factory.then_some(SOURCE_FACTORY_METHOD),
+                        finite_dispatch.then_some(closed_type_registry::REFLECTED_CALL),
+                    ]
+                    .into_iter()
+                    .flatten()
                     {
                         if !reach.evidence.contains(&(target, kind, certainty)) {
                             pending.push_back(Edge {
@@ -933,16 +941,29 @@ impl<'a> Graph<'a> {
         {
             return Some((invocation.target, Some(class)));
         }
-        if from_factory
+        let direct_static = !from_factory
+            && !site.bound_wrapper
+            && !site.literal_text_argument
+            && !self.source_instance_member_may_change(class, site.member, access)
+            && self
+                .class_member_at(class, "__del__", 0, Some(access))
+                .is_none();
+        if (from_factory || direct_static)
             && method.kind == DefinitionKind::Function
             && !method.is_generator
-            && method.simple_positional_parameters
             && method.defaults.is_empty()
-            && method.parameters.len() == site.supplied.len()
+            && method.required_keyword_only_parameters.is_empty()
+            && method.required_positional_parameter_count <= site.supplied.len()
+            && (from_factory
+                && method.simple_positional_parameters
+                && method.parameters.len() == site.supplied.len()
+                || !from_factory
+                    && (method.has_variadic_positional_parameter
+                        || method.positional_parameter_count == site.supplied.len()))
             && let [decorator] = method.decorators.as_slice()
             && let method_scope = self.symbols[invocation.target].scope
             && self.scopes[method_scope].owner == Some(class)
-            && matches!(self.probe_identity(method_scope, decorator, method.name.at),
+            && matches!(self.identity_with_dormant_declarations(method_scope, decorator, method.name.at, 0),
                 Value::Provider(name) if name == "builtins.staticmethod")
             && self
                 .module_member_write("builtins", "staticmethod", (method_scope, method.name.at))

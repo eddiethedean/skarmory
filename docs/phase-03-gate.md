@@ -288,6 +288,13 @@ The native model follows literal and computed attribute names on bounded
 source receivers, selected global namespace entries, and class-owned lookup
 tables. It follows keyword and positional `http_client` arguments to
 `m3u8.load` when it can establish the source client's `download` method.
+The callback cases include dormant and rooted cycles, a client that calls a
+source plugin selected by a literal registry, and a source-library wrapper
+that calls its client directly. The runtime import proof requires an
+unambiguous source module with a passive initializer.
+The named decorator cases verify declaration evidence for callbacks stored
+by a direct registration function or a factory with a known key. They also
+verify that registration alone supplies no execution edge to the callback.
 The report records the optional `dispatch_callers` field on definitions with
 active dispatch edges. The client callback is possible because `m3u8.load`
 can follow either a URL or a local file path. [m3u8 source](https://github.com/globocom/m3u8/blob/master/m3u8/__init__.py)
@@ -297,6 +304,12 @@ receiver or unbounded name can still leave coverage incomplete. Some frozen
 Skylos cases require prefix heuristics or legacy confidence classifications
 even when native dispatch resolves a concrete target. Those assertions remain
 pending review.
+
+Two frozen class-registry variants expect `render_a` and `render_b` to be
+reported unused after `Formatter.MODES.update({})` or after assigning the
+table to an otherwise unused alias. The original fixture still invokes those
+methods for inputs `a` and `b` and prints `4` and `6`, respectively. Both
+variants remain required pending review of their expected findings.
 
 ### Closure safety audit
 

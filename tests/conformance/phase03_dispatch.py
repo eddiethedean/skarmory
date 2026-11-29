@@ -8,10 +8,12 @@ CALLBACK_SOURCE = "test/test_duck_typed_callback_liveness.py"
 REFLECTION_SOURCE = "test/test_getattr_reachability.py"
 FINITE_SOURCE = "test/test_finite_dispatch.py"
 DYNAMIC_SOURCE = "test/test_dead_code_dynamic_dispatch.py"
+PATTERNS_SOURCE = "test/test_dynamic_patterns.py"
 DISPATCH_PROOF = "native-bounded-dispatch-and-cache"
 FINITE_FIXTURES = "Generated source or original tracked benchmarks/dead_code/fixtures/finite_globals_dispatch and finite_method_registry, including original mutations, switches, and completeness check."
 PROTOCOL_EDGE = ("external_protocol", "possible")
 FINITE_CALL = "finite_dispatch_call"
+REGISTRY_DECLARATION = "callback_registry_declaration"
 
 REFLECTION_CALLS = {
     "test_attribute_pattern_is_bounded_to_receiver_and_spelling": {("dispatch.Dispatcher.do_refund_now", "dispatch.Dispatcher.dispatch")},
@@ -21,6 +23,14 @@ REFLECTION_CALLS = {
     "test_self_dispatch_does_not_mask_unrelated_module": {("dispatch.Dispatcher.do_refund", "dispatch.Dispatcher.dispatch")},
     "test_sys_modules_dispatch_stays_in_its_known_module": {("dispatch.handle_refund", "dispatch.dispatch")},
     "test_unresolved_or_custom_reflection_preserves_possible_callbacks": {("dispatch.callback", None)},
+}
+NAMED_REGISTRATIONS = {
+    "TestLocalRegistrationDecorators::test_direct_registration_decorator_marks_function_used": (
+        {"mod.command", "mod.serve"}, "mod.serve",
+    ),
+    "TestLocalRegistrationDecorators::test_decorator_factory_registration_marks_function_used": (
+        {"mod.resolves", "mod.resolves.inner", "mod.resolve_string"}, "mod.resolve_string",
+    ),
 }
 
 
@@ -33,7 +43,7 @@ def callback_definitions(report):
     evidence = {
         (row["file"], row["line"], row["qualified_name"]): {
             (entry["kind"], entry["certainty"]) for entry in row["evidence"]
-            if entry["kind"] not in {"no_static_references", "no_call_path_from_root"}
+            if entry["kind"] not in {"no_static_references", "no_call_path_from_root", "no_reachable_callers"}
         }
         for row in report["dead_code_evidence"]["symbols"]
     }
@@ -102,7 +112,40 @@ def verify_dispatch(case, target, options, report, scan):
     source = case["source"]
     function, _, variant = case["id"].partition("::")[2].partition("[")
     if source == CALLBACK_SOURCE:
-        callback_definitions(report)
+        definitions = callback_definitions(report)
+        if function == "test_external_callback_reaches_literal_plugin_registry":
+            expected = {("plugins.decode_playlist", "playlist.Client.download")} if variant == "True]" else set()
+            if finite_calls(report) != expected:
+                raise ValueError("Literal plugin registry requires the exact active client-to-handler edge")
+            wrapper = {"playlist.load_wrapper"} if variant == "True]" else set()
+            if definitions["playlist.Client.download"].called_by != wrapper:
+                raise ValueError("Literal plugin registry requires the active external callback caller")
+        elif function == "test_local_library_body_already_keeps_callback_alive":
+            callback = "playlist.Boto3Client.download"
+            if finite_calls(report) != {(callback, "external_m3u8.load")} or definitions[callback].called_by:
+                raise ValueError("The source library must reach its client through its own call body")
+        elif function == "test_callback_cycle_needs_a_live_caller":
+            live, mutual, _ = variant.removesuffix("]").split("-")
+            first = "playlist.FirstClient.download"
+            second = "playlist.SecondClient.download" if mutual == "True" else first
+            edges = {
+                (caller, target)
+                for target in {first, second} for caller in definitions[target].called_by
+            }
+            if "top_level_execution" in definitions[first].heuristic_refs:
+                edges.add((None, first))
+            expected = {(None, first), (first, second), (second, first)} if live == "True" else set()
+            if edges != expected:
+                raise ValueError("Playlist cycle requires the exact active root and callback edges")
+    elif source == PATTERNS_SOURCE and function in NAMED_REGISTRATIONS:
+        names, callback = NAMED_REGISTRATIONS[function]
+        evidence = {
+            row["qualified_name"]: {(item["kind"], item["certainty"]) for item in row["evidence"]}
+            for row in report["dead_code_evidence"]["symbols"] if row["file"] == "mod.py"
+        }
+        declared = {name for name, entries in evidence.items() if (REGISTRY_DECLARATION, "certain") in entries}
+        if declared != names or evidence[callback] != {(REGISTRY_DECLARATION, "certain")}:
+            raise ValueError("Named registry must record its registrar and callback without executing the callback")
     else:
         calls = finite_calls(report)
         if source == REFLECTION_SOURCE:
