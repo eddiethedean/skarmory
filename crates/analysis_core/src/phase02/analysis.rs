@@ -5105,7 +5105,8 @@ impl<'a> Graph<'a> {
                     return Value::Unknown;
                 }
                 if ((self.resolve_dynamic_calls || lazy) && name == "getattr"
-                    || self.phase03 && matches!(name.as_str(), "setattr" | "delattr" | "input")
+                    || self.phase03 && matches!(name.as_str(), "setattr" | "delattr")
+                    || name == "input" && self.is_wildcard_module(self.scopes[scope].file)
                     || matches!(
                         name.as_str(),
                         "print"
@@ -7255,7 +7256,7 @@ impl<'a> Graph<'a> {
                 }
                 match callee {
                     Value::Provider(name)
-                        if self.phase03 && name == "builtins.input"
+                        if self.is_wildcard_module(self.scopes[scope].file) && name == "builtins.input"
                             && arguments.is_empty() && keywords.is_empty() => {}
                     Value::Provider(name)
                         if self.empty_flask_context_pop(&name, arguments, keywords) => {}

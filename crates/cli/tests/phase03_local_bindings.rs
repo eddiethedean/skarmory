@@ -215,3 +215,19 @@ fn wildcard_reads_keep_unresolved_provider_exports_incomplete() {
         "consumer.py",
     );
 }
+
+#[test]
+fn wildcard_branch_input_does_not_change_unknown_calls_in_other_modules() {
+    assert_incomplete(
+        &[
+            ("provider.py", "VALUE = 1\n"),
+            (
+                "consumer.py",
+                "from provider import *\nif input():\n    print(VALUE)\n",
+            ),
+            ("unrelated.py", "value = input()\n"),
+        ],
+        "unresolved_call",
+        "unrelated.py",
+    );
+}
