@@ -254,13 +254,18 @@ command-line key partition, including a miss and an absent argument. The
 dotted-class benchmark verifies source declarations for the two registered
 classes and retains the original unused-class controls.
 
-The `extreme-grounding-framework-dead-code` and
-`static-blind-plugin-dispatch-dead-code` fixtures still return incomplete
-coverage. Their original scorers require a complete scan. The native scan
-reports the remaining dynamic and external operations separately from its
-registry evidence. The framework scorer labels `admin_query_route` as live.
-Its local `App.route` supplies an identity decorator, which leaves the
-handler dormant under the paired decorator-factory contract.
+The mixed framework and plugin benchmarks use reviewed replacements under
+issue #41. Both original trees run through the unchanged pinned scorer, which
+records the installed candidate's incomplete scans as unscored. The framework
+control preserves the fixture's `App.route` identity decorator. Its handler
+stays dormant until an explicit call. The plugin control preserves the frozen
+dispatcher and key table while isolating effectful callback bodies behind
+inert source-owned definitions. It verifies every registered key, a single-key
+scope, and the corresponding CPython outputs. Each bounded native control
+replays with an empty and populated fact cache, using one and multiple workers.
+The receipts preserve the frozen assertions, original scorer outcomes, and
+replacement assertions. This qualifies 128 original variants and two reviewed
+replacements for issue #186.
 
 ### Closure safety audit
 

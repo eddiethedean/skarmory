@@ -86,6 +86,7 @@ enum Datum {
     Generator,
     Opaque,
     BuiltinsModule,
+    ImportlibModule,
     SysModule,
     Argv,
     ArgvText,
@@ -111,6 +112,7 @@ enum Builtin {
     Dict,
     Getattr,
     Hasattr,
+    ImportModule,
 }
 
 #[derive(Clone)]
@@ -131,6 +133,7 @@ struct Function<'a> {
     parent: usize,
     definition: &'a Definition,
     defaults: Vec<Datum>,
+    passthrough_factory: bool,
 }
 
 struct Class {
@@ -242,6 +245,10 @@ impl<'a> Graph<'a> {
             || !self.scopes.iter().any(|scope| {
                 scope.body.iter().any(|statement| match &statement.kind {
                     StatementKind::WriteDictionaryEntry { .. } => true,
+                    StatementKind::Import(import) => {
+                        import.level == 0 && import.module == "importlib"
+                    }
+                    StatementKind::Define(definition) => passthrough_factory(definition),
                     StatementKind::Assign {
                         value: Some(value), ..
                     } => nested_mapping(value),
@@ -552,6 +559,36 @@ fn passive_initializer(statement: &Statement) -> bool {
     }
 }
 
+fn passthrough_factory(definition: &Definition) -> bool {
+    if definition.kind != DefinitionKind::Function
+        || definition.positional_parameter_count != 1
+        || definition.required_positional_parameter_count != 1
+        || definition.positional_only_parameter_count != 0
+        || definition.parameters.len() != 3
+        || !definition.has_variadic_positional_parameter
+        || !definition.has_variadic_keyword_parameter
+        || !closures::passive_definition(definition)
+    {
+        return false;
+    }
+    let [create, returned] = body_without_docstring(definition) else {
+        return false;
+    };
+    let StatementKind::Define(inner) = &create.kind else {
+        return false;
+    };
+    let [parameter] = inner.parameters.as_slice() else {
+        return false;
+    };
+    inner.kind == DefinitionKind::Function
+        && inner.simple_positional_parameters
+        && closures::passive_definition(inner)
+        && matches!(&returned.kind, StatementKind::Return(Some(expr))
+            if matches!(&expr.kind, ExpressionKind::Name(name) if *name == inner.name.text))
+        && matches!(body_without_docstring(inner), [Statement { kind: StatementKind::Return(Some(expr)), .. }]
+            if matches!(&expr.kind, ExpressionKind::Name(name) if *name == parameter.text))
+}
+
 fn passive_value(expr: &Expression) -> bool {
     match &expr.kind {
         ExpressionKind::Name(_)
@@ -692,6 +729,15 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     None => Some(Datum::BuiltinsModule),
                 };
             }
+            0 if import.module == "importlib"
+                && self.graph.discovery?.top_level_module_absent("importlib") =>
+            {
+                return match import.member.as_deref() {
+                    None => Some(Datum::ImportlibModule),
+                    Some("import_module") => Some(Datum::Builtin(Builtin::ImportModule)),
+                    _ => None,
+                };
+            }
             0 => Cow::Borrowed(import.module.as_str()),
             1 => {
                 let source = &self.graph.files[origin];
@@ -798,7 +844,9 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     self.bind(frame, name, value)?;
                 }
                 StatementKind::AssignUnpack { names, value } => {
-                    let Datum::Tuple(items) = self.expression(frame, value)? else {
+                    let (Datum::Tuple(items) | Datum::List(items)) =
+                        self.expression(frame, value)?
+                    else {
                         return None;
                     };
                     if items.len() != names.len() {
@@ -1113,9 +1161,10 @@ impl<'graph, 'a> Proof<'graph, 'a> {
         target: SymbolId,
         definition: &'a Definition,
     ) -> Option<Datum> {
+        let passthrough_factory = passthrough_factory(definition);
         if definition.kind != DefinitionKind::Function
             || !definition.annotations.is_empty()
-            || !definition.simple_positional_parameters
+            || !(definition.simple_positional_parameters || passthrough_factory)
             || definition.parameters.len() > 32
             || definition.defaults.len() > definition.parameters.len()
         {
@@ -1136,6 +1185,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             parent: frame,
             definition,
             defaults,
+            passthrough_factory,
         });
         Some(Datum::Function(id, None))
     }
@@ -1162,8 +1212,12 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     args.insert(0, Datum::Instance(receiver));
                 }
                 let function = &self.functions[function];
-                let parameters = &function.definition.parameters;
-                if args.len() > parameters.len() {
+                let parameters = if function.passthrough_factory {
+                    &function.definition.parameters[..1]
+                } else {
+                    function.definition.parameters.as_slice()
+                };
+                if args.len() > parameters.len() && !function.passthrough_factory {
                     return None;
                 }
                 let mut supplied = vec![None; parameters.len()];
@@ -1171,7 +1225,12 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     *slot = Some(argument);
                 }
                 for (name, value) in keywords {
-                    let index = parameters.iter().position(|param| param.text == name)?;
+                    let Some(index) = parameters.iter().position(|param| param.text == name) else {
+                        if function.passthrough_factory {
+                            continue;
+                        }
+                        return None;
+                    };
                     if index < function.definition.positional_only_parameter_count
                         || supplied[index].replace(value).is_some()
                     {
@@ -1201,6 +1260,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     self.edges.insert((scope, target, "type_reference"));
                     return Some(Datum::Generator);
                 }
+                self.selected |= function.passthrough_factory;
                 self.edges.insert((scope, target, CALL));
                 let child = self.frames.len();
                 self.frames.push(Frame {
@@ -1284,6 +1344,14 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             Datum::Builtin(builtin @ (Builtin::Getattr | Builtin::Hasattr)) => {
                 self.module_lookup(frame, builtin, args)
             }
+            Datum::Builtin(Builtin::ImportModule) => match args.as_slice() {
+                [Datum::RegistryText(module)]
+                    if module.split('.').all(skarmory_python::simple_name) =>
+                {
+                    self.import_module(module).map(Datum::Module)
+                }
+                _ => None,
+            },
             Datum::Method(receiver, method) => self.builtin_method(frame, *receiver, &method, args),
             _ => None,
         }
@@ -1420,6 +1488,17 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                 Some(Datum::Text(text.to_ascii_lowercase().into()))
             }
             (Datum::Text(_), "encode", []) => Some(Datum::Bytes),
+            (Datum::RegistryText(text), "split", [Datum::Text(separator)])
+                if !separator.is_empty() =>
+            {
+                let parts: Vec<_> = text
+                    .split(separator.as_ref())
+                    .take(ITEMS + 1)
+                    .map(|part| Datum::RegistryText(part.into()))
+                    .collect();
+                self.charge(parts.len())?;
+                (parts.len() <= ITEMS).then(|| Datum::List(parts.into()))
+            }
             (Datum::Text(text), "strip", []) if text.is_ascii() => Some(Datum::Text(
                 text.trim_matches(|ch| matches!(ch, ' ' | '\t'..='\r' | '\x1c'..='\x1f'))
                     .into(),
@@ -1482,6 +1561,9 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             ExpressionKind::Member(receiver, member) => match self.expression(frame, receiver)? {
                 Datum::Module(module) => self.module_member(module, member),
                 Datum::BuiltinsModule => self.builtin(member),
+                Datum::ImportlibModule if member == "import_module" => {
+                    Some(Datum::Builtin(Builtin::ImportModule))
+                }
                 Datum::SysModule if member == "argv" => Some(Datum::Argv),
                 Datum::Instance(id) if !member.starts_with("__") => {
                     if let Some(value) = self.instances[id].fields.get(member) {
@@ -1507,7 +1589,10 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     };
                     Some(Datum::Text(Rc::from(name)))
                 }
-                receiver @ (Datum::Table(_) | Datum::Text(_) | Datum::Bytes)
+                receiver @ (Datum::Table(_)
+                | Datum::Text(_)
+                | Datum::RegistryText(_)
+                | Datum::Bytes)
                     if !member.starts_with("__") =>
                 {
                     Some(Datum::Method(Box::new(receiver), member.clone()))

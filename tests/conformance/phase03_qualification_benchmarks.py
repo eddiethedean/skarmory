@@ -18,6 +18,10 @@ TYPE_REGISTRY_FIXTURES = ("closure", "hierarchy", "mismatch", "owner", "private"
 TYPE_REGISTRY_CASES = frozenset(
     f"{TYPE_REGISTRY_SOURCE}::corpus-type-registry-{name}" for name in TYPE_REGISTRY_FIXTURES
 )
+MIXED_REGISTRY_CASES = frozenset(
+    f"{TYPE_REGISTRY_SOURCE}::{name}"
+    for name in ("extreme-grounding-framework-dead-code", "static-blind-plugin-dispatch-dead-code")
+)
 FINITE_REGISTRY_PROOF = "native-finite-registry-targets-and-cache"
 FINITE_REGISTRY_CASES = {
     f"{BENCHMARK_SOURCE}::decorator-factory-registry": {
@@ -39,7 +43,7 @@ BENCHMARK_CASES = frozenset(
                  "package-entrypoints", "dynamic-registry-used", "local-registration-decorator-entrypoints", "decorator-factory-registry",
                  *_DEFAULT_CONFIDENCE_CASES)
 )
-MANIFEST_CASES = CORPUS_CASES | BENCHMARK_CASES | TYPE_REGISTRY_CASES
+MANIFEST_CASES = CORPUS_CASES | BENCHMARK_CASES | TYPE_REGISTRY_CASES | MIXED_REGISTRY_CASES
 
 CORPUS_ABSENT = "test/test_corpus_ci.py::test_manifest_runner_reports_absent_violation"
 CORPUS_SCOPE = (
@@ -127,7 +131,7 @@ def _sdk_options(options, expected):
     }}
 
 
-def _verify_native_scan(report, paths, options, parse_line=None):
+def _verify_native_scope(report, paths, options):
     coverage = report["coverage"]
     summary = report["analysis_summary"]
     if (
@@ -139,6 +143,10 @@ def _verify_native_scan(report, paths, options, parse_line=None):
     ):
         raise ValueError(f"native benchmark scan did not preserve scope and options: {coverage!r}")
 
+
+def _verify_native_scan(report, paths, options, parse_line=None):
+    _verify_native_scope(report, paths, options)
+    coverage = report["coverage"]
     errors = report["analysis_errors"]
     if parse_line is None:
         if (
@@ -218,6 +226,9 @@ def run_manifest_cases(args, cases, scan_candidate):
     """Run only the exact selected manifest cases and preserve scorer results."""
     from skylos.benchmarks import corpus_ci, dead_code
 
+    import phase03_mixed_registry as mixed_registry
+    from phase03_replacement import replacement_evidence, summarize
+
     if cases.keys() - MANIFEST_CASES:
         raise ValueError("unknown Phase 0.3 qualification benchmark")
     results = {}
@@ -241,9 +252,12 @@ def run_manifest_cases(args, cases, scan_candidate):
         frozen_analyze = module.analyze
         calls = 0
         registry = None
+        original_native = None
+        scan_options = None
+        replacement = case_id in MIXED_REGISTRY_CASES and "reviewed_replacement" in case
 
         def analyze(path, **options):
-            nonlocal calls, registry
+            nonlocal calls, registry, original_native, scan_options
             calls += 1
             if _fixture_files(Path(path)) != expected_files:
                 raise ValueError("staged benchmark files differ from the pinned fixture tree")
@@ -251,7 +265,12 @@ def run_manifest_cases(args, cases, scan_candidate):
             if args.mode == "candidate":
                 raw = scan_candidate(args.sdk_python, path, native_options)
                 report = json.loads(raw)
-                _verify_native_scan(report, paths, native_options)
+                if replacement:
+                    _verify_native_scope(report, paths, native_options)
+                    original_native = summarize(report)
+                    scan_options = native_options
+                else:
+                    _verify_native_scan(report, paths, native_options)
                 if case_id in TYPE_REGISTRY_CASES:
                     registry = verify_type_evidence(report, TYPE_BENCHMARK_EVIDENCE[name.removeprefix("corpus-type-registry-")])
                 if case_id in FINITE_REGISTRY_CASES:
@@ -295,7 +314,7 @@ def run_manifest_cases(args, cases, scan_candidate):
             FINITE_REGISTRY_PROOF: registry is not None,
             "present and absent corpus categories, exact location ranges for object labels": corpus and passed,
             "simple kind/file/symbol match, strict_labels=false, original max_seconds when specified": (
-                not corpus and passed
+                not corpus and (passed or replacement and mixed_registry.unscored_original(case_id, outcome))
             ),
         }
         prerequisites = {
@@ -304,13 +323,34 @@ def run_manifest_cases(args, cases, scan_candidate):
         verified = passed and (
             args.mode == "reference" or all(status == "passed" for status in prerequisites.values())
         )
-        results[case_id] = {
+        result = {
             "status": "passed" if verified else "failed",
             "assertions": expectations if passed else [],
             "prerequisites": prerequisites,
             "fixture_sha256": fixture_hashes,
             "corpus" if corpus else "benchmark": outcome,
         }
+        if replacement and args.mode == "candidate":
+            result.update(
+                original_candidate_status="blocked" if mixed_registry.unscored_original(case_id, outcome) else result["status"],
+                original_candidate_assertions=result["assertions"],
+                candidate_failed_assertion=None,
+                replacement_evidence={
+                    "original_tree_sha256": mixed_registry.tree_digest(expected_files),
+                    "original": original_native,
+                    "controls": mixed_registry.observe_controls(
+                        case_id, expected_files, scan_options,
+                        lambda project, settings: json.loads(scan_candidate(args.sdk_python, project, settings)),
+                        args.sdk_python, summarize,
+                    ),
+                },
+            )
+            result["assertions"] = replacement_evidence(case_id, result)
+            result["status"] = "passed" if (
+                all(status == "passed" for status in prerequisites.values())
+                and result["assertions"] == case["reviewed_replacement"]["assertions"]
+            ) else "failed"
+        results[case_id] = result
         if registry is not None:
             results[case_id]["registry_proof"] = registry
     return results

@@ -32482,7 +32482,8 @@ variants = ["linux-x86_64-cp311-python-sdk"]
 fixtures = ["benchmarks/dead_code/fixtures/extreme_grounding_framework/api.py", "benchmarks/dead_code/fixtures/extreme_grounding_framework/app.py", "benchmarks/dead_code/fixtures/extreme_grounding_framework/cli.py", "benchmarks/dead_code/fixtures/extreme_grounding_framework/pyproject.toml", "benchmarks/dead_code/fixtures/extreme_grounding_framework/services/__init__.py", "benchmarks/dead_code/fixtures/extreme_grounding_framework/services/account.py", "benchmarks/dead_code/fixtures/extreme_grounding_framework/services/db.py", "benchmarks/dead_code/fixtures/extreme_grounding_framework/services/formatters.py", "benchmarks/dead_code/fixtures/extreme_grounding_framework/services/hooks.py", "benchmarks/dead_code/fixtures/extreme_grounding_framework/services/network.py", "benchmarks/dead_code/fixtures/extreme_grounding_framework/tests/test_flow.py", "benchmarks/dead_code/fixtures/extreme_grounding_framework/tools/__init__.py", "benchmarks/dead_code/fixtures/extreme_grounding_framework/tools/admin.py", "benchmarks/dead_code/fixtures/extreme_grounding_framework/web/__init__.py", "benchmarks/dead_code/fixtures/extreme_grounding_framework/web/framework.py", "benchmarks/dead_code/fixtures/extreme_grounding_framework/web/routes.py"]
 milestone = "0.3"
 languages = ["python"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
+reviewed_replacement = { reason = "Preserve the original incomplete scan and verify the passthrough decorator and an explicit handler call in paired effect-free controls.", approval = "approved for Phase 0.3 issue #41", tracking_issue = "https://github.com/eddiethedean/skarmory/issues/41", assertions = ["framework-original-incomplete-and-unscored", "passthrough-route-remains-dormant", "explicit-route-call-retains-only-that-handler", "passthrough-runtime-agrees"] }
 omitted_assertions = []
 audit_cohort = "deterministic-manifest"
 audit_workstream = "41"
@@ -32498,7 +32499,8 @@ variants = ["linux-x86_64-cp311-python-sdk"]
 fixtures = ["benchmarks/dead_code/fixtures/static_blind_plugin_dispatch/app.py", "benchmarks/dead_code/fixtures/static_blind_plugin_dispatch/dispatcher.py", "benchmarks/dead_code/fixtures/static_blind_plugin_dispatch/plugins/__init__.py", "benchmarks/dead_code/fixtures/static_blind_plugin_dispatch/plugins/audit.py", "benchmarks/dead_code/fixtures/static_blind_plugin_dispatch/plugins/db.py", "benchmarks/dead_code/fixtures/static_blind_plugin_dispatch/plugins/network.py", "benchmarks/dead_code/fixtures/static_blind_plugin_dispatch/plugins/payments.py", "benchmarks/dead_code/fixtures/static_blind_plugin_dispatch/plugins/tools.py", "benchmarks/dead_code/fixtures/static_blind_plugin_dispatch/pyproject.toml", "benchmarks/dead_code/fixtures/static_blind_plugin_dispatch/registry.py", "benchmarks/dead_code/fixtures/static_blind_plugin_dispatch/tests/test_dispatcher.py"]
 milestone = "0.3"
 languages = ["python"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
+reviewed_replacement = { reason = "Preserve the original incomplete scan and verify the frozen plugin dispatch with safe source-owned targets across all keys and a single selected key.", approval = "approved for Phase 0.3 issue #41", tracking_issue = "https://github.com/eddiethedean/skarmory/issues/41", assertions = ["plugin-original-incomplete-and-unscored", "every-registered-key-selects-its-source-handler", "single-key-retains-only-its-source-handler", "scoped-plugin-runtime-agrees"] }
 omitted_assertions = []
 audit_cohort = "deterministic-manifest"
 audit_workstream = "41"

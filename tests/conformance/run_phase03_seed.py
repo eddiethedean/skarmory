@@ -69,7 +69,7 @@ from phase03_fastapi import (
 from phase03_framework_corpus import MANIFEST as CORPUS_SOURCE
 from phase03_framework_corpus import corpus_assertions, framework_cases, score_corpus
 from phase03_qualification_benchmarks import (
-    MANIFEST_CASES, TYPE_WRAPPER_CASES, WRAPPER_CASES, BenchmarkWrapper,
+    MANIFEST_CASES, MIXED_REGISTRY_CASES, TYPE_WRAPPER_CASES, WRAPPER_CASES, BenchmarkWrapper,
     TypeRegistryWrapper, run_manifest_cases,
 )
 from phase03_qualification_controls import (
@@ -1395,7 +1395,8 @@ def write_receipt(args):
                 "original_candidate_assertions", "candidate_failed_assertion",
             ):
                 result[field] = candidate.get(field)
-        if case_id == BENCHMARK_CASE or case_id in MANIFEST_CASES and case["source"] == BENCHMARK_SOURCE:
+        if (case_id == BENCHMARK_CASE or case_id in MIXED_REGISTRY_CASES
+                or case_id in MANIFEST_CASES and case["source"] == BENCHMARK_SOURCE):
             result["benchmark"] = {
                 "reference": reference.get("benchmark"),
                 "candidate": candidate.get("benchmark"),

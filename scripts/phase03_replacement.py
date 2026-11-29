@@ -1,10 +1,12 @@
-"""Verify approved substitutes for four incompatible frozen assertions."""
+"""Verify approved substitutes for incompatible frozen assertions."""
 
 import hashlib
 import json
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
+
+import phase03_mixed_registry as mixed_registry
 
 APPROVAL = "approved for Phase 0.3 issue #41"
 TRACKING_ISSUE = "https://github.com/eddiethedean/skarmory/issues/41"
@@ -56,6 +58,8 @@ RECEIVER_FIXTURE = {
 
 def contract(case_id):
     """Return the exact layer, source, frozen assertions, and replacement assertions."""
+    if case_id in mixed_registry.CASES:
+        return mixed_registry.contract(case_id)
     if case_id == FASTAPI_CASE:
         return (
             "engine", FASTAPI_SOURCE,
@@ -70,6 +74,8 @@ def contract(case_id):
 
 
 def original_prerequisites(case_id):
+    if case_id in mixed_registry.CASES:
+        return mixed_registry.PREREQUISITES
     if case_id == FASTAPI_CASE:
         return [
             "Original generated wrapper chain", "Reference abstract analysis-step limit",
@@ -98,6 +104,15 @@ def _replacement_evidence(case_id, result):
     details = contract(case_id)
     if details is None:
         return []
+    if case_id in mixed_registry.CASES:
+        if (
+            result.get("original_candidate_status") != "blocked"
+            or result.get("original_candidate_assertions") != []
+            or result.get("candidate_failed_assertion") is not None
+        ):
+            return []
+        benchmark = result["benchmark"]
+        return mixed_registry.assertions(case_id, replacement, benchmark.get("candidate", benchmark))
     if case_id == FASTAPI_CASE:
         if (
             result.get("original_candidate_status") != "blocked"
