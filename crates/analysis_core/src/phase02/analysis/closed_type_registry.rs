@@ -149,8 +149,9 @@ enum Datum {
     Argv,
     InputText,
     InputCondition,
-    Exception,
-    ExceptionType,
+    AbsentAttribute,
+    Exception(ProvenException),
+    ExceptionType(ProvenException),
     Type(Type),
     Module(ScopeId),
     Namespace(Rc<BTreeMap<String, Datum>>),
@@ -177,6 +178,12 @@ enum Datum {
     Keywords(Rc<[(String, Datum)]>),
     Builtin(Builtin),
     Method(Box<Datum>, String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProvenException {
+    AttributeError,
+    Other,
 }
 
 #[derive(Clone, Copy)]
@@ -333,7 +340,7 @@ enum ModuleState {
     Fresh,
     Initializing,
     Ready,
-    Failed,
+    Failed(ProvenException),
 }
 
 enum Flow {
@@ -386,7 +393,7 @@ struct Proof<'graph, 'a> {
     read: BTreeSet<SymbolId>,
     edges: RegistryEdges,
     selected: bool,
-    raised: bool,
+    raised: Option<ProvenException>,
     stopped_module: bool,
     allow_shared_mutation: bool,
     unknown_truth: Option<bool>,
@@ -726,8 +733,12 @@ impl<'a> Graph<'a> {
         }
         if !complete {
             if proof.steps > limit {
+                let registration = proof.registrations.first().map(|&(_, target, _)| {
+                    let symbol = &self.symbols[target];
+                    (symbol.scope, symbol.name.at)
+                });
                 self.read_only_registries = false;
-                if let Some((scope, at)) = nested_context.or(type_context) {
+                if let Some((scope, at)) = nested_context.or(type_context).or(registration) {
                     self.issue(
                         self.scopes[scope].file,
                         at,
@@ -1166,7 +1177,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             read: BTreeSet::new(),
             edges: BTreeSet::new(),
             selected: false,
-            raised: false,
+            raised: None,
             stopped_module: false,
             allow_shared_mutation,
             unknown_truth,
@@ -1192,15 +1203,15 @@ impl<'graph, 'a> Proof<'graph, 'a> {
     fn run(&mut self) -> bool {
         for file in 0..self.graph.files.len() {
             if self.module(file).is_none() {
-                if !self.raised {
+                if self.raised.is_none() {
                     return false;
                 }
-                self.raised = false;
+                self.raised = None;
                 self.stopped_module = true;
             }
         }
-        if !self.registrations.is_empty() {
-            self.retain_published_callbacks();
+        if !self.registrations.is_empty() && self.retain_published_callbacks().is_none() {
+            return false;
         }
         for (scope, frame) in self.frames[..self.graph.files.len()].iter().enumerate() {
             if self.modules[scope] != ModuleState::Ready {
@@ -1240,28 +1251,31 @@ impl<'graph, 'a> Proof<'graph, 'a> {
         self.steps <= self.step_limit && (self.unresolved_name.is_none() || self.uncertain_branch)
     }
 
-    fn retain_published_callbacks(&mut self) {
+    fn retain_published_callbacks(&mut self) -> Option<()> {
         let mut lists = BTreeSet::new();
-        for slot in self.frames[..self.graph.files.len()]
+        let mut tables = BTreeSet::new();
+        let mut instances = BTreeSet::new();
+        let mut pending: Vec<_> = self.frames[..self.graph.files.len()]
             .iter()
-            .enumerate()
-            .filter(|(file, _)| self.modules[*file] == ModuleState::Ready)
-            .map(|(_, frame)| frame)
-            .flat_map(|frame| frame.slots.values())
-        {
-            if let Datum::CallbackList(list) = slot.value {
-                lists.insert(list);
-            }
-            if let Datum::Instance(id) = slot.value {
-                lists.extend(
-                    self.instances[id]
-                        .fields
-                        .values()
-                        .filter_map(|value| match value {
-                            Datum::CallbackList(list) => Some(*list),
-                            _ => None,
-                        }),
-                );
+            .zip(&self.modules)
+            .filter(|(_, state)| **state == ModuleState::Ready)
+            .flat_map(|(frame, _)| frame.slots.values().map(|slot| slot.value.clone()))
+            .collect();
+        while let Some(value) = pending.pop() {
+            self.charge(1)?;
+            match value {
+                Datum::CallbackList(id) if lists.insert(id) => {
+                    pending.extend(self.callback_lists[id].iter().cloned());
+                }
+                Datum::Table(id) if tables.insert(id) => {
+                    pending.extend(self.tables[id].entries.values().cloned());
+                }
+                Datum::Instance(id) | Datum::InstanceNamespace(id) if instances.insert(id) => {
+                    pending.extend(self.instances[id].fields.values().cloned());
+                }
+                Datum::Namespace(fields) => pending.extend(fields.values().cloned()),
+                Datum::List(items) | Datum::Tuple(items) => pending.extend(items.iter().cloned()),
+                _ => {}
             }
         }
         for &(scope, target, list) in &self.registrations {
@@ -1270,6 +1284,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     .insert((scope, target, callback_registries::DECLARATION));
             }
         }
+        Some(())
     }
 
     fn charge(&mut self, amount: usize) -> Option<()> {
@@ -1282,8 +1297,8 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             ModuleState::Ready => return Some(()),
             ModuleState::Initializing => return None,
             ModuleState::Fresh => {}
-            ModuleState::Failed => {
-                self.raised = true;
+            ModuleState::Failed(error) => {
+                self.raised = Some(error);
                 return None;
             }
         }
@@ -1294,8 +1309,8 @@ impl<'graph, 'a> Proof<'graph, 'a> {
         self.depth += 1;
         let result = self.suite(file, self.graph.scopes[file].body);
         self.depth -= 1;
-        if self.raised {
-            self.modules[file] = ModuleState::Failed;
+        if let Some(error) = self.raised {
+            self.modules[file] = ModuleState::Failed(error);
         }
         if !matches!(result, Some(Flow::Next)) {
             return None;
@@ -1496,7 +1511,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     };
                     if self.unbound_registrar_initializer(frame, name, value, statement.at) {
                         self.selected = true;
-                        self.raised = true;
+                        self.raised = Some(ProvenException::Other);
                         return None;
                     }
                     let value = self.expression(frame, value)?;
@@ -1625,6 +1640,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     sequence,
                     body,
                 } => {
+                    let mut skipped_directory_tail = None;
                     let (items, view, list) = match self.expression(frame, sequence)? {
                         Datum::TableValues(table) => {
                             let values = &self.tables[table];
@@ -1640,11 +1656,12 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                             None,
                             Some((list, self.callback_lists[list].len())),
                         ),
-                        Datum::Directory(directory) => (
-                            self.filtered_directory(frame, targets, body, &directory)?,
-                            None,
-                            None,
-                        ),
+                        Datum::Directory(directory) => {
+                            let (matches, tail) =
+                                self.filtered_directory(frame, targets, body, &directory)?;
+                            skipped_directory_tail = tail;
+                            (matches, None, None)
+                        }
                         value => (self.sequence(value)?, None, None),
                     };
                     for value in items.iter().cloned() {
@@ -1670,9 +1687,15 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                         }
                         match flow {
                             Flow::Next | Flow::Continue => {}
-                            Flow::Break => break,
+                            Flow::Break => {
+                                skipped_directory_tail = None;
+                                break;
+                            }
                             returned @ Flow::Return(_) => return Some(returned),
                         }
+                    }
+                    if let (Some(value), [target]) = (skipped_directory_tail, targets.as_slice()) {
+                        self.bind(frame, target, value)?;
                     }
                 }
                 StatementKind::RegistryBreak => return Some(Flow::Break),
@@ -1699,11 +1722,10 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     }));
                 }
                 StatementKind::Raise(Some(value)) => {
-                    if matches!(
-                        self.expression(frame, value)?,
-                        Datum::Exception | Datum::ExceptionType
-                    ) {
-                        self.raised = true;
+                    if let Datum::Exception(error) | Datum::ExceptionType(error) =
+                        self.expression(frame, value)?
+                    {
+                        self.raised = Some(error);
                     }
                     return None;
                 }
@@ -2277,7 +2299,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                 let function = &self.functions[function];
                 let Some(supplied) = function.bind_arguments(args, keywords) else {
                     if self.unbounded_attribute.is_some() {
-                        self.raised = true;
+                        self.raised = Some(ProvenException::Other);
                     }
                     return None;
                 };
@@ -2339,7 +2361,13 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                 }
             }
             Datum::Type(Type::Object) if args.is_empty() => Some(Datum::Object),
-            Datum::ExceptionType if args.is_empty() => Some(Datum::Exception),
+            Datum::ExceptionType(error)
+                if args.is_empty()
+                    || error == ProvenException::AttributeError
+                        && matches!(args.as_slice(), [Datum::Text(_)]) =>
+            {
+                Some(Datum::Exception(error))
+            }
             Datum::Type(class @ (Type::Source(_) | Type::Dynamic(_))) => {
                 if self
                     .classes
@@ -2355,7 +2383,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     .as_ref()
                     .is_some_and(|names| !names.is_empty())
                 {
-                    self.raised = true;
+                    self.raised = Some(ProvenException::Other);
                     return None;
                 }
                 if let Type::Source(class) = class {
@@ -2605,33 +2633,41 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             _ => return None,
         };
         let (name, registry) = match name {
-            Datum::RegistryText(name) => (name.as_ref(), true),
-            Datum::Text(name) => (name.as_ref(), false),
+            Datum::RegistryText(name) => (Some(name.as_ref()), true),
+            Datum::Text(name) => (Some(name.as_ref()), false),
+            Datum::AbsentAttribute => (None, false),
             _ => return None,
         };
-        if name.starts_with("__") {
+        if name.is_some_and(|name| name.starts_with("__")) {
             return None;
         }
         if matches!(
             (builtin, receiver, name),
-            (Builtin::Hasattr, Datum::FunctoolsModule, "cache")
+            (Builtin::Hasattr, Datum::FunctoolsModule, Some("cache"))
         ) {
             return Some(Datum::Bool(true));
         }
-        let (value, kind) = match *receiver {
-            Datum::Module(module) => (
-                self.module_member(module, name),
+        let (value, kind) = match (receiver, name) {
+            (_, None) => (None, REFLECTED_MEMBER),
+            (Datum::Module(module), Some(name)) => (
+                self.module_member(*module, name),
                 if registry {
                     read_only_registry::MEMBER_READ
                 } else {
                     REFLECTED_MEMBER
                 },
             ),
-            Datum::Instance(instance) => (
-                self.read_instance_member(frame, instance, name)?,
-                REFLECTED_MEMBER,
-            ),
-            Datum::Object if !registry && matches!(builtin, Builtin::Getattr) => {
+            (Datum::Instance(instance), Some(name)) => {
+                let value = match self.read_instance_member(frame, *instance, name) {
+                    None if self.raised == Some(ProvenException::AttributeError) => {
+                        self.recover_attribute_error()?;
+                        None
+                    }
+                    lookup => lookup?,
+                };
+                (value, REFLECTED_MEMBER)
+            }
+            (Datum::Object, Some(_)) if !registry && matches!(builtin, Builtin::Getattr) => {
                 (None, REFLECTED_MEMBER)
             }
             _ => return None,
@@ -2644,6 +2680,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             ));
         } else if matches!(value, Some(Datum::Table(_)))
             && let Datum::Instance(id) = receiver
+            && let Some(name) = name
             && !self.instances[*id].fields.contains_key(name)
             && let Some(target) = self.class_data_member(self.instances[*id].class, name)
         {
@@ -2662,7 +2699,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
         match builtin {
             Builtin::Getattr => {
                 if value.is_none() && default.is_none() && self.steps <= self.step_limit {
-                    self.raised = true;
+                    self.raised = Some(ProvenException::AttributeError);
                 }
                 value
                     .map(|value| match value {
@@ -2714,14 +2751,11 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                         .filter(|name| !name.starts_with("__"))
                         .collect(),
                 );
-                self.raised = true;
+                self.raised = Some(ProvenException::Other);
                 None
             }
             InputChoice::Present(Some(name)) => Some(Datum::Text(name.clone())),
-            InputChoice::Present(None) => {
-                self.raised = true;
-                None
-            }
+            InputChoice::Present(None) => Some(Datum::AbsentAttribute),
             InputChoice::Missing => None,
         }
     }
@@ -3070,7 +3104,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
         targets: &[Name],
         body: &'a [Statement],
         directory: &DirectoryMembers,
-    ) -> Option<Rc<[Datum]>> {
+    ) -> Option<(Rc<[Datum]>, Option<Datum>)> {
         let [target] = targets else { return None };
         let [
             Statement {
@@ -3108,7 +3142,16 @@ impl<'graph, 'a> Proof<'graph, 'a> {
         let Datum::Text(prefix) = self.expression(frame, prefix)? else {
             return None;
         };
-        Self::directory_partition(directory, &prefix)
+        let items = Self::directory_partition(directory, &prefix)?;
+        // Filtered iterations skip the body but still assign the loop variable.
+        let tail = match directory.last_key_value() {
+            Some((name, _)) if name.as_ref() > "__" && !name.starts_with("__") => {
+                (!name.starts_with(prefix.as_ref())).then(|| Datum::Text(name.clone()))
+            }
+            // Inherited dunder names may sort last. Their spelling is unknown.
+            _ => Some(Datum::Opaque),
+        };
+        Some((items, tail))
     }
 
     fn directory_partition(directory: &DirectoryMembers, prefix: &str) -> Option<Rc<[Datum]>> {
@@ -3244,31 +3287,36 @@ impl<'graph, 'a> Proof<'graph, 'a> {
         id: usize,
         name: &str,
     ) -> Option<Option<Datum>> {
-        if let Some(Datum::Property(getter)) = self.class_slot(self.instances[id].class, name)? {
-            return self
-                .call(
-                    frame,
-                    Datum::Function(getter, Some(id)),
-                    Vec::new(),
-                    Vec::new(),
-                )
-                .map(Some);
-        }
-        let member = self.instance_member(id, name)?;
-        if let Some(member) = member {
+        let class = self.instances[id].class;
+        let value = if let Some(Datum::Property(getter)) = self.class_slot(class, name)? {
+            self.call(
+                frame,
+                Datum::Function(getter, Some(id)),
+                Vec::new(),
+                Vec::new(),
+            )
+            .map(Some)
+        } else if let Some(member) = self.instance_member(id, name)? {
             self.selected |= matches!(member, Datum::Instance(_));
             if self.instances[id].fields.contains_key(name) {
                 return Some(Some(member));
             }
-            return self
-                .read_descriptor(frame, member, Some(id), self.instances[id].class)
-                .map(Some);
-        }
-        let Some(Datum::Function(hook, None)) =
-            self.class_member(self.instances[id].class, "__getattr__")
-        else {
-            return Some(None);
+            self.read_descriptor(frame, member, Some(id), class)
+                .map(Some)
+        } else {
+            Some(None)
         };
+        if matches!(value, Some(Some(_)))
+            || value.is_none() && self.raised != Some(ProvenException::AttributeError)
+        {
+            return value;
+        }
+        let Some(Datum::Function(hook, None)) = self.class_member(class, "__getattr__") else {
+            return value;
+        };
+        if value.is_none() {
+            self.recover_attribute_error()?;
+        }
         self.selected = true;
         self.call(
             frame,
@@ -3277,6 +3325,15 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             Vec::new(),
         )
         .map(Some)
+    }
+
+    fn recover_attribute_error(&mut self) -> Option<()> {
+        self.raised = None;
+        // A subsequent import could rerun a failed initializer.
+        (!self
+            .modules
+            .contains(&ModuleState::Failed(ProvenException::AttributeError)))
+        .then_some(())
     }
 
     fn mro(&mut self, mut class: Type) -> Option<Datum> {
@@ -3420,7 +3477,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
 
     fn external_text(&mut self) -> Option<Datum> {
         if matches!(self.input_choice, InputChoice::Missing) {
-            self.raised = true;
+            self.raised = Some(ProvenException::Other);
             None
         } else {
             Some(Datum::InputText)
@@ -3445,7 +3502,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             .filter(|index| (1..=8).contains(index))?;
         self.argv_max = self.argv_max.max(index);
         if self.argv_limit.is_some_and(|limit| index > limit) {
-            self.raised = true;
+            self.raised = Some(ProvenException::Other);
             return None;
         }
         if *self.argv_selector.get_or_insert(index) == index {
@@ -3734,7 +3791,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                         // A bounded registration call reached ordinary attribute
                         // lookup on its actual receiver. A missing member ends
                         // this initializer before its decorated name is bound.
-                        self.raised = true;
+                        self.raised = Some(ProvenException::Other);
                     }
                     value
                 }
@@ -3767,7 +3824,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                             .subclass_receiver(frame)
                             .is_some_and(|(_, actual)| actual == class)
                     {
-                        self.raised = true;
+                        self.raised = Some(ProvenException::Other);
                     }
                     let value = match value? {
                         Datum::StaticFunction(function) => Datum::Function(function, None),
@@ -3814,7 +3871,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                             }
                         }
                         if value.is_none() && self.steps <= self.step_limit {
-                            self.raised = true;
+                            self.raised = Some(ProvenException::Other);
                         }
                         value.map(|value| match value {
                             Datum::Function(id, receiver) => Datum::ReflectedFunction(id, receiver),
@@ -3826,7 +3883,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                         self.selected = true;
                         let Some(slot) = self.local_namespaces.get(&local)?.get(name.as_ref())
                         else {
-                            self.raised = true;
+                            self.raised = Some(ProvenException::Other);
                             return None;
                         };
                         self.read.insert(slot.binding);
@@ -3841,7 +3898,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                         self.selected = true;
                         let value = self.instances[id].fields.get(name.as_ref()).cloned();
                         if value.is_none() {
-                            self.raised = true;
+                            self.raised = Some(ProvenException::Other);
                         }
                         value.map(|value| match value {
                             Datum::Function(function, receiver) => {
@@ -3864,7 +3921,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                             }
                             self.self_module_lookup = Some(module);
                             if self.absent_module_alias {
-                                self.raised = true;
+                                self.raised = Some(ProvenException::Other);
                                 return None;
                             }
                             return Some(Datum::Module(module));
@@ -3916,7 +3973,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                             return None;
                         };
                         if !source_function
-                            || self.raised
+                            || self.raised.is_some()
                             || self.steps > self.step_limit
                             || !matches!(
                                 self.graph.lexical_binding(scope, name, argument.at, false),
@@ -4012,7 +4069,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                         .is_none()
                     {
                         // CPython rejects the argument list before the body runs.
-                        self.raised = true;
+                        self.raised = Some(ProvenException::Other);
                         return None;
                     }
                 }
@@ -4382,7 +4439,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                 InputChoice::Present(Some(text)) => Key::Text(text.clone()),
                 InputChoice::Present(None) => {
                     if default.is_none() {
-                        self.raised = true;
+                        self.raised = Some(ProvenException::Other);
                     }
                     return default;
                 }
@@ -4404,7 +4461,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             }
         }
         if value.is_none() && default.is_none() {
-            self.raised = true;
+            self.raised = Some(ProvenException::Other);
         }
         value
             .map(|value| match value {
@@ -4527,8 +4584,9 @@ fn builtin(name: &str) -> Option<Datum> {
         "issubclass" => Datum::Builtin(Builtin::IsSubclass),
         "list" => Datum::Builtin(Builtin::List),
         "len" => Datum::Builtin(Builtin::Len),
+        "AttributeError" => Datum::ExceptionType(ProvenException::AttributeError),
         "ValueError" | "RuntimeError" | "NotImplementedError" | "StopIteration" => {
-            Datum::ExceptionType
+            Datum::ExceptionType(ProvenException::Other)
         }
         _ => return None,
     })

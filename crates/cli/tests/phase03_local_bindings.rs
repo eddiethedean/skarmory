@@ -180,6 +180,65 @@ fn unknown_reflection_keeps_coverage_incomplete() {
 }
 
 #[test]
+fn filtered_directory_loops_preserve_the_final_python_binding() {
+    let source = r#"
+class Target:
+    def a(self): return 'a'
+    def z(self): return 'z'
+
+target = Target()
+for name in dir(target):
+    if name.startswith('a'):
+        getattr(target, name)()
+"#;
+    for (stop, expected_unused) in [("", vec![]), ("        break\n", vec!["app.Target.z"])] {
+        let source = format!("{source}{stop}getattr(target, name)()\n");
+        let (code, report) = scan_with_options(&[("app.py", &source)], &["--no-grep-verify"]);
+        assert_eq!(code, 0, "{report}");
+        let unused: Vec<_> = findings(&report, "unused_functions")
+            .iter()
+            .map(|row| row["full_name"].as_str().unwrap())
+            .collect();
+        assert_eq!(unused, expected_unused, "{report}");
+    }
+
+    let dunder_last = source
+        .replace("def a(", "def A(")
+        .replace("def z(", "def Z(")
+        .replace("startswith('a')", "startswith('A')")
+        + "getattr(target, name)()\n";
+    assert_incomplete(&[("app.py", &dunder_last)], "unresolved_call", "app.py");
+}
+
+#[test]
+fn runtime_attribute_misses_keep_possible_fallback_calls() {
+    let source = r#"
+class Target:
+    def run(self): return 'selected'
+
+def helper(): return 'fallback'
+def fallback(): return helper()
+getattr(Target(), input(), fallback)()
+"#;
+    let (code, report) = scan_with_options(&[("app.py", source)], &["--no-grep-verify"]);
+    assert_eq!(code, 2, "{report}");
+    let symbols = findings(&report["dead_code_evidence"], "symbols");
+    for (target, kind) in [
+        ("app.Target.run", "finite_dispatch_call"),
+        ("app.fallback", "finite_dispatch_call"),
+        ("app.helper", "closed_registry_call"),
+    ] {
+        assert!(
+            symbols.iter().any(|row| row["qualified_name"] == target
+                && findings(row, "evidence")
+                    .contains(&serde_json::json!({"kind": kind, "certainty": "possible"}))),
+            "{report}"
+        );
+    }
+    assert!(findings(&report, "unused_functions").is_empty(), "{report}");
+}
+
+#[test]
 fn external_playlist_callbacks_require_a_live_source_caller() {
     let source = "from m3u8 import load\n\
                   def decode(uri): return uri, ''\n\
@@ -400,6 +459,44 @@ fn named_decorators_retain_only_the_callbacks_written_into_their_registry() {
 }
 
 #[test]
+fn nested_callback_publication_follows_only_live_container_references() {
+    let source = r#"
+class Target:
+    def _callback(self): return unmodeled_callback_body()
+    def publish(self, queue): queue.append(self._callback)
+
+registry = {'callbacks': []}
+registry['cycle'] = registry
+getattr(Target(), 'publish')(registry['callbacks'])
+"#;
+    for (after, published) in [("", true), ("registry['callbacks'] = []\n", false)] {
+        let source = format!("{source}{after}");
+        let (code, report) = scan_with_options(&[("app.py", &source)], &["--no-grep-verify"]);
+        assert_eq!(code, 0, "{report}");
+        let original = findings(&report["dead_code_evidence"], "symbols")
+            .iter()
+            .find(|row| row["qualified_name"] == "app.Target._callback");
+        if published {
+            assert_eq!(
+                findings(original.unwrap(), "evidence"),
+                [
+                    serde_json::json!({"kind": "callback_registry_declaration", "certainty": "certain"})
+                ],
+                "{report}"
+            );
+        } else {
+            assert!(original.is_none(), "{report}");
+            assert!(
+                findings(&report, "unused_functions")
+                    .iter()
+                    .any(|row| { row["full_name"] == "app.Target._callback" }),
+                "{report}"
+            );
+        }
+    }
+}
+
+#[test]
 fn imported_class_registry_writes_follow_module_initialization_order() {
     let app = "class Renderer:\n\
                \x20   modes = {'active': 'draw'}\n\
@@ -476,6 +573,87 @@ fn bounded_attribute_hook_runs_only_for_missing_members() {
             "{report}"
         );
     }
+}
+
+#[test]
+fn reflective_lookup_handles_only_attribute_errors_from_a_proxy() {
+    let source = r#"
+class Target:
+    def present(self): return 'present'
+    @property
+    def broken(self): raise ValueError()
+
+class Proxy:
+    def __init__(self): self.target = Target()
+    def __getattr__(self, name): return getattr(self.target, name)
+
+def fallback(): return 'fallback'
+"#;
+    for (entry, target, kind) in [
+        (
+            "getattr(Proxy(), 'missing', fallback)()\n",
+            "app.fallback",
+            "finite_dispatch_call",
+        ),
+        (
+            "if hasattr(Proxy(), 'missing'):\n    pass\nelse:\n    fallback()\n",
+            "app.fallback",
+            "closed_registry_call",
+        ),
+        (
+            "getattr(Proxy(), 'present', fallback)()\n",
+            "app.Target.present",
+            "finite_dispatch_call",
+        ),
+        (
+            "getattr(Proxy(), 'broken', fallback)()\n",
+            "app.Target.broken",
+            "closed_registry_call",
+        ),
+    ] {
+        let source = format!("{source}{entry}");
+        let (code, report) = scan_with_options(&[("app.py", &source)], &["--no-grep-verify"]);
+        assert_eq!(code, 0, "{entry}: {report}");
+        let symbols = findings(&report["dead_code_evidence"], "symbols");
+        assert!(
+            symbols.iter().any(|row| row["qualified_name"] == target
+                && findings(row, "evidence")
+                    .contains(&serde_json::json!({"kind": kind, "certainty": "certain"}))),
+            "{entry}: {report}"
+        );
+        assert_eq!(
+            symbols
+                .iter()
+                .any(|row| row["qualified_name"] == "app.fallback"
+                    && findings(row, "evidence")
+                        .iter()
+                        .any(|event| event["kind"] == "closed_registry_call"
+                            || event["kind"] == "finite_dispatch_call")),
+            target == "app.fallback",
+            "{entry}: {report}"
+        );
+    }
+
+    let descriptor_miss = source
+        .replace("raise ValueError()", "raise AttributeError('broken')")
+        .replace(
+            "class Proxy:",
+            "    def __getattr__(self, name): return recovered\n\nclass Proxy:",
+        )
+        + "def recovered(): return 'recovered'\ngetattr(Proxy(), 'broken', fallback)()\n";
+    let (code, report) = scan_with_options(&[("app.py", &descriptor_miss)], &["--no-grep-verify"]);
+    assert_eq!(code, 0, "{report}");
+    assert!(
+        findings(&report["dead_code_evidence"], "symbols")
+            .iter()
+            .any(|row| {
+                row["qualified_name"] == "app.recovered"
+                    && findings(row, "evidence").contains(&serde_json::json!({
+                        "kind": "finite_dispatch_call", "certainty": "certain",
+                    }))
+            }),
+        "{report}"
+    );
 }
 
 #[test]
