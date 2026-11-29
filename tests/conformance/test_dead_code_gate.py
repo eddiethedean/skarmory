@@ -614,6 +614,15 @@ port = ""
         results = [*engine["results"], dict(engine["results"][0], case_id="outside")]
         self.assert_blocked([sdk, dict(engine, results=results)], "unexpected case outside")
 
+    def test_unported_variant_blocks_release_without_requiring_a_ledger(self):
+        self.write_inventory()
+        self.inventory.write_text(self.inventory.read_text().replace(
+            'port = "crates/analysis_core/tests/resolve.rs"', 'port = ""',
+        ))
+        report = self.assert_blocked([self.receipt("python-sdk")], "Skarmory port is not mapped")
+        self.assertEqual(report["counts"], {"passed": 1, "blocked": 1})
+        self.assertEqual(report["errors"], [])
+
     def test_ledger_identity_and_runner_errors_block_release(self):
         self.write_inventory()
         sdk = self.receipt("python-sdk")

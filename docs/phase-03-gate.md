@@ -1,12 +1,12 @@
 # Phase 0.3 release gate
 
 The [release workflow](../.github/workflows/release.yml) requires the
-dead-code gate for versions 0.3.0 and later. The [initial inventory](../tests/conformance/phase03-inventory.toml)
-is a reviewed subset of the pinned Skylos 5.7.0 suite. The complete case audit,
-reference runs, and Skarmory ports remain release requirements. The reviewed
-inventory assigns 1,816 cases to Phase 0.3 and defers 42 to later language
-milestones. The reported release decision requires receipts from the same
-candidate and a complete inventory.
+dead-code gate for versions 0.3.0 and later. The [reviewed inventory](../tests/conformance/phase03-inventory.toml)
+records Phase 0.3 requirements and later language dispositions from Skylos
+5.7.0. The [inventory audit](phase-03-inventory-audit.md) records the frozen
+census, reference outcomes, and outstanding review. Publication requires a
+complete inventory and passing receipts for every required case variant from
+the same candidate.
 [Phase 0.3 acceptance criteria](phase-03.md#required-upstream-test-gate) ·
 [Recorded seed reference outcomes](phase-03-reference.md)
 
@@ -522,6 +522,10 @@ required languages. Each variant identifies
 its platform, backend, test layer, environment, and candidate artifact role.
 Keep `inventory_complete = false` until the entire pinned suite has been
 audited and every required case and variant is represented.
+
+Unported cases block release at the case level. A variant requires a candidate
+ledger as soon as it has a mapped case. This lets the preview verify existing
+ports while the inventory records newly discovered runtimes and consumers.
 
 The checker uses evidence from the release workflow's own candidate jobs.
 Each JSON receipt covers one variant and identifies the pinned Skylos

@@ -683,7 +683,8 @@ def evaluate(
         variant = variants[variant_id]
         variant_errors = []
         if counts[variant_id] == 0:
-            variant_errors.append(f"{variant_id}: missing ledger")
+            if any(case["port"].strip() for case in cases.values()):
+                variant_errors.append(f"{variant_id}: missing ledger")
             results = {}
         elif counts[variant_id] > 1:
             variant_errors.append(f"{variant_id}: duplicate ledgers")
