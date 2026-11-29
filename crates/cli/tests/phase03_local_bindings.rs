@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::Path;
 use std::process::Command;
 
 use serde_json::Value;
@@ -8,14 +9,23 @@ fn scan(files: &[(&str, &str)]) -> (i32, Value) {
 }
 
 fn scan_with_options(files: &[(&str, &str)], options: &[&str]) -> (i32, Value) {
+    let root = fixture(files);
+    scan_project(root.path(), options)
+}
+
+fn fixture(files: &[(&str, &str)]) -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     for (path, source) in files {
         let path = root.path().join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, source).unwrap();
     }
+    root
+}
+
+fn scan_project(root: &Path, options: &[&str]) -> (i32, Value) {
     let output = Command::new(env!("CARGO_BIN_EXE_skarmory"))
-        .current_dir(root.path())
+        .current_dir(root)
         .env_remove("SKYLOS_CONFIG_FILE")
         .env_remove("SKYLOS_POLICY_BASE")
         .env_remove("SKYLOS_SYNCED_POLICY_FILE")
@@ -414,9 +424,69 @@ fn finite_dictionary_keys_preserve_aliases_and_copy_order() {
 }
 
 #[test]
+fn finite_dictionary_keys_follow_registry_reads_and_capture_tuple_elements() {
+    let project = fixture(&[
+        (
+            "handlers.py",
+            "def selected(): return 1\ndef overwritten(): return 2\n",
+        ),
+        (
+            "app.py",
+            "from handlers import selected, overwritten\n\
+             def run():\n\
+             \x20   names = {'route': 'original'}\n\
+             \x20   kind = 'original'\n\
+             \x20   key = (kind, True)\n\
+             \x20   registry = {}\n\
+             \x20   registry[(names['route'], 1)] = overwritten\n\
+             \x20   kind = 'rebound'\n\
+             \x20   registry[key] = selected\n\
+             \x20   return registry[(names.get('route'), True)]()\n\
+             run()\n",
+        ),
+    ]);
+    let (code, report) = scan_project(project.path(), &["--no-grep-verify", "--workers", "1"]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    let unused = findings(&report, "unused_functions");
+    assert_eq!(unused.len(), 1, "{report}");
+    assert_eq!(unused[0]["full_name"], "handlers.overwritten", "{report}");
+    assert!(
+        findings(&report["dead_code_evidence"], "symbols")
+            .iter()
+            .any(|row| row["qualified_name"] == "handlers.selected"
+                && row["file"] == "handlers.py"
+                && row["line"] == 1
+                && findings(row, "evidence").iter().any(|event| {
+                    event["kind"] == "direct_call" && event["certainty"] == "certain"
+                })),
+        "{report}"
+    );
+    let cache = tempfile::tempdir().unwrap();
+    for (workers, hits) in [("1", 0), ("4", 2)] {
+        let (code, mut cached) = scan_project(
+            project.path(),
+            &[
+                "--no-grep-verify",
+                "--workers",
+                workers,
+                "--cache-dir",
+                cache.path().to_str().unwrap(),
+            ],
+        );
+        assert_eq!(code, 0, "{cached}");
+        let stats = cached.as_object_mut().unwrap().remove("cache").unwrap();
+        assert_eq!(stats["hits"], hits);
+        assert_eq!(stats["misses"], 2 - hits);
+        assert_eq!(cached, report);
+    }
+}
+
+#[test]
 fn computed_writes_abstain_for_unknown_keys_and_escaping_tables() {
     for source in [
         "def run(key):\n    table = {}\n    table[key] = 1\n    return 1\nrun(input())\n",
+        "def run(key):\n    table = {}\n    table[(key,)] = 1\n    return 1\nrun(input())\n",
         "def run():\n    table = {}\n    key = 'item'\n    table[key] = 1\n    return table\nrun()\n",
         "def run():\n    table = {}\n    key = 'item'\n    table[key] = 1\n    del table['missing']\n    return table[key]\nrun()\n",
     ] {
@@ -426,6 +496,20 @@ fn computed_writes_abstain_for_unknown_keys_and_escaping_tables() {
             "app.py",
         );
     }
+}
+
+#[test]
+fn shared_tuple_keys_abstain_when_expansion_exceeds_the_local_proof_budget() {
+    let mut source = String::from("def run():\n    table = {}\n    key = (0,)\n");
+    for _ in 0..4 {
+        source.push_str("    key = (key, key, key, key, key, key, key, key)\n");
+    }
+    source.push_str("    table[key] = 1\n    return table[key]\nrun()\n");
+    assert_incomplete(
+        &[("app.py", &source)],
+        "unresolved_attribute_write",
+        "app.py",
+    );
 }
 
 #[test]

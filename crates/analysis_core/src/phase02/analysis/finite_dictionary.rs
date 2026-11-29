@@ -1,6 +1,7 @@
 //! Prove ordered reads and writes on fresh dictionaries confined to a function.
 
 use super::*;
+use std::rc::Rc;
 
 const MAX_STEPS: usize = 4_096;
 const MAX_ITEMS: usize = 256;
@@ -13,7 +14,7 @@ enum Key<'a> {
     None,
     Integer(i64),
     Text(&'a str),
-    Tuple(Vec<Key<'a>>),
+    Tuple(Rc<[Key<'a>]>),
 }
 
 #[derive(Clone, Copy)]
@@ -43,6 +44,7 @@ struct ProofBuilder<'graph, 'a> {
     scope: ScopeId,
     names: BTreeMap<&'a str, LocalValue<'a>>,
     tables: Vec<BTreeMap<Key<'a>, Datum<'a>>>,
+    tuple_keys: BTreeMap<usize, Rc<[Key<'a>]>>,
     proof: DictionaryProof<'a>,
     steps: usize,
     call_depth: usize,
@@ -99,6 +101,7 @@ impl<'a> ProofBuilder<'_, 'a> {
             scope,
             names: BTreeMap::new(),
             tables: Vec::new(),
+            tuple_keys: BTreeMap::new(),
             proof: DictionaryProof::default(),
             steps: MAX_STEPS - remaining,
             call_depth: 0,
@@ -205,7 +208,7 @@ impl<'a> ProofBuilder<'_, 'a> {
             return None;
         };
         let key = match computed_key {
-            Some(key) => self.key(key, 0)?,
+            Some(key) => self.key(key, at)?,
             None => Key::Text(literal_key?),
         };
         let entries = &mut self.tables[table];
@@ -221,33 +224,36 @@ impl<'a> ProofBuilder<'_, 'a> {
         Some(())
     }
 
-    fn key(&mut self, expression: &'a Expression, depth: usize) -> Option<Key<'a>> {
-        self.charge(1)?;
+    fn key(&mut self, expression: &'a Expression, at: Location) -> Option<Key<'a>> {
+        Some(match self.expression(expression, at, false)? {
+            Datum::None => Key::None,
+            Datum::Leaf(_, initializer, _) => match &initializer.kind {
+                ExpressionKind::Text(text) if text.len() <= MAX_KEY_TEXT_BYTES => Key::Text(text),
+                ExpressionKind::Scalar(Some(value)) => Key::Integer(*value),
+                ExpressionKind::Bool(value) => Key::Integer(i64::from(*value)),
+                ExpressionKind::Sequence { list: false, .. } => {
+                    let key = Key::Tuple(self.tuple_keys.get(&expression_id(initializer))?.clone());
+                    self.charge_key(&key, 0)?;
+                    key
+                }
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+
+    fn charge_key(&mut self, key: &Key<'a>, depth: usize) -> Option<()> {
         if depth >= MAX_KEY_DEPTH {
             return None;
         }
-        // A leaf retains its initializer rather than resolving an alias again
-        // after a later rebinding.
-        let expression = if let ExpressionKind::Name(name) = &expression.kind {
-            match self.read_name(name, expression)? {
-                Datum::Leaf(_, initializer, _) => initializer,
-                Datum::None => return Some(Key::None),
-                _ => return None,
+        self.charge(1)?;
+        // Shared tuples can expand during comparison, so charge every occurrence.
+        if let Key::Tuple(items) = key {
+            for item in items.iter() {
+                self.charge_key(item, depth + 1)?;
             }
-        } else {
-            expression
-        };
-        match &expression.kind {
-            ExpressionKind::Text(text) if text.len() <= MAX_KEY_TEXT_BYTES => Some(Key::Text(text)),
-            ExpressionKind::Scalar(Some(value)) => Some(Key::Integer(*value)),
-            ExpressionKind::Bool(value) => Some(Key::Integer(i64::from(*value))),
-            ExpressionKind::None => Some(Key::None),
-            ExpressionKind::Sequence { items, list: false } if items.len() <= MAX_ITEMS => {
-                let keys = items.iter().map(|item| self.key(item, depth + 1));
-                Some(Key::Tuple(keys.collect::<Option<_>>()?))
-            }
-            _ => None,
         }
+        Some(())
     }
 
     fn expression(
@@ -266,6 +272,15 @@ impl<'a> ProofBuilder<'_, 'a> {
                 Some(Datum::Leaf(self.scope, expression, at))
             }
             ExpressionKind::None => Some(Datum::None),
+            ExpressionKind::Sequence { items, list: false } if items.len() <= MAX_ITEMS => {
+                let keys = items
+                    .iter()
+                    .map(|item| self.key(item, at))
+                    .collect::<Option<Vec<_>>>()?;
+                self.tuple_keys
+                    .insert(expression_id(expression), keys.into());
+                Some(Datum::Leaf(self.scope, expression, at))
+            }
             ExpressionKind::Dictionary(items) => {
                 let (pairs, []) = items.as_chunks::<2>() else {
                     return None;
@@ -275,7 +290,7 @@ impl<'a> ProofBuilder<'_, 'a> {
                 }
                 let mut entries = BTreeMap::new();
                 for [key, value] in pairs {
-                    entries.insert(self.key(key, 0)?, self.expression(value, at, false)?);
+                    entries.insert(self.key(key, at)?, self.expression(value, at, false)?);
                 }
                 Some(self.table(entries))
             }
@@ -283,7 +298,7 @@ impl<'a> ProofBuilder<'_, 'a> {
                 let Datum::Table(table) = self.expression(value, at, false)? else {
                     return None;
                 };
-                let key = self.key(index, 0)?;
+                let key = self.key(index, at)?;
                 let result = *self.tables[table].get(&key)?;
                 self.proof
                     .reads
@@ -305,7 +320,7 @@ impl<'a> ProofBuilder<'_, 'a> {
                             self.table(self.tables[table].clone())
                         }
                         ("get", [key]) => {
-                            let key = self.key(key, 0)?;
+                            let key = self.key(key, at)?;
                             self.tables[table].get(&key).copied().unwrap_or(Datum::None)
                         }
                         _ => return None,

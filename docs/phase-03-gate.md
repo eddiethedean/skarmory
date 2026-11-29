@@ -243,6 +243,11 @@ alias uses the current table, and that importing a package alone leaves its
 submodules unattached. The installed SDK ports compare uncached results with
 cold single-worker and warm multi-worker scans.
 
+The native CLI also checks computed mutations on local dictionaries. Keys can
+come from a bounded lookup in another local dictionary or from a tuple whose
+elements keep the values they had at construction. Unresolved keys and shared
+tuples whose expanded keys exceed the proof budget leave coverage incomplete.
+
 The engine ports follow a known raise through source calls and failed
 imports, and preserve handler evidence from independent module initializers.
 The budget port checks the native proof with the pinned cap and an uncapped
