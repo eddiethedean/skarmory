@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import phase03_mixed_registry as mixed_registry
+import phase03_registry_dispatch_review as registry_dispatch
 
 APPROVAL = "approved for Phase 0.3 issue #41"
 TRACKING_ISSUE = "https://github.com/eddiethedean/skarmory/issues/41"
@@ -60,6 +61,8 @@ def contract(case_id):
     """Return the exact layer, source, frozen assertions, and replacement assertions."""
     if case_id in mixed_registry.CASES:
         return mixed_registry.contract(case_id)
+    if case_id in registry_dispatch.CASES:
+        return "sdk", registry_dispatch.SOURCE, registry_dispatch.FROZEN, registry_dispatch.ASSERTIONS
     if case_id == FASTAPI_CASE:
         return (
             "engine", FASTAPI_SOURCE,
@@ -76,6 +79,8 @@ def contract(case_id):
 def original_prerequisites(case_id):
     if case_id in mixed_registry.CASES:
         return mixed_registry.PREREQUISITES
+    if case_id in registry_dispatch.CASES:
+        return registry_dispatch.PREREQUISITES
     if case_id == FASTAPI_CASE:
         return [
             "Original generated wrapper chain", "Reference abstract analysis-step limit",
@@ -122,6 +127,12 @@ def _replacement_evidence(case_id, result):
             return []
         return fastapi_assertions(replacement, result.get("native_test"))
     _, _, frozen, _ = details
+    if case_id in registry_dispatch.CASES:
+        if (result.get("original_candidate_status") != "failed"
+            or result.get("candidate_failed_assertion") != frozen[-1]
+            or result.get("original_candidate_assertions") != frozen[:-1]):
+            return []
+        return registry_dispatch.assertions(case_id, replacement)
     if case_id == IMPORT_CASE:
         if (
             result.get("original_candidate_status") != "failed"
@@ -251,6 +262,8 @@ def fastapi_assertions(observed, native_test):
 def sdk_observations(case_id, path, options, original, scan, python):
     """Measure the original scan and the controls on the same installed SDK."""
     path = Path(path).resolve()
+    if case_id in registry_dispatch.CASES:
+        return registry_dispatch.observe(case_id, path, options, original, scan, python)
     if case_id == IMPORT_CASE:
         source = "app.py"
         fixture = IMPORT_FIXTURE

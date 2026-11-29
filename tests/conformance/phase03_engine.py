@@ -18,7 +18,7 @@ from unittest.mock import patch
 from phase03_wildcards import SOURCE as WILDCARD_SOURCE
 from phase03_dispatch_engine import (
     ENGINE_CASES as DISPATCH_ENGINE_CASES, ENGINE_PROOF as DISPATCH_ENGINE_PROOF,
-    ENGINE_TEST as DISPATCH_ENGINE_TEST, FINITE_SOURCE as DISPATCH_SOURCE, replay_dispatch_engine,
+    ENGINE_TEST as DISPATCH_ENGINE_TEST, replay_dispatch_engine,
 )
 from phase03_registry import (
     ENGINE_CASES as REGISTRY_CASES, ENGINE_PROOF as REGISTRY_PROOF,
@@ -1059,7 +1059,7 @@ def engine_case(args, key, case, env, trace=None):
         prerequisites, test = [inputs, TYPE_PROOF], REGISTRY_TEST
     elif key in DISPATCH_ENGINE_CASES:
         _, _, assertions = DISPATCH_ENGINE_CASES[key]
-        source_file, prerequisites, test = DISPATCH_SOURCE, [DISPATCH_ENGINE_PROOF], DISPATCH_ENGINE_TEST
+        source_file, prerequisites, test = key.split("::", 1)[0], [DISPATCH_ENGINE_PROOF], DISPATCH_ENGINE_TEST
     elif key in EXCEPTION_CONTROLS:
         source_file, _, test, assertions, prerequisites = EXCEPTION_CONTROLS[key]
     else:

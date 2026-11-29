@@ -4947,6 +4947,7 @@ impl<'a> Graph<'a> {
                     | ExpressionKind::Addition(_)
                     | ExpressionKind::Divide(_)
                     | ExpressionKind::RegistryProduct(_)
+                    | ExpressionKind::BitwiseUnion(_)
                     | ExpressionKind::Operands(_)
             )
         {
@@ -5999,9 +6000,9 @@ impl<'a> Graph<'a> {
             ExpressionKind::Scalar(_) | ExpressionKind::None => Value::Scalar,
             ExpressionKind::ConstantLambda => Value::ConstantFunction,
             ExpressionKind::NullaryConstantLambda => Value::NullaryConstantFunction,
-            ExpressionKind::IdentityLambda | ExpressionKind::VariadicIdentityFactoryLambda => {
-                Value::Unknown
-            }
+            ExpressionKind::IdentityLambda
+            | ExpressionKind::SecondArgumentIdentityLambda
+            | ExpressionKind::VariadicIdentityFactoryLambda => Value::Unknown,
             ExpressionKind::IdentityDefaultLambda(default) => Value::IdentityDefaultFunction(
                 Box::new(self.identity(scope, default, default.at, depth + 1)),
             ),
@@ -6031,6 +6032,7 @@ impl<'a> Graph<'a> {
             ExpressionKind::Addition(operands)
             | ExpressionKind::Divide(operands)
             | ExpressionKind::RegistryProduct(operands)
+            | ExpressionKind::BitwiseUnion(operands)
             | ExpressionKind::Operands(operands) => {
                 if self.has_namespace_reads(scope)
                     && operands
@@ -8646,6 +8648,7 @@ impl<'a> Graph<'a> {
             | ExpressionKind::Addition(values)
             | ExpressionKind::Divide(values)
             | ExpressionKind::RegistryProduct(values)
+            | ExpressionKind::BitwiseUnion(values)
             | ExpressionKind::Operands(values) => {
                 for item in values {
                     self.walk(scope, item, before);
@@ -8784,6 +8787,7 @@ impl<'a> Graph<'a> {
             ExpressionKind::ConstantLambda
             | ExpressionKind::NullaryConstantLambda
             | ExpressionKind::IdentityLambda
+            | ExpressionKind::SecondArgumentIdentityLambda
             | ExpressionKind::VariadicIdentityFactoryLambda
             | ExpressionKind::IdentityDecoratorLambda
             | ExpressionKind::DeferredLambda(_)
@@ -9866,6 +9870,7 @@ impl<'a> Graph<'a> {
             ExpressionKind::Addition(values)
             | ExpressionKind::Divide(values)
             | ExpressionKind::RegistryProduct(values)
+            | ExpressionKind::BitwiseUnion(values)
             | ExpressionKind::Operands(values)
             | ExpressionKind::Sequence { items: values, .. } => {
                 for reference in values {
@@ -10350,6 +10355,7 @@ impl<'a> Graph<'a> {
                             || self.modeled_aliased_method_store(scope, statement)
                             || self.defer_constructor_hook_store(scope, statement)
                             || self.source_registry_member_store(scope, statement)
+                            || self.record_stdlib_module_publication(scope, statement)
                             || self.source_instance_replacement_store(scope, statement));
                     let form_field_write =
                         self.phase03 && self.modeled_django_instance_field_write(scope, statement);
@@ -15060,6 +15066,7 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
             | ExpressionKind::Addition(values)
             | ExpressionKind::Divide(values)
             | ExpressionKind::RegistryProduct(values)
+            | ExpressionKind::BitwiseUnion(values)
             | ExpressionKind::Operands(values) => expressions.extend(values),
             ExpressionKind::Comprehension {
                 iterators,
@@ -15099,6 +15106,7 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
             | ExpressionKind::LiteralTextSet(_)
             | ExpressionKind::DeferredCallbackLambda
             | ExpressionKind::IdentityLambda
+            | ExpressionKind::SecondArgumentIdentityLambda
             | ExpressionKind::VariadicIdentityFactoryLambda
             | ExpressionKind::EmptyListComprehension
             | ExpressionKind::IdentityDecoratorLambda => {}

@@ -313,8 +313,10 @@ pending review.
 Two frozen class-registry variants expect `render_a` and `render_b` to be
 reported unused after `Formatter.MODES.update({})` or after assigning the
 table to an otherwise unused alias. The original fixture still invokes those
-methods for inputs `a` and `b` and prints `4` and `6`, respectively. Both
-variants remain required pending review of their expected findings.
+methods for inputs `a` and `b` and prints `4` and `6`, respectively. Their
+reviewed replacements preserve the frozen assertion outcomes and require the
+exact native caller edges, isolated key controls, unchanged cache and worker
+results, and runtime output from the original fixture.
 
 ### Closure safety audit
 

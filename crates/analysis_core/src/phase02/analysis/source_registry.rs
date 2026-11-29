@@ -37,6 +37,59 @@ struct InstalledWriter<'a> {
 }
 
 impl<'a> Graph<'a> {
+    pub(super) fn record_stdlib_module_publication(
+        &mut self,
+        scope: ScopeId,
+        statement: &Statement,
+    ) -> bool {
+        let StatementKind::WriteAttribute {
+            receiver,
+            member,
+            value: Some(value),
+        } = &statement.kind
+        else {
+            return false;
+        };
+        let access = (scope, statement.at);
+        if !self.full_phase03_sources
+            || member.starts_with('_')
+            || !self.discovery.is_some_and(|project| {
+                ["json", "_json", "re", "enum", "codecs"]
+                    .iter()
+                    .all(|module| project.top_level_module_absent(module))
+            })
+            || self.imported_module_write("json", access).is_some()
+            || self
+                .module_member_write("json", "__class__", access)
+                .is_some()
+            || !matches!(self.identity_with_dormant_declarations(scope, receiver, statement.at, 0),
+                Value::Provider(provider) if provider == "json")
+        {
+            return false;
+        }
+        let Some(class) = self.plain_provider_constructor(scope, value, statement.at) else {
+            return false;
+        };
+        if !self.plain_default_provider(class, access, &BTreeSet::new()) {
+            return false;
+        }
+        self.uncertain(
+            scope,
+            statement.at,
+            "a receiver stored on an imported module can escape through that module",
+        );
+        self.namespace_exports
+            .entry(scope)
+            .or_default()
+            .push(Export {
+                scope,
+                at: statement.at,
+                kind: PUBLICATION,
+                value: Value::Instance(class),
+            });
+        true
+    }
+
     fn source_registry_writer(&self, target: SymbolId) -> Option<Writer<'a>> {
         let symbol = &self.symbols[target];
         let Binding::Definition(definition, scope) = symbol.binding else {

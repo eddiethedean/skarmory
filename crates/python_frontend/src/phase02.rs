@@ -585,6 +585,7 @@ pub enum ExpressionKind {
     ConstantLambda,
     NullaryConstantLambda,
     IdentityLambda,
+    SecondArgumentIdentityLambda,
     VariadicIdentityFactoryLambda,
     IdentityDefaultLambda(Box<Expression>),
     IdentityDecoratorLambda,
@@ -635,6 +636,7 @@ pub enum ExpressionKind {
     Addition(Vec<Expression>),
     Divide(Vec<Expression>),
     RegistryProduct(Vec<Expression>),
+    BitwiseUnion(Vec<Expression>),
     Operands(Vec<Expression>),
     RegistryDeferredLambda,
     LiteralTextSet(Vec<String>),
@@ -2766,6 +2768,19 @@ impl Lowering<'_> {
                 ExpressionKind::IdentityLambda
             }
             Expr::Lambda(node)
+                if self.4
+                    && let Some(parameters) = &node.parameters
+                    && let [first, second] = parameters.args.as_slice()
+                    && parameters.len() == 2
+                    && first.name() != second.name()
+                    && first.name().as_str() != "__debug__"
+                    && second.name().as_str() != "__debug__"
+                    && first.default.is_none() && second.default.is_none()
+                    && matches!(node.body.as_ref(), Expr::Name(name) if name.id.as_str() == second.name().as_str()) =>
+            {
+                ExpressionKind::SecondArgumentIdentityLambda
+            }
+            Expr::Lambda(node)
                 if matches!(node.body.as_ref(), Expr::NoneLiteral(_))
                     && node.parameters.as_ref().is_none_or(|parameters| parameters.is_empty()) =>
             {
@@ -2924,6 +2939,9 @@ impl Lowering<'_> {
             }
             Expr::BinOp(node) if self.4 && node.op == Operator::Mult => {
                 ExpressionKind::RegistryProduct(vec![lower(&node.left)?, lower(&node.right)?])
+            }
+            Expr::BinOp(node) if self.4 && node.op == Operator::BitOr => {
+                ExpressionKind::BitwiseUnion(vec![lower(&node.left)?, lower(&node.right)?])
             }
             Expr::BinOp(node) => {
                 ExpressionKind::Operands(vec![lower(&node.left)?, lower(&node.right)?])

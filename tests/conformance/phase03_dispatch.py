@@ -9,6 +9,7 @@ REFLECTION_SOURCE = "test/test_getattr_reachability.py"
 FINITE_SOURCE = "test/test_finite_dispatch.py"
 DYNAMIC_SOURCE = "test/test_dead_code_dynamic_dispatch.py"
 PATTERNS_SOURCE = "test/test_dynamic_patterns.py"
+REGISTRATION_SOURCE = "test/test_dead_code_registration_precision.py"
 DISPATCH_PROOF = "native-bounded-dispatch-and-cache"
 FINITE_FIXTURES = "Generated source or original tracked benchmarks/dead_code/fixtures/finite_globals_dispatch and finite_method_registry, including original mutations, switches, and completeness check."
 PROTOCOL_EDGE = ("external_protocol", "possible")
@@ -31,6 +32,12 @@ NAMED_REGISTRATIONS = {
     "TestLocalRegistrationDecorators::test_decorator_factory_registration_marks_function_used": (
         {"mod.resolves", "mod.resolves.inner", "mod.resolve_string"}, "mod.resolve_string",
     ),
+}
+ENUM_MEMBERS = {
+    "test_basic_enum_members_not_flagged": {"mod.Color.RED", "mod.Color.GREEN", "mod.Color.BLUE"},
+    "test_int_enum_members_not_flagged": {"mod.Status.PENDING", "mod.Status.ACTIVE"},
+    "test_indirect_enum_inheritance": {"mod.Priority.LOW", "mod.Priority.HIGH"},
+    "test_flag_enum_members_not_flagged": {"mod.Permission.READ", "mod.Permission.WRITE", "mod.Permission.EXECUTE"},
 }
 
 
@@ -144,6 +151,38 @@ def verify_dispatch(case, target, options, report, scan):
             expected = {(None, first), (first, second), (second, first)} if live == "True" else set()
             if edges != expected:
                 raise ValueError("Playlist cycle requires the exact active root and callback edges")
+    elif source == REGISTRATION_SOURCE:
+        publication = function == "test_external_patch_requires_reachable_owner_and_module_binding"
+        callback, kind, certainty = ("app.Active.extra", "registry_publication", "possible") if publication else (
+            "app.decorated", REGISTRY_DECLARATION, "certain",
+        )
+        retained = function == "test_imported_receiver_keeps_inherited_registration_forwarding" or variant.endswith("-False]")
+        declarations = {
+            (row["qualified_name"], row["file"], row["line"])
+            for row in report["dead_code_evidence"]["symbols"]
+            if {"kind": kind, "certainty": certainty} in row["evidence"]
+        }
+        expected = {
+            (row["name"], row["file"], row["line"])
+            for row in report["definitions"].values()
+            if row["name"] == callback and row["file"] == "app.py"
+        }
+        if len(expected) != 1 or declarations != (expected if retained else set()):
+            raise ValueError("Registration evidence must identify the actual decorated declaration")
+        if any(row.get("dispatch_callers") for row in report["definitions"].values() if row["name"] == callback):
+            raise ValueError("Registration must leave the decorated callback dormant")
+    elif source == PATTERNS_SOURCE and function.startswith("TestEnumMemberDetection::"):
+        members = {
+            (row["qualified_name"], row["file"], row["line"])
+            for row in report["dead_code_evidence"]["symbols"]
+            if {"kind": "enum_member_declaration", "certainty": "certain"} in row["evidence"]
+        }
+        definitions = {
+            (row["name"], row["file"], row["line"])
+            for row in report["definitions"].values() if row["type"] == "variable" and row["file"] == "mod.py"
+        }
+        if not members <= definitions or {name for name, _, _ in members} != ENUM_MEMBERS[function.rsplit("::", 1)[1]]:
+            raise ValueError("Enumeration evidence must identify the class-owned member declarations")
     elif source == PATTERNS_SOURCE and function in NAMED_REGISTRATIONS:
         names, callback = NAMED_REGISTRATIONS[function]
         evidence = {

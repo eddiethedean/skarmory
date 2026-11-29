@@ -78,8 +78,27 @@ enum Type {
     Tuple,
     None,
     Object,
+    EnumBase(EnumKind),
     Source(SymbolId),
     Dynamic(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum EnumKind {
+    Enum,
+    IntEnum,
+    Flag,
+}
+
+impl EnumKind {
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "Enum" => Self::Enum,
+            "IntEnum" => Self::IntEnum,
+            "Flag" => Self::Flag,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -105,6 +124,7 @@ enum Datum {
     Generator,
     Opaque,
     Identity,
+    SecondArgumentIdentity,
     IdentityFactory,
     EmptyDictionaryFactory,
     BuiltinsModule,
@@ -119,13 +139,17 @@ enum Datum {
     ExceptionType,
     Type(Type),
     Module(ScopeId),
+    Namespace(Rc<BTreeMap<String, Datum>>),
     Function(usize, Option<usize>),
     ReflectedFunction(usize, Option<usize>),
+    Property(usize),
+    EnumMember(Type, i64),
     Instance(usize),
     Table(usize),
     TableValues(usize),
     Tuple(Rc<[Datum]>),
     List(Rc<[Datum]>),
+    CallbackList(usize),
     Builtin(Builtin),
     Method(Box<Datum>, String),
 }
@@ -141,6 +165,9 @@ enum Builtin {
     Getattr,
     Hasattr,
     ImportModule,
+    SimpleNamespace,
+    Setattr,
+    Property,
 }
 
 #[derive(Clone)]
@@ -162,6 +189,7 @@ struct Function<'a> {
     definition: &'a Definition,
     defaults: Vec<Datum>,
     passthrough_factory: bool,
+    attributes: BTreeMap<String, Datum>,
 }
 
 impl<'a> Function<'a> {
@@ -238,6 +266,7 @@ struct Class {
     name: Rc<str>,
     base: Type,
     members: BTreeMap<Rc<str>, Datum>,
+    enum_kind: Option<EnumKind>,
 }
 
 struct Instance {
@@ -296,6 +325,10 @@ struct Proof<'graph, 'a> {
     dynamic_classes: usize,
     instances: Vec<Instance>,
     tables: Vec<Table>,
+    callback_lists: Vec<Vec<Datum>>,
+    decorator_argument: Option<(ScopeId, usize)>,
+    registrations: BTreeSet<(ScopeId, SymbolId, usize)>,
+    iteration_values: Vec<(ScopeId, [usize; 2], Datum)>,
     steps: usize,
     step_limit: usize,
     depth: usize,
@@ -311,7 +344,10 @@ struct Proof<'graph, 'a> {
     input_choice: InputChoice,
     input_partition: Option<Vec<Rc<str>>>,
     input_consumed: bool,
-    argv_read: bool,
+    input_comparison: bool,
+    argv_selector: Option<usize>,
+    argv_max: usize,
+    argv_limit: Option<usize>,
     stdin_read: bool,
     self_module_lookup: Option<ScopeId>,
     absent_module_alias: bool,
@@ -358,7 +394,16 @@ impl<'a> Graph<'a> {
         let registry_syntax = self.scopes.iter().any(|scope| {
             scope.body.iter().any(|statement| match &statement.kind {
                 StatementKind::WriteDictionaryEntry { .. } => true,
-                StatementKind::Import(import) => import.level == 0 && import.module == "importlib",
+                StatementKind::Import(import) => {
+                    import.level == 0
+                        && (import.module == "importlib"
+                            || import.module == "enum"
+                                && import
+                                    .member
+                                    .as_deref()
+                                    .and_then(EnumKind::from_name)
+                                    .is_some())
+                }
                 StatementKind::Define(definition) => passthrough_factory(definition),
                 StatementKind::Assign {
                     value: Some(value), ..
@@ -366,7 +411,18 @@ impl<'a> Graph<'a> {
                 _ => false,
             })
         });
+        let method_registration = self.files.iter().enumerate().any(|(file, _)| {
+            self.scopes[file].body.iter().any(|statement| {
+                matches!(&statement.kind, StatementKind::Define(definition)
+                    if definition.decorators.iter().any(|decorator| matches!(decorator.kind, ExpressionKind::Member(..))))
+            })
+        }) && self.scopes.iter().any(|scope| {
+            scope.body.iter().any(|statement| matches!(&statement.kind,
+                StatementKind::Evaluate(Expression { kind: ExpressionKind::Call { function, .. }, .. })
+                    if matches!(&function.kind, ExpressionKind::Member(_, member) if member == "append")))
+        });
         if !registry_syntax
+            && !method_registration
             && !self
                 .files
                 .iter()
@@ -426,11 +482,11 @@ impl<'a> Graph<'a> {
         if !registry_syntax && initializers.is_empty() {
             return false;
         }
-        if initializers.len() > 1 && !packages.is_empty() {
-            return false;
-        }
         let independent_initializers =
             initializers.len() > 1 && !self.ordered_registry_initializers(&initializers);
+        if independent_initializers && !packages.is_empty() {
+            return false;
+        }
         let type_context = self.scopes.iter().enumerate().find_map(|(scope, facts)| {
             facts
                 .body
@@ -463,7 +519,7 @@ impl<'a> Graph<'a> {
         #[cfg(test)]
         record_execution(complete, proof.steps, limit);
         if proof.self_module_lookup.is_some() {
-            if !complete || proof.stdin_read || proof.argv_read {
+            if !complete || proof.stdin_read || proof.argv_selector.is_some() {
                 #[cfg(test)]
                 record_execution(false, proof.steps, limit);
                 return false;
@@ -473,7 +529,7 @@ impl<'a> Graph<'a> {
             if !absent.run()
                 || absent.self_module_lookup != proof.self_module_lookup
                 || absent.stdin_read
-                || absent.argv_read
+                || absent.argv_selector.is_some()
                 || !project.closed_registry_root(&packages)
             {
                 #[cfg(test)]
@@ -517,6 +573,7 @@ impl<'a> Graph<'a> {
                 limit.saturating_sub(proof.steps),
                 !independent_initializers,
                 partitions_input,
+                proof.argv_max,
             )
             && project.closed_registry_root(&packages)
         {
@@ -642,6 +699,12 @@ impl<'a> Graph<'a> {
                         {
                             self.modules.get(import.module.as_str()).copied()
                         }
+                        StatementKind::Import(import)
+                            if import.level == 1 && !import.wildcard_member =>
+                        {
+                            self.import_module(file, import)
+                                .and_then(|module| self.modules.get(module.as_str()).copied())
+                        }
                         _ => None,
                     })
                     .collect()
@@ -667,20 +730,25 @@ impl<'a> Graph<'a> {
         mut remaining: usize,
         allow_shared_mutation: bool,
         partitions_input: bool,
+        argv_max: usize,
     ) -> Option<InputDispatchProof> {
         let mut read = BTreeSet::new();
         let mut all = RegistryEdges::new();
         let mut certain = None::<RegistryEdges>;
-        for choice in keys
+        for (choice, argv_limit) in keys
             .into_iter()
             .map(|key| InputChoice::Present(Some(key)))
             .chain([InputChoice::Present(None), InputChoice::Missing])
+            .map(|choice| (choice, None))
+            .chain((1..argv_max).map(|limit| (InputChoice::Present(None), Some(limit))))
         {
-            let present = matches!(choice, InputChoice::Present(_));
+            let present = matches!(choice, InputChoice::Present(_)) && argv_limit.is_none();
             let mut proof = Proof::new(self, remaining, allow_shared_mutation, None);
             proof.input_choice = choice;
+            proof.argv_limit = argv_limit;
             if !proof.run()
                 || proof.self_module_lookup.is_some()
+                || proof.argv_max > argv_max
                 || (partitions_input && present && !proof.input_consumed)
             {
                 return None;
@@ -889,6 +957,10 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             dynamic_classes: 0,
             instances: Vec::new(),
             tables: Vec::new(),
+            callback_lists: Vec::new(),
+            decorator_argument: None,
+            registrations: BTreeSet::new(),
+            iteration_values: Vec::new(),
             steps: 0,
             step_limit,
             depth: 0,
@@ -904,7 +976,10 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             input_choice: InputChoice::Discover,
             input_partition: None,
             input_consumed: false,
-            argv_read: false,
+            input_comparison: false,
+            argv_selector: None,
+            argv_max: 0,
+            argv_limit: None,
             stdin_read: false,
             self_module_lookup: None,
             absent_module_alias: false,
@@ -921,7 +996,42 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                 self.stopped_module = true;
             }
         }
+        if !self.registrations.is_empty() {
+            self.retain_published_callbacks();
+        }
         self.steps <= self.step_limit && (self.unresolved_name.is_none() || self.uncertain_branch)
+    }
+
+    fn retain_published_callbacks(&mut self) {
+        let mut lists = BTreeSet::new();
+        for slot in self.frames[..self.graph.files.len()]
+            .iter()
+            .enumerate()
+            .filter(|(file, _)| self.modules[*file] == ModuleState::Ready)
+            .map(|(_, frame)| frame)
+            .flat_map(|frame| frame.slots.values())
+        {
+            if let Datum::CallbackList(list) = slot.value {
+                lists.insert(list);
+            }
+            if let Datum::Instance(id) = slot.value {
+                lists.extend(
+                    self.instances[id]
+                        .fields
+                        .values()
+                        .filter_map(|value| match value {
+                            Datum::CallbackList(list) => Some(*list),
+                            _ => None,
+                        }),
+                );
+            }
+        }
+        for &(scope, target, list) in &self.registrations {
+            if lists.contains(&list) {
+                self.edges
+                    .insert((scope, target, callback_registries::DECLARATION));
+            }
+        }
     }
 
     fn charge(&mut self, amount: usize) -> Option<()> {
@@ -959,6 +1069,18 @@ impl<'graph, 'a> Proof<'graph, 'a> {
     fn import(&mut self, frame: usize, import: &skarmory_python::phase02::Import) -> Option<Datum> {
         let origin = self.graph.scopes[self.frames[frame].scope].file;
         let module = match import.level {
+            0 if import.module == "enum"
+                && self.graph.discovery?.top_level_module_absent("enum") =>
+            {
+                return EnumKind::from_name(import.member.as_deref()?)
+                    .map(Type::EnumBase)
+                    .map(Datum::Type);
+            }
+            0 if import.module == "types"
+                && import.member.as_deref() == Some("SimpleNamespace") =>
+            {
+                return Some(Datum::Builtin(Builtin::SimpleNamespace));
+            }
             0 if import.module == "sys" && import.member.is_none() => {
                 return Some(Datum::SysModule);
             }
@@ -1079,15 +1201,17 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     let [name] = names.as_slice() else {
                         return None;
                     };
+                    if self.unbound_registrar_initializer(frame, name, value, statement.at) {
+                        self.selected = true;
+                        self.raised = true;
+                        return None;
+                    }
                     let value = self.expression(frame, value)?;
                     self.bind(frame, name, value)?;
                 }
                 StatementKind::AssignUnpack { names, value } => {
-                    let (Datum::Tuple(items) | Datum::List(items)) =
-                        self.expression(frame, value)?
-                    else {
-                        return None;
-                    };
+                    let value = self.expression(frame, value)?;
+                    let items = self.sequence(value)?;
                     if items.len() != names.len() {
                         return None;
                     }
@@ -1110,16 +1234,16 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                             self.builtin_overrides.insert(member.clone(), value);
                             continue;
                         }
-                        Datum::Type(class @ Type::Source(_))
-                            if matches!(value, Datum::Table(_)) =>
-                        {
+                        Datum::Type(class @ Type::Source(_)) if !member.starts_with("__") => {
                             let slot = self
                                 .classes
                                 .get_mut(&class)?
                                 .members
                                 .get_mut(member.as_str())?;
-                            if !matches!(slot, Datum::Table(_)) {
-                                return None;
+                            match (&slot, &value) {
+                                (Datum::Table(_), Datum::Table(_))
+                                | (Datum::Function(..), Datum::SecondArgumentIdentity) => {}
+                                _ => return None,
                             }
                             *slot = value;
                             self.selected = true;
@@ -1136,16 +1260,17 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                             slot.value = value;
                             continue;
                         }
+                        Datum::Function(function, None) if !member.starts_with("__") => {
+                            let attrs = &mut self.functions[function].attributes;
+                            if attrs.len() == ITEMS && !attrs.contains_key(member) {
+                                return None;
+                            }
+                            attrs.insert(member.clone(), value);
+                            continue;
+                        }
                         _ => return None,
                     };
-                    if member.starts_with("__") {
-                        return None;
-                    }
-                    let fields = &mut self.instances[instance].fields;
-                    if fields.len() == ITEMS && !fields.contains_key(member) {
-                        return None;
-                    }
-                    fields.insert(member.clone(), value);
+                    self.store_instance_field(instance, member, value)?;
                 }
                 StatementKind::AugmentRegistryAttribute {
                     receiver,
@@ -1195,8 +1320,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     sequence,
                     body,
                 } => {
-                    let (items, view) = match self.expression(frame, sequence)? {
-                        Datum::Tuple(items) | Datum::List(items) => (items, None),
+                    let (items, view, list) = match self.expression(frame, sequence)? {
                         Datum::TableValues(table) => {
                             let values = &self.tables[table];
                             let items: Rc<[_]> = values
@@ -1204,18 +1328,21 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                                 .iter()
                                 .map(|key| values.entries[key].clone())
                                 .collect();
-                            (items, Some((table, values.revision)))
+                            (items, Some((table, values.revision)), None)
                         }
-                        _ => return None,
+                        Datum::CallbackList(list) => (
+                            self.callback_lists[list].clone().into(),
+                            None,
+                            Some((list, self.callback_lists[list].len())),
+                        ),
+                        value => (self.sequence(value)?, None, None),
                     };
                     for value in items.iter().cloned() {
                         self.charge(1)?;
                         if let [target] = targets.as_slice() {
                             self.bind(frame, target, value)?;
                         } else {
-                            let (Datum::Tuple(values) | Datum::List(values)) = value else {
-                                return None;
-                            };
+                            let values = self.sequence(value)?;
                             if targets.len() != values.len() {
                                 return None;
                             }
@@ -1226,7 +1353,9 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                         let flow = self.suite(frame, body)?;
                         if view.is_some_and(|(table, revision)| {
                             self.tables[table].revision != revision
-                        }) {
+                        }) || list
+                            .is_some_and(|(list, len)| self.callback_lists[list].len() != len)
+                        {
                             return None;
                         }
                         match flow {
@@ -1279,6 +1408,32 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             .by_location
             .get(&(scope, name.at.line, name.at.column))
             .copied()
+    }
+
+    fn unbound_registrar_initializer(
+        &self,
+        frame: usize,
+        binding: &Name,
+        value: &Expression,
+        before: Location,
+    ) -> bool {
+        let scope = self.frames[frame].scope;
+        let ExpressionKind::Call { function, .. } = &value.kind else {
+            return false;
+        };
+        // The initializer cannot supply a receiver when evaluating its callee
+        // raises NameError. Limit the terminal proof to an actual subsequent
+        // member decorator in this closed source module.
+        scope == self.graph.scopes[scope].file
+            && self.graph.unbound_module_name(scope, function, before)
+            && self.graph.scopes[scope].body.iter().any(|statement| {
+                position(statement.at) > position(before)
+                    && matches!(&statement.kind, StatementKind::Define(definition)
+                        if definition.decorators.iter().any(|decorator| {
+                            matches!(&decorator.kind, ExpressionKind::Member(receiver, _)
+                                if matches!(&receiver.kind, ExpressionKind::Name(name) if name == &binding.text))
+                        }))
+            })
     }
 
     fn bind(&mut self, frame: usize, name: &'a Name, value: Datum) -> Option<()> {
@@ -1359,8 +1514,17 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     .map(|item| self.expression(frame, item))
                     .collect::<Option<Vec<_>>>()?;
                 let mut value = self.function(frame, frame, target, definition)?;
-                for decorator in decorators.into_iter().rev() {
-                    value = self.call(frame, decorator, vec![value], Vec::new())?;
+                for (expression, decorator) in definition.decorators.iter().zip(decorators).rev() {
+                    let registration = matches!(expression.kind, ExpressionKind::Member(..));
+                    let callback = match value {
+                        Datum::Function(function, None) if registration => Some((scope, function)),
+                        _ => None,
+                    };
+                    let previous = std::mem::replace(&mut self.decorator_argument, callback);
+                    self.selected |= registration;
+                    let applied = self.call(frame, decorator, vec![value], Vec::new());
+                    self.decorator_argument = previous;
+                    value = applied?;
                 }
                 value
             }
@@ -1373,8 +1537,9 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                 let base = match definition.bases.as_slice() {
                     [] => Type::Object,
                     [base] => {
-                        let Datum::Type(base @ (Type::Source(_) | Type::Object)) =
-                            self.expression(frame, base)?
+                        let Datum::Type(
+                            base @ (Type::Source(_) | Type::Object | Type::EnumBase(_)),
+                        ) = self.expression(frame, base)?
                         else {
                             return None;
                         };
@@ -1382,6 +1547,17 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     }
                     _ => return None,
                 };
+                let enum_kind = match base {
+                    Type::EnumBase(kind) => Some(kind),
+                    base => match self.classes.get(&base) {
+                        Some(class) if class.enum_kind.is_some() && !class.members.is_empty() => {
+                            return None;
+                        }
+                        Some(class) => class.enum_kind,
+                        None => None,
+                    },
+                };
+                let class = Type::Source(target);
                 // Defaults see previously defined class members. Method bodies
                 // close over the scope containing the class.
                 let class_frame = self.frames.len();
@@ -1418,25 +1594,71 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                                 return None;
                             }
                             let value = self.expression(class_frame, value)?;
-                            if !matches!(value, Datum::Table(_)) {
+                            let value = if let Some(kind) = enum_kind {
+                                let Datum::Int(number) = value else {
+                                    return None;
+                                };
+                                if annotation.is_some()
+                                    || !name
+                                        .text
+                                        .as_bytes()
+                                        .first()
+                                        .is_some_and(u8::is_ascii_uppercase)
+                                    || !name.text.bytes().all(|b| {
+                                        b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'
+                                    })
+                                    || kind == EnumKind::Flag
+                                        && !(number > 0 && (number as u64).is_power_of_two())
+                                {
+                                    return None;
+                                }
+                                let binding = self.binding(body, name)?;
+                                self.read.insert(binding);
+                                self.edges
+                                    .insert((scope, binding, "enum_member_declaration"));
+                                Datum::EnumMember(class, number)
+                            } else if matches!(value, Datum::Table(_)) {
+                                value
+                            } else {
                                 return None;
-                            }
+                            };
                             self.bind(class_frame, name, value)?;
                             continue;
                         }
                         _ => return None,
                     };
+                    if enum_kind.is_some() {
+                        return None;
+                    }
                     let name = method.name.text.as_str();
-                    if !method.decorators.is_empty()
-                        || (name.starts_with("__")
-                            && name != "__init__"
-                            && !(name == "__getattr__" && bounded_missing_attribute_hook(method))
-                            && !is_private_name(name))
+                    let property = match method.decorators.as_slice() {
+                        [] => false,
+                        [decorator] if !name.starts_with("__") => {
+                            if !matches!(
+                                self.expression(class_frame, decorator)?,
+                                Datum::Builtin(Builtin::Property)
+                            ) {
+                                return None;
+                            }
+                            true
+                        }
+                        _ => return None,
+                    };
+                    if name.starts_with("__")
+                        && name != "__init__"
+                        && !(name == "__getattr__" && bounded_missing_attribute_hook(method))
+                        && !is_private_name(name)
                     {
                         return None;
                     }
                     let member = self.binding(body, &method.name)?;
-                    let value = self.function(class_frame, frame, member, method)?;
+                    let mut value = self.function(class_frame, frame, member, method)?;
+                    if property {
+                        let Datum::Function(getter, None) = value else {
+                            return None;
+                        };
+                        value = Datum::Property(getter);
+                    }
                     if self.frames[class_frame]
                         .slots
                         .insert(
@@ -1463,7 +1685,6 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                         return None;
                     }
                 }
-                let class = Type::Source(target);
                 let name = Rc::from(definition.name.text.as_str());
                 if self
                     .classes
@@ -1473,12 +1694,14 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                             name,
                             base,
                             members,
+                            enum_kind,
                         },
                     )
                     .is_some()
                 {
                     return None;
                 }
+                self.selected |= enum_kind.is_some();
                 Datum::Type(class)
             }
             _ => return None,
@@ -1518,6 +1741,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             definition,
             defaults,
             passthrough_factory,
+            attributes: BTreeMap::new(),
         });
         Some(Datum::Function(id, None))
     }
@@ -1533,7 +1757,10 @@ impl<'graph, 'a> Proof<'graph, 'a> {
         if !keywords.is_empty()
             && !matches!(
                 callable,
-                Datum::Function(..) | Datum::ReflectedFunction(..) | Datum::Type(Type::Source(_))
+                Datum::Function(..)
+                    | Datum::ReflectedFunction(..)
+                    | Datum::Type(Type::Source(_))
+                    | Datum::Builtin(Builtin::SimpleNamespace)
             )
         {
             return None;
@@ -1588,6 +1815,13 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             Datum::Type(Type::Object) if args.is_empty() => Some(Datum::Object),
             Datum::ExceptionType if args.is_empty() => Some(Datum::Exception),
             Datum::Type(class @ (Type::Source(_) | Type::Dynamic(_))) => {
+                if self
+                    .classes
+                    .get(&class)
+                    .is_some_and(|definition| definition.enum_kind.is_some())
+                {
+                    return None;
+                }
                 if let Type::Source(class) = class {
                     self.edges.insert((self.frames[frame].scope, class, CALL));
                 }
@@ -1616,7 +1850,13 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                 }
                 Some(Datum::Instance(instance))
             }
-            Datum::Builtin(Builtin::Print) if args.iter().all(displayable) => Some(Datum::None),
+            Datum::Builtin(Builtin::Print)
+                if args
+                    .iter()
+                    .all(|value| self.display_without_dispatch(value, 0)) =>
+            {
+                Some(Datum::None)
+            }
             Datum::Builtin(Builtin::Repr) if matches!(args.as_slice(), [value] if displayable(value) && !matches!(value, Datum::TextResult)) => {
                 Some(Datum::TextResult)
             }
@@ -1653,6 +1893,26 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                 Some(Datum::Identity)
             }
             Datum::Identity if args.len() == 1 => args.pop(),
+            Datum::SecondArgumentIdentity if args.len() == 2 => args.pop(),
+            Datum::Builtin(Builtin::SimpleNamespace)
+                if args.is_empty() && keywords.len() <= ITEMS =>
+            {
+                let mut fields = BTreeMap::new();
+                for (name, value) in keywords {
+                    if name.starts_with("__") || fields.insert(name.to_owned(), value).is_some() {
+                        return None;
+                    }
+                }
+                Some(Datum::Namespace(Rc::new(fields)))
+            }
+            Datum::Builtin(Builtin::Setattr) if self.allow_shared_mutation => {
+                let [Datum::Instance(instance), Datum::Text(member), value] = args.as_slice()
+                else {
+                    return None;
+                };
+                self.store_instance_field(*instance, member, value.clone())?;
+                Some(Datum::None)
+            }
             Datum::EmptyDictionaryFactory if args.is_empty() => {
                 self.selected = true;
                 self.alloc_table(Table::default())
@@ -1661,7 +1921,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                 self.graph.scopes[self.frames[frame].scope].file,
             )),
             Datum::Builtin(Builtin::Input)
-                if args.is_empty() && !self.stdin_read && !self.argv_read =>
+                if args.is_empty() && !self.stdin_read && self.argv_selector.is_none() =>
             {
                 self.stdin_read = true;
                 self.external_text()
@@ -1781,6 +2041,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                 name: name.clone(),
                 base,
                 members,
+                enum_kind: None,
             },
         );
         Some(Datum::Type(class))
@@ -1792,7 +2053,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
 
     fn class_slot(&self, mut class: Type, name: &str) -> Option<Option<Datum>> {
         for _ in 0..DEPTH {
-            if class == Type::Object {
+            if matches!(class, Type::Object | Type::EnumBase(_)) {
                 return Some(None);
             }
             let source = self.classes.get(&class)?;
@@ -1813,9 +2074,36 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             self.class_slot(instance.class, name)?
                 .map(|value| match value {
                     Datum::Function(function, None) => Datum::Function(function, Some(id)),
+                    Datum::SecondArgumentIdentity => Datum::Identity,
                     value => value,
                 }),
         )
+    }
+
+    fn store_instance_field(&mut self, id: usize, name: &str, value: Datum) -> Option<()> {
+        if matches!(
+            self.class_slot(self.instances[id].class, name)?,
+            Some(Datum::Property(_))
+        ) {
+            return None;
+        }
+        let fields = &mut self.instances[id].fields;
+        if name.starts_with("__") || fields.len() == ITEMS && !fields.contains_key(name) {
+            return None;
+        }
+        fields.insert(name.to_owned(), value);
+        Some(())
+    }
+
+    fn sequence(&mut self, value: Datum) -> Option<Rc<[Datum]>> {
+        match value {
+            Datum::Tuple(items) | Datum::List(items) => Some(items),
+            Datum::CallbackList(list) => {
+                self.charge(self.callback_lists[list].len())?;
+                Some(self.callback_lists[list].clone().into())
+            }
+            _ => None,
+        }
     }
 
     fn read_instance_member(
@@ -1824,6 +2112,16 @@ impl<'graph, 'a> Proof<'graph, 'a> {
         id: usize,
         name: &str,
     ) -> Option<Option<Datum>> {
+        if let Some(Datum::Property(getter)) = self.class_slot(self.instances[id].class, name)? {
+            return self
+                .call(
+                    frame,
+                    Datum::Function(getter, Some(id)),
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .map(Some);
+        }
         let member = self.instance_member(id, name)?;
         if member.is_some() {
             return Some(member);
@@ -1866,6 +2164,21 @@ impl<'graph, 'a> Proof<'graph, 'a> {
         args: Vec<Datum>,
     ) -> Option<Datum> {
         match (receiver, method, args.as_slice()) {
+            (Datum::CallbackList(list), "append", [value]) if self.allow_shared_mutation => {
+                let items = &mut self.callback_lists[list];
+                if items.len() == ITEMS {
+                    return None;
+                }
+                items.push(value.clone());
+                if let (Some((scope, callback)), Datum::Function(function, None)) =
+                    (self.decorator_argument, value)
+                    && callback == *function
+                {
+                    self.registrations
+                        .insert((scope, self.functions[callback].target, list));
+                }
+                Some(Datum::None)
+            }
             (Datum::Table(id), "copy", []) => self.copy_table(id),
             (Datum::Table(id), "values", []) => Some(Datum::TableValues(id)),
             (Datum::Table(id), "update", [Datum::Table(other)]) if self.allow_shared_mutation => {
@@ -1919,6 +2232,58 @@ impl<'graph, 'a> Proof<'graph, 'a> {
         }
     }
 
+    fn display_without_dispatch(&mut self, value: &Datum, depth: usize) -> bool {
+        if depth >= 8 || self.charge(1).is_none() {
+            return false;
+        }
+        match value {
+            Datum::Tuple(items) | Datum::List(items) => items
+                .iter()
+                .all(|item| self.display_without_dispatch(item, depth + 1)),
+            _ => displayable(value),
+        }
+    }
+
+    fn command_line_argument(&mut self, index: i64) -> Option<Datum> {
+        let index = usize::try_from(index)
+            .ok()
+            .filter(|index| (1..=8).contains(index))?;
+        self.argv_max = self.argv_max.max(index);
+        if self.argv_limit.is_some_and(|limit| index > limit) {
+            self.raised = true;
+            return None;
+        }
+        if *self.argv_selector.get_or_insert(index) == index {
+            self.external_text()
+        } else {
+            // Other arguments are exact strings with unknown contents. They
+            // can flow to data positions, but cannot select dispatch targets.
+            Some(Datum::TextResult)
+        }
+    }
+
+    fn compare_input(&mut self, text: Rc<str>) -> Option<bool> {
+        if self.input_consumed && !self.input_comparison {
+            return None;
+        }
+        self.input_consumed = true;
+        self.input_comparison = true;
+        match &self.input_choice {
+            InputChoice::Discover => {
+                let keys = self.input_partition.get_or_insert_with(Vec::new);
+                if !keys.contains(&text) {
+                    if keys.len() == 32 {
+                        return None;
+                    }
+                    keys.push(text);
+                }
+                Some(false)
+            }
+            InputChoice::Present(value) => Some(value.as_ref() == Some(&text)),
+            InputChoice::Missing => None,
+        }
+    }
+
     fn builtin_annotation(&mut self, frame: usize, annotation: &Expression, depth: usize) -> bool {
         if depth >= 8 || self.charge(1).is_none() {
             return false;
@@ -1947,6 +2312,42 @@ impl<'graph, 'a> Proof<'graph, 'a> {
         let file = self.graph.scopes[scope].file;
         let facts = &self.graph.files[file].facts.registry_syntax;
         match &expr.kind {
+            ExpressionKind::IterationVariable(binding) => self
+                .iteration_values
+                .iter()
+                .rev()
+                .find(|(owner, at, _)| *owner == scope && *at == position(*binding))
+                .map(|(_, _, value)| value.clone()),
+            ExpressionKind::Comprehension {
+                form,
+                iterators,
+                elements,
+            } => {
+                use skarmory_python::phase02::ComprehensionForm;
+                let mut output = Vec::new();
+                match (form, elements.as_slice()) {
+                    (ComprehensionForm::Dictionary, [_, _]) | (ComprehensionForm::List, [_]) => {}
+                    _ => return None,
+                }
+                self.collect_comprehension(frame, iterators, elements, &mut output)?;
+                match form {
+                    ComprehensionForm::Dictionary => {
+                        let Datum::Table(table) = self.alloc_table(Table::default())? else {
+                            unreachable!()
+                        };
+                        let (pairs, []) = output.as_chunks::<2>() else {
+                            return None;
+                        };
+                        for [key, value] in pairs {
+                            let key = self.key(key.clone(), 0)?;
+                            self.edit(table, key, Some(value.clone()))?;
+                        }
+                        Some(Datum::Table(table))
+                    }
+                    ComprehensionForm::List => Some(Datum::List(output.into())),
+                    _ => None,
+                }
+            }
             ExpressionKind::Name(name) => {
                 if let Some(class) = self.graph.lexical_private_class(scope)
                     && (is_private_name(name)
@@ -1997,8 +2398,15 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                 Some(Datum::Opaque)
             }
             ExpressionKind::VariadicIdentityFactoryLambda => Some(Datum::IdentityFactory),
+            ExpressionKind::IdentityLambda => Some(Datum::Identity),
+            ExpressionKind::SecondArgumentIdentityLambda => Some(Datum::SecondArgumentIdentity),
             ExpressionKind::DeferredLambda(body) if matches!(&body.kind, ExpressionKind::Dictionary(items) if items.is_empty()) => {
                 Some(Datum::EmptyDictionaryFactory)
+            }
+            ExpressionKind::Sequence { items, list: true } if items.is_empty() => {
+                let list = self.callback_lists.len();
+                self.callback_lists.push(Vec::new());
+                Some(Datum::CallbackList(list))
             }
             ExpressionKind::Sequence { items, list } if items.len() <= ITEMS => {
                 let items = items
@@ -2033,6 +2441,12 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             }
             ExpressionKind::Member(receiver, member) => match self.expression(frame, receiver)? {
                 Datum::Module(module) => self.module_member(module, member),
+                Datum::Namespace(fields) if !member.starts_with("__") => {
+                    fields.get(member).cloned()
+                }
+                Datum::Function(function, None) if !member.starts_with("__") => {
+                    self.functions[function].attributes.get(member).cloned()
+                }
                 Datum::BuiltinsModule => self.builtin(member),
                 Datum::ImportlibModule if member == "import_module" => {
                     Some(Datum::Builtin(Builtin::ImportModule))
@@ -2040,7 +2454,14 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                 Datum::SysModule if member == "argv" => Some(Datum::Argv),
                 Datum::SysModule if member == "modules" => Some(Datum::SysModules),
                 Datum::Instance(id) if !member.starts_with("__") => {
-                    self.read_instance_member(frame, id, member).flatten()
+                    let value = self.read_instance_member(frame, id, member)?;
+                    if value.is_none() && self.decorator_argument.is_some() {
+                        // A bounded registration call reached ordinary attribute
+                        // lookup on its actual receiver. A missing member ends
+                        // this initializer before its decorated name is bound.
+                        self.raised = true;
+                    }
+                    value
                 }
                 Datum::Type(class) if member == "__mro__" => self.mro(class),
                 Datum::Type(class) if member == "__name__" => {
@@ -2052,6 +2473,11 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                         Type::Tuple => "tuple",
                         Type::None => "NoneType",
                         Type::Object => "object",
+                        Type::EnumBase(kind) => match kind {
+                            EnumKind::Enum => "Enum",
+                            EnumKind::IntEnum => "IntEnum",
+                            EnumKind::Flag => "Flag",
+                        },
                         id @ (Type::Source(_) | Type::Dynamic(_)) => &self.classes.get(&id)?.name,
                     };
                     Some(Datum::Text(Rc::from(name)))
@@ -2062,6 +2488,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     self.class_member(class, member)
                 }
                 receiver @ (Datum::Table(_)
+                | Datum::CallbackList(_)
                 | Datum::Text(_)
                 | Datum::RegistryText(_)
                 | Datum::Bytes)
@@ -2128,9 +2555,11 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     (Datum::Tuple(items) | Datum::List(items), Datum::Int(index)) => {
                         items.get(usize::try_from(index).ok()?).cloned()
                     }
+                    (Datum::CallbackList(list), Datum::Int(index)) => self.callback_lists[list]
+                        .get(usize::try_from(index).ok()?)
+                        .cloned(),
                     (Datum::Argv, Datum::Int(index)) if index > 0 && !self.stdin_read => {
-                        self.argv_read = true;
-                        self.external_text()
+                        self.command_line_argument(index)
                     }
                     _ => None,
                 }
@@ -2207,6 +2636,27 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     (matches!(left, Datum::None) && matches!(right, Datum::None)) == *equal,
                 ))
             }
+            ExpressionKind::Compare {
+                left,
+                right,
+                identity: false,
+                equal,
+            } => {
+                let left = self.expression(frame, left)?;
+                let right = self.expression(frame, right)?;
+                let same = match (left, right) {
+                    (Datum::InputText, Datum::Text(text) | Datum::RegistryText(text))
+                    | (Datum::Text(text) | Datum::RegistryText(text), Datum::InputText) => {
+                        self.compare_input(text)?
+                    }
+                    (
+                        Datum::Text(left) | Datum::RegistryText(left),
+                        Datum::Text(right) | Datum::RegistryText(right),
+                    ) => left == right,
+                    _ => return None,
+                };
+                Some(Datum::Bool(same == *equal))
+            }
             ExpressionKind::RegistryProduct(operands) => {
                 let [lhs, rhs] = operands.as_slice() else {
                     return None;
@@ -2218,6 +2668,19 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     return None;
                 };
                 Some(Datum::Int(lhs.checked_mul(rhs)?))
+            }
+            ExpressionKind::BitwiseUnion(operands) => {
+                let [left, right] = operands.as_slice() else {
+                    return None;
+                };
+                let Datum::EnumMember(class, left) = self.expression(frame, left)? else {
+                    return None;
+                };
+                let Datum::EnumMember(other, right) = self.expression(frame, right)? else {
+                    return None;
+                };
+                (class == other && self.classes.get(&class)?.enum_kind == Some(EnumKind::Flag))
+                    .then_some(Datum::EnumMember(class, left | right))
             }
             ExpressionKind::Addition(operands) => {
                 let [lhs, rhs] = operands.as_slice() else {
@@ -2244,6 +2707,51 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             return self.unknown_truth;
         }
         truth(value)
+    }
+
+    fn collect_comprehension(
+        &mut self,
+        frame: usize,
+        iterators: &'a [skarmory_python::phase02::ComprehensionIterator],
+        elements: &'a [Expression],
+        output: &mut Vec<Datum>,
+    ) -> Option<()> {
+        let Some((iterator, nested)) = iterators.split_first() else {
+            if output.len() / elements.len() == ITEMS {
+                return None;
+            }
+            for element in elements {
+                output.push(self.expression(frame, element)?);
+            }
+            return Some(());
+        };
+        let value = self.expression(frame, &iterator.iterable)?;
+        // A copied list cannot prove the iteration order if a callback
+        // mutates its live iterator. Admit immutable values here.
+        let (Datum::Tuple(items) | Datum::List(items)) = value else {
+            return None;
+        };
+        for item in items.iter().cloned() {
+            self.charge(1)?;
+            self.iteration_values
+                .push((self.frames[frame].scope, position(iterator.target), item));
+            let selected = iterator.filters.iter().try_fold(true, |selected, test| {
+                if selected {
+                    let value = self.expression(frame, test)?;
+                    self.truth(&value)
+                } else {
+                    Some(false)
+                }
+            });
+            let result = match selected {
+                Some(true) => self.collect_comprehension(frame, nested, elements, output),
+                Some(false) => Some(()),
+                None => None,
+            };
+            self.iteration_values.pop();
+            result?;
+        }
+        Some(())
     }
 
     fn key(&mut self, value: Datum, depth: usize) -> Option<Key> {
@@ -2421,6 +2929,8 @@ fn builtin(name: &str) -> Option<Datum> {
         "input" => Datum::Builtin(Builtin::Input),
         "getattr" => Datum::Builtin(Builtin::Getattr),
         "hasattr" => Datum::Builtin(Builtin::Hasattr),
+        "setattr" => Datum::Builtin(Builtin::Setattr),
+        "property" => Datum::Builtin(Builtin::Property),
         "ValueError" | "RuntimeError" | "NotImplementedError" => Datum::ExceptionType,
         _ => return None,
     })

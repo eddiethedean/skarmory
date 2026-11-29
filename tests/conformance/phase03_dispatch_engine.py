@@ -7,19 +7,28 @@ import subprocess
 import sys
 from unittest.mock import patch
 
-from phase03_dispatch import FINITE_SOURCE, finite_calls
+from phase03_dispatch import FINITE_SOURCE, PATTERNS_SOURCE, REGISTRATION_SOURCE, REGISTRY_DECLARATION, finite_calls
 from phase03_registry import ENGINE_TEST
 
 ENGINE_PROOF = "native-finite-dispatch-admission-and-cache"
 UNSUPPORTED = "test_unsupported_reflection_skips_project_dispatch_work"
 CUSTOM = "test_custom_inherited_attribute_access_is_not_a_finite_native_proof"
 EMPTY = "test_empty_dispatch_edges_skip_active_graph_walk"
+CONSTRUCTOR_PATCH = "test_constructor_setattr_does_not_supply_registration_evidence"
+UNKNOWN_PATCH = "test_unknown_patch_receiver_has_no_registration_evidence"
+PATTERN_CONTROLS = {
+    "TestGlobalsFStringPattern::test_globals_fstring_registers_pattern": (108, "handle_create", "handle_delete"),
+    "TestGlobalsFStringPattern::test_globals_fstring_marks_matching_defs": (130, "handle_create", "handle_update"),
+    "TestGetAttrFStringPattern::test_inline_fstring_registers_pattern": (34, "export_csv", "export_json"),
+    "TestGetAttrFStringPattern::test_inline_fstring_marks_matching_defs": (60, "export_csv", "export_json"),
+    "TestGetAttrFStringPattern::test_non_matching_defs_not_marked": (86, "export_csv"),
+}
 
 
-def _variants(function, values, lines):
+def _variants(function, values, lines, source=FINITE_SOURCE):
     return {
-        f"{FINITE_SOURCE}::{function}[{value.encode('unicode_escape').decode('ascii')}]": (
-            function, value, [f"{FINITE_SOURCE}:{line}" for line in lines],
+        f"{source}::{function}[{value.encode('unicode_escape').decode('ascii')}]": (
+            function, value, [f"{source}:{line}" for line in lines],
         )
         for value in values
     }
@@ -40,6 +49,20 @@ ENGINE_CASES = {
         "def __getattribute__(self, name):\n        return lambda value: value",
         "__getattribute__ = lambda self, name: lambda value: value",
     ), (321,)),
+    f"{REGISTRATION_SOURCE}::{CONSTRUCTOR_PATCH}": (
+        CONSTRUCTOR_PATCH, None, [f"{REGISTRATION_SOURCE}:155"],
+    ),
+    **_variants(UNKNOWN_PATCH, (
+        "json = object()\njson.anything = Active()",
+        "def install(json):\n    json.anything = Active()\ninstall(object())",
+        "def run():\n    json.anything = Active()",
+        "if False:\n    json.anything = Active()",
+        "def install():\n    if False:\n        json.anything = Active()\ninstall()",
+    ), (210,), REGISTRATION_SOURCE),
+    **{
+        f"{PATTERNS_SOURCE}::{function}": (function, tuple(targets), [f"{PATTERNS_SOURCE}:{line}"])
+        for function, (line, *targets) in PATTERN_CONTROLS.items()
+    },
 }
 
 
@@ -69,6 +92,12 @@ def replay_dispatch_engine(key, source, fixture, argv, env, trace):
         evidence = {
             "calls": sorted(finite_calls(report), key=lambda pair: (pair[0], pair[1] or "")), "coverage": report["coverage"],
             "execution": report["registry_execution"],
+            "registrations": sorted((row["qualified_name"], edge["kind"], edge["certainty"])
+                                    for row in report["dead_code_evidence"]["symbols"] for edge in row["evidence"]
+                                    if edge["kind"] in {REGISTRY_DECLARATION, "registry_publication"}),
+            "lookups": sorted((row["qualified_name"], edge["kind"])
+                              for row in report["dead_code_evidence"]["symbols"] for edge in row["evidence"]
+                              if edge["kind"] in {"global_namespace_reference", "finite_reflective_member"}),
         }
         stages[label] = (outcome, evidence)
         return evidence
@@ -119,25 +148,114 @@ def replay_dispatch_engine(key, source, fixture, argv, env, trace):
             raise ValueError("Expected the frozen empty dispatch input")
         return skipped("original", fixture)
 
+    def inspect_registration(definitions, parsed):
+        import ast
+
+        if len(parsed) != 1 or Path(parsed[0].path).resolve() != fixture / "app.py":
+            raise ValueError("The registration test selected an unexpected original source")
+        if function == CONSTRUCTOR_PATCH:
+            end = "\nregistry = Registry()\n@registry.on_ready\ndef decorated():\n    return 1\n"
+            ordinary = source["_REGISTRY"] + end
+            original = ordinary.replace("self.callbacks = []", "self.callbacks = []\n        setattr(self, 'on_ready', lambda fn: fn)")
+            positive = ("app.decorated", REGISTRY_DECLARATION, "certain")
+        else:
+            ordinary = source["_PATCHED"] + "\njson.anything = Active()\n"
+            original = source["_PATCHED"] + "\n" + value + "\n"
+            positive = ("app.Active.extra", "registry_publication", "possible")
+        if ast.dump(parsed[0].tree) != ast.dump(ast.parse(original)):
+            raise ValueError("The registration test changed its original syntax")
+        (fixture / "app.py").write_text(original, encoding="utf-8")
+        negative = probe("original", fixture)
+        if negative["registrations"]:
+            raise ValueError("An inactive or replaced receiver supplied registration evidence")
+        control = fixture / "ordinary"
+        control.mkdir()
+        (control / "app.py").write_text(ordinary, encoding="utf-8")
+        active = probe("ordinary", control)
+        if active["coverage"]["status"] != "complete" or positive not in active["registrations"]:
+            raise ValueError("The positive registration control did not retain its exact declaration")
+        return []
+
+    def inspect_pattern_control():
+        import ast
+        import inspect
+
+        owner, method = function.split("::", 1)
+        instance = source[owner]()
+        original = getattr(instance, method)
+        owner_block, = ast.parse("if True:\n" + inspect.getsource(original)).body
+        definition, = owner_block.body
+        code, = [ast.literal_eval(statement.value) for statement in definition.body
+                 if isinstance(statement, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "code"
+                                                             for target in statement.targets)]
+        (fixture / "mymod.py").write_text(code, encoding="utf-8")
+        observed = probe("original", fixture)
+        targets = {f"mymod.{target}" for target in value}
+        if owner == "TestGlobalsFStringPattern":
+            if set(observed["lookups"]) != {(target, "global_namespace_reference") for target in targets} or observed["calls"]:
+                raise ValueError("The finite globals comprehension must read its own declarations without calling them")
+            twin = code + '\nHANDLER_MAP["create"](None)\n'
+            calls = {("mymod.handle_create", None)}
+            reads = {(target, "global_namespace_reference") for target in targets}
+        else:
+            if observed["calls"] or observed["lookups"]:
+                raise ValueError("A dormant reflective expression supplied native liveness evidence")
+            if method == "test_inline_fstring_registers_pattern":
+                twin = code.replace("return handler(data)", "return handler") + '\nrun_export(None, "csv")\n'
+                calls = set()
+                reads = {("mymod.export_csv", "finite_reflective_member")}
+            else:
+                twin = code + "\n" + "\n".join(f'run_export(None, "{name.removeprefix("export_")}")' for name in value) + "\n"
+                calls = {(target, "mymod.run_export") for target in targets}
+                reads = {(target, "finite_reflective_member") for target in targets}
+        control = fixture / "ordinary"
+        control.mkdir()
+        (control / "mymod.py").write_text(twin, encoding="utf-8")
+        (control / "peer.py").write_text("\n".join(f"def {target}(data): pass" for target in value) + "\n", encoding="utf-8")
+        active = probe("ordinary", control)
+        if (active["coverage"]["status"] != "complete" or set(active["calls"]) != calls
+            or set(active["lookups"]) != reads):
+            raise ValueError("The active reflective control failed to preserve its exact local targets")
+        sys.settrace(trace)
+        original()
+
     previous = sys.gettrace()
     failure = None
     try:
         with pytest.MonkeyPatch.context() as monkeypatch:
-            lookup = "record_finite_dispatch_references" if function == EMPTY else "finite_dispatch_edges"
-            with patch.object(finite_dispatch, lookup, empty if function == EMPTY else inspect_frozen):
-                sys.settrace(trace)
-                if function == EMPTY:
-                    source[function](monkeypatch)
-                elif function == UNSUPPORTED:
-                    source[function](fixture, monkeypatch, value)
-                else:
-                    source[function](fixture, value)
+            if function in PATTERN_CONTROLS:
+                inspect_pattern_control()
+            elif function in {CONSTRUCTOR_PATCH, UNKNOWN_PATCH}:
+                original = source[function]
+                lookup = "find_method_registered_targets" if function == CONSTRUCTOR_PATCH else "find_patched_instance_methods"
+                with patch.dict(original.__globals__, {lookup: inspect_registration}):
+                    sys.settrace(trace)
+                    if function == CONSTRUCTOR_PATCH:
+                        original(fixture)
+                    else:
+                        original(fixture, value)
+            else:
+                lookup = "record_finite_dispatch_references" if function == EMPTY else "finite_dispatch_edges"
+                with patch.object(finite_dispatch, lookup, empty if function == EMPTY else inspect_frozen):
+                    sys.settrace(trace)
+                    if function == EMPTY:
+                        source[function](monkeypatch)
+                    elif function == UNSUPPORTED:
+                        source[function](fixture, monkeypatch, value)
+                    else:
+                        source[function](fixture, value)
     except (AssertionError, OSError, ValueError) as error:
         failure = str(error)
     finally:
         sys.settrace(previous)
     if not stages:
         raise ValueError(f"The pinned finite-dispatch control never called the native proof: {failure}")
+    if failure is None and function in {CONSTRUCTOR_PATCH, UNKNOWN_PATCH}:
+        # CPython traces the first operand of these parenthesized assertions,
+        # rather than the physical line holding the assert keyword.
+        operand = 156 if function == CONSTRUCTOR_PATCH else 211
+        if f"{REGISTRATION_SOURCE}:{operand}" in trace.completed:
+            trace.completed.add(f"{REGISTRATION_SOURCE}:{operand - 1}")
     outcome, _ = stages["original"]
     return outcome, hashes, {
         "assertion_error": failure,

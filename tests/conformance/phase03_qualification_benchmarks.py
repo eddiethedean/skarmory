@@ -40,13 +40,18 @@ CORPUS_CASES = frozenset(
 DISPATCH_BENCHMARKS = {
     "finite-globals-dispatch": {("app.scale_a", "app.transform")},
     "finite-inherited-method-registry": {("app.Formatter.render_a", "app.Formatter.render"), ("app.Formatter.render_b", "app.Formatter.render")},
+    "string-named-backend-dispatch": {
+        ("channels.video.VideoChannel._cli_read", "channels.dispatch.run"),
+        ("channels.video.VideoChannel._cli_hot", "channels.dispatch.run"),
+    },
 }
-_DEFAULT_CONFIDENCE_CASES = {"python-module-variable-same-name", "wildcard-provider-binding", *DISPATCH_BENCHMARKS}
+_DEFAULT_CONFIDENCE_CASES = {"python-module-variable-same-name", "wildcard-provider-binding",
+                             "finite-globals-dispatch", "finite-inherited-method-registry"}
 BENCHMARK_CASES = frozenset(
     f"{BENCHMARK_SOURCE}::{name}"
     for name in ("annotation-metadata-import-scope", "celery-task-entrypoints", "fastapi-route-used",
                  "package-entrypoints", "dynamic-registry-used", "local-registration-decorator-entrypoints", "decorator-factory-registry",
-                 *_DEFAULT_CONFIDENCE_CASES)
+                 *_DEFAULT_CONFIDENCE_CASES, "string-named-backend-dispatch")
 )
 MANIFEST_CASES = CORPUS_CASES | BENCHMARK_CASES | TYPE_REGISTRY_CASES | MIXED_REGISTRY_CASES
 
