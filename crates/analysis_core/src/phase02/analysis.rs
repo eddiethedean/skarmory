@@ -709,6 +709,7 @@ pub(super) struct FrameworkInputs<'a> {
     pub(super) discovery: Option<&'a crate::preview_source::Project>,
     pub(super) partial_sources: bool,
     pub(super) changed_file_report: bool,
+    pub(super) source_only_grep: bool,
     pub(super) external_classes: Option<&'a external_classes::ExternalClassIndex>,
     pub(super) unresolved_project_wildcards: bool,
     pub(super) wildcard_guards: Option<&'a super::wildcards::Guards>,
@@ -811,6 +812,7 @@ pub(super) fn analyze_with_verification(
         literal_loop_lifetimes: Vec::new(),
         literal_mapping_reads: Vec::new(),
         grep_verify: verification.is_some(),
+        resolve_dynamic_calls: verification.is_some() || framework.source_only_grep,
         dynamic_references: BTreeSet::new(),
         grep_import_declarations: BTreeMap::new(),
         phase03,
@@ -1115,6 +1117,7 @@ struct Graph<'a> {
     literal_loop_lifetimes: Vec<LiteralLoopLifetime>,
     literal_mapping_reads: Vec<literal_mapping::MappingRead>,
     grep_verify: bool,
+    resolve_dynamic_calls: bool,
     dynamic_references: BTreeSet<(ScopeId, SymbolId, usize, usize)>,
     grep_import_declarations: BTreeMap<SymbolId, SymbolId>,
     phase03: bool,
@@ -4997,7 +5000,7 @@ impl<'a> Graph<'a> {
                 if name == "__name__" {
                     return Value::Unknown;
                 }
-                if ((self.grep_verify || lazy) && name == "getattr"
+                if ((self.resolve_dynamic_calls || lazy) && name == "getattr"
                     || self.phase03 && matches!(name.as_str(), "setattr" | "delattr")
                     || matches!(
                         name.as_str(),
@@ -5284,9 +5287,12 @@ impl<'a> Graph<'a> {
                         _ => Value::Unknown,
                     }
                 }
-                Value::Provider(name) if self.grep_verify && name == "builtins.getattr" => self
-                    .verification_member(scope, arguments, keywords, before, depth)
-                    .map_or(Value::Unknown, |(value, _)| value),
+                Value::Provider(name)
+                    if self.resolve_dynamic_calls && name == "builtins.getattr" =>
+                {
+                    self.verification_member(scope, arguments, keywords, before, depth)
+                        .map_or(Value::Unknown, |(value, _)| value)
+                }
                 Value::Provider(name) if name == "builtins.open" => {
                     Value::Provider("builtins.open.result".into())
                 }
@@ -7830,7 +7836,7 @@ impl<'a> Graph<'a> {
                             keywords,
                         });
                     }
-                    Value::Provider(name) if self.grep_verify && name == "builtins.getattr" => {
+                    Value::Provider(name) if self.resolve_dynamic_calls && name == "builtins.getattr" => {
                         match self.verification_member(scope, arguments, keywords, before, 0) {
                             Some((Value::Callable(invocation), at)) => {
                                 // An immediately called function gets its edge and
@@ -7842,11 +7848,13 @@ impl<'a> Graph<'a> {
                                 {
                                     self.invoke(scope, invocation, "grep_dynamic", "possible", at);
                                 }
-                                let reference = (scope, invocation.target, at.line, at.column);
-                                if self.dynamic_references.len() < grep_verification::MAX_EVIDENCE {
-                                    self.dynamic_references.insert(reference);
-                                } else if !self.dynamic_references.contains(&reference) {
-                                    self.issues.push(grep_verification::evidence_limit());
+                                if self.grep_verify {
+                                    let reference = (scope, invocation.target, at.line, at.column);
+                                    if self.dynamic_references.len() < grep_verification::MAX_EVIDENCE {
+                                        self.dynamic_references.insert(reference);
+                                    } else if !self.dynamic_references.contains(&reference) {
+                                        self.issues.push(grep_verification::evidence_limit());
+                                    }
                                 }
                             }
                             Some(_) => {}
@@ -13429,13 +13437,16 @@ impl<'a> Graph<'a> {
             converged = false;
         }
         let mut verification = Verification::default();
-        if let Some(snapshot) = snapshot {
-            let baseline = reach.symbols.clone();
-            if !self.configuration_roots(snapshot, &mut verification)
-                || !self.collect_cog_roots(snapshot, &mut verification)
-            {
-                self.issues.push(grep_verification::evidence_limit());
-            }
+        let baseline = snapshot.map(|_| reach.symbols.clone());
+        if let Some(snapshot) = snapshot
+            && (!self.configuration_roots(snapshot, &mut verification)
+                || !self.collect_cog_roots(snapshot, &mut verification))
+        {
+            self.issues.push(grep_verification::evidence_limit());
+        }
+        if self.resolve_dynamic_calls {
+            // Edges resolved directly from selected Python source also affect
+            // coverage when the report does not need a grep snapshot.
             if let Some(mut static_only) = static_reach.take() {
                 let pending = self.verification_edges(&static_only, &verification);
                 if pending.is_empty()
@@ -13449,6 +13460,8 @@ impl<'a> Graph<'a> {
             {
                 converged = false;
             }
+        }
+        if let Some(baseline) = baseline {
             for &(scope, target, line, column) in &self.dynamic_references {
                 if reach.scopes.contains(&scope) && reach.symbols.contains(&target) {
                     if !baseline.contains(&target) {

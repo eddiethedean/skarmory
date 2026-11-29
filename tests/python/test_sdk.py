@@ -633,6 +633,35 @@ class SdkTests(unittest.TestCase):
                 skylos.analyze(project, changed_files=[worker], diff="HEAD", **options)
 
     @unittest.skipUnless(NATIVE_PRESENT or NATIVE_REQUIRED, "requires an installed wheel")
+    def test_phase03_empty_changed_scope_resolves_source_dispatch_for_the_gate(self):
+        with TemporaryDirectory() as directory, TemporaryDirectory() as cache:
+            project = Path(directory)
+            (project / "app.py").write_text("import worker\ngetattr(worker, 'run')()\n", encoding="utf-8")
+            worker = project / "worker.py"
+            worker.write_text("def run():\n    return 1\n", encoding="utf-8")
+            options = dict(profile="skylos-0.3", conf=0, grep_verify=True, gate=True, require_complete=True)
+            full = json.loads(skylos.analyze(project, **options))
+            self.assertEqual(full["gate"]["exit_code"], 0)
+            self.assertEqual(full["analysis_summary"]["grep_verify"]["rescued_count"], 1)
+            empty = json.loads(skylos.analyze(project, changed_files=[], **options))
+            self.assertEqual(empty["coverage"], full["coverage"])
+            self.assertEqual(empty["gate"]["exit_code"], 0)
+            self.assertEqual(empty["report_scope"], "changed_files")
+            self.assertEqual(empty["unused_functions"], [])
+            self.assertEqual(empty["analysis_summary"]["grep_verify"], {"enabled": False, "rescued_count": 0})
+            self.assertFalse(empty.get("grep_verification_evidence"))
+            for _ in range(2):
+                cached = json.loads(skylos.analyze(project, changed_files=[], workers=2, cache_dir=cache, **options))
+                cached.pop("cache")
+                self.assertEqual(cached, empty)
+
+            worker.write_text("def run():\n    return missing()\n", encoding="utf-8")
+            incomplete = json.loads(skylos.analyze(project, changed_files=[], **options))
+            self.assertEqual(incomplete["gate"]["exit_code"], 2)
+            self.assertTrue(any(issue["kind"] == "unresolved_call" and issue["file"] == "worker.py"
+                                for issue in incomplete["analysis_errors"]))
+
+    @unittest.skipUnless(NATIVE_PRESENT or NATIVE_REQUIRED, "requires an installed wheel")
     def test_phase03_empty_changed_scope_preserves_full_baseline_verification(self):
         with TemporaryDirectory() as directory:
             project = Path(directory)

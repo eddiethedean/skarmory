@@ -2071,6 +2071,57 @@ fn impact_flags_removed_last_caller_outside_changed_lines() {
 }
 
 #[test]
+fn impact_reports_new_unreachable_statements_and_matches_shifted_existing_tails() {
+    let root = project(&[(
+        "app.py",
+        "def old():\n    return\n    print('work')\n\ndef run():\n    print('work')\n\nold()\nrun()\n",
+    )]);
+    fs::write(
+        root.path().join("app.py"),
+        "# Shift the existing finding.\ndef old():\n    return\n    print('work')\n\ndef run():\n    return\n    print('work')\n\nold()\nrun()\n",
+    )
+    .unwrap();
+    let lines = scan(root.path(), &["--diff", "HEAD", "--quality", "--strict"], 0);
+    assert!(items(&lines, "quality").is_empty());
+    let flags = [
+        "--diff",
+        "HEAD",
+        "--diff-mode",
+        "impact",
+        "--quality",
+        "--strict",
+    ];
+    let impact = scan(root.path(), &flags, 1);
+    let [item] = items(&impact, "quality") else {
+        panic!("expected only the introduced tail: {impact}");
+    };
+    assert_eq!(item["rule_id"], "SKY-UC001");
+    assert_eq!(item["line"], 8);
+    assert_eq!(item["change_status"], "introduced");
+    assert_eq!(
+        impact["analysis_summary"]["pr_impact"]["introduced_count"],
+        1
+    );
+
+    let cache = tempfile::tempdir().unwrap();
+    let cached_flags = [
+        &flags[..],
+        &[
+            "--workers",
+            "2",
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+        ],
+    ]
+    .concat();
+    for _ in 0..2 {
+        let mut cached = scan(root.path(), &cached_flags, 1);
+        cached.as_object_mut().unwrap().remove("cache");
+        assert_eq!(cached, impact);
+    }
+}
+
+#[test]
 fn changed_lines_use_full_project_and_working_tree_sources() {
     let root = project(&[
         (

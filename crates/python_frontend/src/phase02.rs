@@ -743,7 +743,7 @@ fn extract_module(source: &str, project_wildcards: bool) -> Result<ModuleFacts, 
         first_named_condition: named_condition.get(),
         named_export_edit: named_export_edit.into_inner(),
         unreachable_tails: if project_wildcards {
-            unreachable::extract(&syntax.body, &lines)
+            unreachable::extract(&syntax.body, &lines, parsed.tokens())
         } else {
             Vec::new()
         },

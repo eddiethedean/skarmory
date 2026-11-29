@@ -149,7 +149,9 @@ scope and limits are recorded in the [language plan](language-frontends.md#exist
 `--quality` and the SDK's `enable_quality=True` also check for statements
 that follow an explicit `return`, `raise`, `break`, or `continue` in the
 same Python suite. The bounded `SKY-UC001` check reports the first such
-statement at its original location and respects configured rule ignores.
+statement at its original location. A decorated definition uses the line of
+its `def`, `async def`, or `class` header, where an inline Skylos ignore also
+applies. The check respects configured rule ignores.
 
 ### Unused Python dependencies
 
@@ -877,6 +879,10 @@ non-use. The verifier bounds directory entries, configuration files and bytes,
 and the number of references and evidence records. A verification limit
 produces a coverage issue and an incomplete scan.
 
+An SDK scan with `changed_files=[]` still resolves supported calls in the
+selected Python sources. It skips grep verification for the empty findings
+report unless a baseline needs the verified project findings.
+
 The Phase 0.3 SDK accepts the pinned `grep_cache` flag. Skarmory uses the
 explicit `cache_dir` option for persistent file-local facts, and rebuilds
 verification and reachability from the current scan inputs even with a warm
@@ -962,13 +968,15 @@ skarmory . --profile skylos-0.3 --baseline-ref origin/main --gate --require-comp
   base of `REF` and `HEAD`. This covers committed, staged, unstaged, and
   non-ignored untracked sources. Omitted `REF` uses `GITHUB_BASE_REF` on
   `origin`, then the `origin/HEAD` symbolic ref, then `origin/main`.
-- `--diff-mode impact` also reports newly unused symbols on unchanged lines.
+- `--diff-mode impact` also reports newly unused symbols and newly unreachable
+  `SKY-UC001` statements on unchanged lines when their rules are enabled.
   Both scans use policy from the base tree, including nested configuration, the
   same explicit operator configuration and flags, and the same expiry date.
-  An unchanged finding is matched by rule, relative path, and scoped binding
-  identity. A move to a different path can be introduced. Impact uses static
-  analysis and disables implicit runtime artifacts on both sides. Supplying
-  an explicit runtime artifact with impact is an invocation error.
+  An unchanged symbol finding is matched by rule, relative path, and scoped
+  binding identity. The statement rule matches the terminator and column on
+  corresponding unchanged lines. A move to a different path can be introduced.
+  Impact uses static analysis and disables implicit runtime artifacts on both
+  sides. Supplying an explicit runtime artifact with impact is an invocation error.
 - `analysis_summary.pr_impact` reports base and head coverage independently.
   Either incomplete snapshot prevents introduced annotations. Git paths
   must be portable, UTF-8 paths. Impact accepts internal relative symlinks

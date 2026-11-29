@@ -54,6 +54,7 @@ impl QualityFinding {
             },
             line,
             col: 0,
+            change_status: None,
         }
     }
 }

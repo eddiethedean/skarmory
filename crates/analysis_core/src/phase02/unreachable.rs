@@ -42,6 +42,7 @@ pub(super) fn findings<'a>(
                 .into_owned(),
             line: tail.at.line,
             col: tail.at.column - 1,
+            change_status: None,
         })
     })
 }
@@ -52,6 +53,39 @@ mod tests {
 
     use super::super::{Options, Profile, scan, workflow};
     use super::RULE;
+
+    #[test]
+    fn reports_decorated_statement_headers_and_respects_header_ignores() {
+        let fixture = tempfile::tempdir().unwrap();
+        let project = fixture.path();
+        std::fs::write(
+            project.join("app.py"),
+            "def decorator(item):\n    return item\n\n\
+             def function_tail():\n    return\n    @decorator\n    def inner():  # skylos: ignore[SKY-UC001]\n        pass\n\n\
+             def async_tail():\n    return\n    @(\n        decorator\n    )\n    async def inner():\n        pass\n\n\
+             def class_tail():\n    return\n    @decorator\n    class Inner:\n        pass\n\n\
+             function_tail()\nasync_tail()\nclass_tail()\n",
+        )
+        .unwrap();
+        let report = scan(
+            project,
+            &Options {
+                profile: Profile::SkylosPhase03,
+                enable_quality: Some(true),
+                grep_verify: Some(false),
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        assert!(report.is_complete(), "{}", report.to_json().unwrap());
+        let result: Vec<_> = report
+            .quality
+            .unwrap()
+            .into_iter()
+            .map(|item| (item.line, item.col))
+            .collect();
+        assert_eq!(result, [(15, 4), (21, 4)]);
+    }
 
     #[test]
     fn reports_unreachable_statements_and_honors_the_exact_ignored_rule() {

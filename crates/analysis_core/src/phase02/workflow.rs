@@ -15,8 +15,8 @@ use time::OffsetDateTime;
 
 use super::super::Issue;
 use super::{
-    Categories, ConfigError, EvidenceInput, Options, Profile, Report, config, preview_source,
-    scan_selected, scan_with_context,
+    Categories, ConfigError, EvidenceInput, Options, Profile, Report, ScanScope, config,
+    preview_source, scan_selected, scan_with_context,
 };
 pub use baseline::Input as BaselineInput;
 pub(super) use baseline::Summary as BaselineSummary;
@@ -108,11 +108,6 @@ pub fn run(path: &Path, options: &Options, settings: &Settings) -> Result<Outcom
     }
 
     let mut options = options.clone();
-    if settings.baseline.is_none() && settings.changed_files.as_ref().is_some_and(Vec::is_empty) {
-        // Empty file scope has no reportable candidates to verify. Baseline
-        // accounting still uses verified findings from the full project.
-        options.grep_verify = Some(false);
-    }
     let rules = parse_rules(&settings.rules)?;
     if !rules.is_empty() {
         options.quality_only = rules.len() == 1 && rules.contains(super::dependencies::RULE);
@@ -148,9 +143,14 @@ pub fn run(path: &Path, options: &Options, settings: &Settings) -> Result<Outcom
             .map(|files| Changes::explicit_files(path, files))
             .transpose()?;
         // An explicit file report keeps the full source set for resolution.
-        // The reference still abstains on otherwise unrooted method groups.
+        // An empty report can skip sidecar verification unless baseline accounting needs it.
+        let scope = match settings.changed_files.as_deref() {
+            Some([]) if settings.baseline.is_none() => ScanScope::EmptyChangedFiles,
+            Some(_) => ScanScope::ChangedFiles,
+            None => ScanScope::Project,
+        };
         (
-            scan_selected(path, &options, None, None, None, explicit_files)?,
+            scan_selected(path, &options, None, None, None, scope)?,
             changes,
         )
     };
@@ -174,7 +174,13 @@ pub fn run(path: &Path, options: &Options, settings: &Settings) -> Result<Outcom
                         !introduced_classes.contains(&(item.file.as_str(), owner))
                     })
             })
-            .count();
+            .count()
+            + report
+                .quality
+                .iter()
+                .flatten()
+                .filter(|item| item.change_status.is_some())
+                .count();
     }
     if let Some(input) = &settings.baseline {
         let directory = path.canonicalize().map_err(ConfigError::new)?;
@@ -235,9 +241,11 @@ pub fn run(path: &Path, options: &Options, settings: &Settings) -> Result<Outcom
         });
         if let Some(quality) = &mut report.quality {
             quality.retain(|item| {
-                item.relative_file
-                    .as_deref()
-                    .is_some_and(|path| changes.includes(path, item.line, mode))
+                item.change_status.is_some()
+                    || item
+                        .relative_file
+                        .as_deref()
+                        .is_some_and(|path| changes.includes(path, item.line, mode))
             });
         }
         if explicit_files {
@@ -425,12 +433,18 @@ fn scan_diff(
     let base = repository.base(reference)?;
     let visible = repository.visible_paths()?;
     let mut sources = BTreeMap::new();
-    let mut report = if mode == DiffMode::Impact {
+    let (mut report, base_unreachable) = if mode == DiffMode::Impact {
         scan_impact(&repository, &base, scope, &head, options, &mut sources)?
     } else if lock_policy {
-        scan_with_base_gate_policy(&repository, &base, scope, &head, options, &mut sources)?
+        (
+            scan_with_base_gate_policy(&repository, &base, scope, &head, options, &mut sources)?,
+            None,
+        )
     } else {
-        scan_with_context(path, options, None, Some(&mut sources))?
+        (
+            scan_with_context(path, options, None, Some(&mut sources))?,
+            None,
+        )
     };
     let scope = if scope.as_os_str().is_empty() {
         String::new()
@@ -453,7 +467,24 @@ fn scan_diff(
         mode,
         &visible,
     ) {
-        Ok(changes) => Ok((report, Some(changes))),
+        Ok(changes) => {
+            if let Some(base) = base_unreachable {
+                for item in report.quality.iter_mut().flatten() {
+                    if item.rule_id == super::unreachable::RULE
+                        && let Some(path) = &item.relative_file
+                        && visible.contains(&format!("{scope}{path}"))
+                        && !changes.old_line(path, item.line).is_some_and(|line| {
+                            base.get(path).is_some_and(|locations| {
+                                locations.contains(&(line, item.col, item.value))
+                            })
+                        })
+                    {
+                        item.change_status = Some("introduced");
+                    }
+                }
+            }
+            Ok((report, Some(changes)))
+        }
         Err(error) => {
             report
                 .categories
@@ -496,6 +527,8 @@ fn scan_with_base_gate_policy(
     scan_with_context(head, options, Some(&policy), Some(sources))
 }
 
+type UnreachableLocations = BTreeMap<String, BTreeSet<(usize, usize, &'static str)>>;
+
 fn scan_impact(
     repository: &git::Repository,
     base: &git::Base,
@@ -503,7 +536,7 @@ fn scan_impact(
     head: &Path,
     options: &Options,
     sources: &mut BTreeMap<String, String>,
-) -> Result<Report, ConfigError> {
+) -> Result<(Report, Option<UnreachableLocations>), ConfigError> {
     if matches!(options.trace_file, EvidenceInput::Path(_))
         || matches!(options.coverage_file, EvidenceInput::Path(_))
     {
@@ -561,9 +594,22 @@ fn scan_impact(
         head: SnapshotCoverage::from_report(&report),
         introduced_count: 0,
     };
+    let mut base_unreachable = None;
     impact.reason = match (&compare, report.is_complete()) {
         (Ok(base_report), true) if base_report.is_complete() => {
             mark_introduced(&mut report, base_report, &mut impact);
+            let mut known = UnreachableLocations::new();
+            for item in base_report.quality.iter().flatten() {
+                if item.rule_id == super::unreachable::RULE
+                    && let Some(path) = &item.relative_file
+                {
+                    known
+                        .entry(path.clone())
+                        .or_default()
+                        .insert((item.line, item.col, item.value));
+                }
+            }
+            base_unreachable = Some(known);
             None
         }
         (Ok(base_report), false) if base_report.is_complete() => Some("head_analysis_incomplete"),
@@ -574,7 +620,7 @@ fn scan_impact(
         add_issue(&mut report, Issue::new("pr_impact_incomplete", ".", reason));
     }
     report.analysis_summary.pr_impact = Some(impact);
-    Ok(report)
+    Ok((report, base_unreachable))
 }
 
 fn mark_introduced(report: &mut Report, base_report: &Report, impact: &mut Impact) {
@@ -604,7 +650,33 @@ fn add_issue(report: &mut Report, issue: Issue) {
 
 #[derive(Default)]
 struct Changes {
-    changed: BTreeMap<String, Vec<Range<usize>>>,
+    changed: BTreeMap<String, LineChanges>,
+}
+
+#[derive(Default)]
+struct LineChanges {
+    changed: Vec<Range<usize>>,
+    // Sorted, one-based head line ranges paired with their start in the base.
+    unchanged: Vec<(Range<usize>, usize)>,
+}
+
+impl LineChanges {
+    fn all() -> Self {
+        Self {
+            changed: std::iter::once(1..usize::MAX).collect(),
+            ..Self::default()
+        }
+    }
+
+    fn old_line(&self, head: usize) -> Option<usize> {
+        let index = self
+            .unchanged
+            .partition_point(|(range, _)| range.end <= head);
+        let (range, old_start) = self.unchanged.get(index)?;
+        range
+            .contains(&head)
+            .then(|| old_start + head - range.start)
+    }
 }
 
 impl Changes {
@@ -632,7 +704,7 @@ impl Changes {
             if let Ok(path) = resolved.strip_prefix(root) {
                 result
                     .changed
-                    .insert(preview_source::display(path), Vec::new());
+                    .insert(preview_source::display(path), LineChanges::default());
             }
         }
         Ok(result)
@@ -686,9 +758,7 @@ impl Changes {
                 _ => {
                     // A newly added file, type change, or unreadable file has
                     // no trustworthy old/new line relation.
-                    result
-                        .changed
-                        .insert(path, std::iter::once(1..usize::MAX).collect());
+                    result.changed.insert(path, LineChanges::all());
                 }
             }
         }
@@ -701,9 +771,7 @@ impl Changes {
                 let old = if let Ok(old) = String::from_utf8(bytes) {
                     old
                 } else {
-                    result
-                        .changed
-                        .insert(path.clone(), std::iter::once(1..usize::MAX).collect());
+                    result.changed.insert(path.clone(), LineChanges::all());
                     return Ok(());
                 };
                 let old = if path.ends_with(".py") || path.ends_with(".pyi") {
@@ -715,12 +783,12 @@ impl Changes {
                     old
                 };
                 if &old != *new {
-                    let ranges = if mode == DiffMode::Files {
-                        Vec::new()
+                    let lines = if mode == DiffMode::Files {
+                        LineChanges::default()
                     } else {
                         changed_lines(&old, new)?
                     };
-                    result.changed.insert(path.clone(), ranges);
+                    result.changed.insert(path.clone(), lines);
                 }
                 Ok(())
             },
@@ -729,13 +797,19 @@ impl Changes {
     }
 
     fn includes(&self, path: &str, line: usize, mode: DiffMode) -> bool {
-        self.changed.get(path).is_some_and(|ranges| {
-            mode == DiffMode::Files || ranges.iter().any(|range| range.contains(&line))
+        self.changed.get(path).is_some_and(|lines| {
+            mode == DiffMode::Files || lines.changed.iter().any(|range| range.contains(&line))
         })
+    }
+
+    fn old_line(&self, path: &str, head: usize) -> Option<usize> {
+        self.changed
+            .get(path)
+            .map_or(Some(head), |lines| lines.old_line(head))
     }
 }
 
-fn changed_lines(old: &str, new: &str) -> Result<Vec<Range<usize>>, ConfigError> {
+fn changed_lines(old: &str, new: &str) -> Result<LineChanges, ConfigError> {
     let old: Vec<_> = old.split_inclusive('\n').collect();
     let new: Vec<_> = new.split_inclusive('\n').collect();
     let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
@@ -752,14 +826,28 @@ fn changed_lines(old: &str, new: &str) -> Result<Vec<Range<usize>>, ConfigError>
             "changed-line comparison exceeds its work limit",
         ));
     }
-    Ok(capture_diff_slices(Algorithm::Myers, old, new)
-        .into_iter()
-        .filter(|op| matches!(op.tag(), DiffTag::Insert | DiffTag::Replace))
-        .map(|op| {
-            let range = op.new_range();
-            (range.start + prefix + 1)..(range.end + prefix + 1)
-        })
-        .collect())
+    let mut lines = LineChanges::default();
+    if prefix > 0 {
+        lines.unchanged.push((1..prefix + 1, 1));
+    }
+    for op in capture_diff_slices(Algorithm::Myers, old, new) {
+        let range = op.new_range();
+        let head = (range.start + prefix + 1)..(range.end + prefix + 1);
+        match op.tag() {
+            DiffTag::Equal => lines
+                .unchanged
+                .push((head, op.old_range().start + prefix + 1)),
+            DiffTag::Insert | DiffTag::Replace => lines.changed.push(head),
+            DiffTag::Delete => {}
+        }
+    }
+    if suffix > 0 {
+        let start = prefix + new.len() + 1;
+        lines
+            .unchanged
+            .push((start..start + suffix, prefix + old.len() + 1));
+    }
+    Ok(lines)
 }
 
 fn file_gap(issue: &Issue) -> bool {

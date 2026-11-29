@@ -2,6 +2,7 @@
 
 use ruff_python_ast::{
     Expr, Stmt,
+    token::{TokenKind, Tokens},
     visitor::{self, Visitor},
 };
 use ruff_text_size::{Ranged, TextSize};
@@ -44,9 +45,10 @@ impl Terminator {
     }
 }
 
-pub(super) fn extract(body: &[Stmt], lines: &Lines) -> Vec<UnreachableTail> {
+pub(super) fn extract(body: &[Stmt], lines: &Lines, tokens: &Tokens) -> Vec<UnreachableTail> {
     let mut tails = Tails {
         lines,
+        tokens,
         marker: None,
         items: Vec::new(),
     };
@@ -59,8 +61,36 @@ pub(super) fn extract(body: &[Stmt], lines: &Lines) -> Vec<UnreachableTail> {
 
 struct Tails<'a> {
     lines: &'a Lines,
+    tokens: &'a Tokens,
     marker: Option<TextSize>,
     items: Vec<UnreachableTail>,
+}
+
+impl Tails<'_> {
+    fn statement_start(&self, statement: &Stmt) -> TextSize {
+        let (name, header) = match statement {
+            Stmt::FunctionDef(function) if !function.decorator_list.is_empty() => (
+                &function.name,
+                if function.is_async {
+                    TokenKind::Async
+                } else {
+                    TokenKind::Def
+                },
+            ),
+            Stmt::ClassDef(class) if !class.decorator_list.is_empty() => {
+                (&class.name, TokenKind::Class)
+            }
+            _ => return statement.start(),
+        };
+        // Ruff starts decorated definitions at their first decorator. Python's
+        // AST and the compatibility rule locate them at the definition header.
+        self.tokens
+            .before(name.start())
+            .iter()
+            .rev()
+            .find(|token| token.kind() == header)
+            .map_or(statement.start(), Ranged::start)
+    }
 }
 
 impl<'ast> Visitor<'ast> for Tails<'_> {
@@ -84,7 +114,7 @@ impl<'ast> Visitor<'ast> for Tails<'_> {
                     continue;
                 }
                 self.items.push(UnreachableTail {
-                    at: self.lines.locate(statement.start()),
+                    at: self.lines.locate(self.statement_start(statement)),
                     after,
                 });
                 break;

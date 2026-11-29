@@ -165,6 +165,8 @@ struct QualityFinding {
     basename: String,
     line: usize,
     col: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    change_status: Option<&'static str>,
 }
 
 const WEAK_HELPER_FUNCTION: &str = "weak_helper_function";
@@ -848,6 +850,9 @@ impl Report {
                     "region": {"startLine": finding.line},
                 }}]);
             }
+            if let Some(status) = finding.change_status {
+                result["properties"] = json!({"change_status": status});
+            }
             result
         })).collect();
         let mut rule_ids: BTreeSet<_> = self.categories.iter().map(|item| item.rule_id).collect();
@@ -977,6 +982,12 @@ enum FileFacts {
     JavaScript(javascript::Module),
 }
 
+enum ScanScope {
+    Project,
+    ChangedFiles,
+    EmptyChangedFiles,
+}
+
 pub fn scan(path: &Path, options: &Options) -> Result<Report, ConfigError> {
     let mut report = scan_with_context(path, options, None, None)?;
     report.group_unused_class_methods();
@@ -989,7 +1000,14 @@ fn scan_with_context(
     policy: Option<&config::Policy>,
     diff_sources: Option<&mut BTreeMap<String, String>>,
 ) -> Result<Report, ConfigError> {
-    scan_selected(path, options, policy, diff_sources, None, false)
+    scan_selected(
+        path,
+        options,
+        policy,
+        diff_sources,
+        None,
+        ScanScope::Project,
+    )
 }
 
 fn scan_selected(
@@ -998,7 +1016,7 @@ fn scan_selected(
     policy: Option<&config::Policy>,
     mut diff_sources: Option<&mut BTreeMap<String, String>>,
     mut cleanup_inputs: Option<&mut cleanup::Inputs>,
-    changed_file_report: bool,
+    scope: ScanScope,
 ) -> Result<Report, ConfigError> {
     validate_category(options.category.as_deref())?;
     let config = config::load_for_scan(path, options, policy)?;
@@ -1007,7 +1025,8 @@ fn scan_selected(
         options.enable_quality.unwrap_or(config.quality_enabled) || options.quality_only;
     let include_dead_code = !options.quality_only;
     let project_wildcards = phase03 && include_dead_code;
-    let grep_verify = include_dead_code && options.grep_verify.unwrap_or(phase03);
+    let resolve_dynamic_calls = include_dead_code && options.grep_verify.unwrap_or(phase03);
+    let grep_verify = resolve_dynamic_calls && !matches!(scope, ScanScope::EmptyChangedFiles);
     if !phase03 && !options.dependency_search_paths.is_empty() {
         return Err(ConfigError::new(
             "dependency source paths require the skylos-0.3 profile",
@@ -1040,7 +1059,7 @@ fn scan_selected(
         FactCache::for_project(
             directory,
             if project_wildcards {
-                "phase03-module-v57/ruff-0.0.12/py311/utf8-universal"
+                "phase03-module-v58/ruff-0.0.12/py311/utf8-universal"
             } else {
                 "phase02-module-v39/ruff-0.0.12/py311/utf8-universal"
             },
@@ -1268,7 +1287,8 @@ fn scan_selected(
                     exclusion.reason == "configured_exclusion"
                         && !config.selection.is_default_exclusion(&exclusion.path)
                 })),
-        changed_file_report: phase03 && changed_file_report,
+        changed_file_report: phase03 && !matches!(scope, ScanScope::Project),
+        source_only_grep: resolve_dynamic_calls && !grep_verify && dependency_sources_complete,
         unresolved_project_wildcards: !wildcard_issues.is_empty(),
         wildcard_guards: Some(&wildcard_resolution.guards),
         #[cfg(test)]

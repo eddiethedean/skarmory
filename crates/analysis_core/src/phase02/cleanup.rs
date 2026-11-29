@@ -207,7 +207,14 @@ struct RawSource {
 impl Scan {
     fn read(root: &Path, options: &Options) -> Result<Self, ConfigError> {
         let mut inputs = Inputs::default();
-        let mut report = scan_selected(root, options, None, None, Some(&mut inputs), false)?;
+        let mut report = scan_selected(
+            root,
+            options,
+            None,
+            None,
+            Some(&mut inputs),
+            super::ScanScope::Project,
+        )?;
         report.group_unused_class_methods();
         Ok(Self { report, inputs })
     }
