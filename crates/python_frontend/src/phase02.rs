@@ -585,6 +585,7 @@ pub enum ExpressionKind {
     ConstantLambda,
     NullaryConstantLambda,
     IdentityLambda,
+    VariadicIdentityFactoryLambda,
     IdentityDefaultLambda(Box<Expression>),
     IdentityDecoratorLambda,
     DeferredLambda(Box<Expression>),
@@ -2745,6 +2746,18 @@ impl Lowering<'_> {
                             matches!(inner.body.as_ref(), Expr::Name(name) if name.id.as_str() == parameter))) =>
             {
                 ExpressionKind::IdentityDecoratorLambda
+            }
+            Expr::Lambda(node)
+                if self.4
+                    && let Some(parameters) = &node.parameters
+                    && parameters.len() == 1
+                    && parameters.vararg.as_ref().is_some_and(|parameter| parameter.name.as_str() != "__debug__")
+                    && matches!(node.body.as_ref(), Expr::Lambda(inner)
+                        if lambda_parameter(inner).is_some_and(|parameter|
+                            parameter != "__debug__"
+                            && matches!(inner.body.as_ref(), Expr::Name(name) if name.id.as_str() == parameter))) =>
+            {
+                ExpressionKind::VariadicIdentityFactoryLambda
             }
             Expr::Lambda(node)
                 if lambda_parameter(node).is_some_and(|parameter|

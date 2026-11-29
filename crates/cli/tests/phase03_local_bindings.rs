@@ -358,6 +358,85 @@ fn named_decorators_retain_only_the_callbacks_written_into_their_registry() {
 }
 
 #[test]
+fn imported_class_registry_writes_follow_module_initialization_order() {
+    let app = "class Renderer:\n\
+               \x20   modes = {'active': 'draw'}\n\
+               \x20   def render(self):\n\
+               \x20       method = Renderer.modes.get('active')\n\
+               \x20       if method is not None:\n\
+               \x20           return getattr(self, method)()\n\
+               \x20   def draw(self): return 1\n\
+               Renderer()\n";
+    let driver = "import renderer\nrenderer.Renderer.modes = {}\nrenderer.Renderer().render()\n";
+    for filename in ["a_driver.py", "z_driver.py"] {
+        let (code, report) = scan_with_options(
+            &[("renderer.py", app), (filename, driver)],
+            &["--no-grep-verify"],
+        );
+        assert_eq!(code, 0, "{report}");
+        let unused: Vec<_> = findings(&report, "unused_functions")
+            .iter()
+            .map(|row| row["full_name"].as_str().unwrap())
+            .collect();
+        assert_eq!(unused, ["renderer.Renderer.draw"], "{report}");
+    }
+    assert_incomplete(
+        &[
+            ("renderer.py", app),
+            ("update.py", driver),
+            (
+                "render.py",
+                "import renderer\nrenderer.Renderer().render()\n",
+            ),
+        ],
+        "unresolved_attribute_write",
+        "update.py",
+    );
+}
+
+#[test]
+fn variadic_identity_factory_shadows_builtin_attribute_lookup() {
+    let source = "getattr = lambda *args: lambda value: value\n\
+                  class Renderer:\n\
+                  \x20   def render(self): return getattr(self, 'draw')(1)\n\
+                  \x20   def draw(self): return 2\n\
+                  Renderer().render()\n";
+    let (code, report) = scan_with_options(&[("app.py", source)], &["--no-grep-verify"]);
+    assert_eq!(code, 0, "{report}");
+    let unused = findings(&report, "unused_functions");
+    assert_eq!(unused.len(), 1, "{report}");
+    assert_eq!(unused[0]["full_name"], "app.Renderer.draw", "{report}");
+}
+
+#[test]
+fn bounded_attribute_hook_runs_only_for_missing_members() {
+    let source = "def fallback(): return 2\n\
+                  class Router:\n\
+                  \x20   def __getattr__(self, name): return fallback\n\
+                  \x20   def present(self): return 1\n";
+    for (name, used, unused) in [
+        ("present", "app.Router.present", "app.fallback"),
+        ("absent", "app.fallback", "app.Router.present"),
+    ] {
+        let source = format!("{source}getattr(Router(), '{name}')()\n");
+        let (code, report) = scan_with_options(&[("app.py", &source)], &["--no-grep-verify"]);
+        assert_eq!(code, 0, "{report}");
+        let definitions = report["definitions"].as_object().unwrap();
+        assert!(
+            definitions.values().any(|row| row["name"] == used
+                && row["dispatch_callers"][0]["kind"] == "finite_dispatch_call"),
+            "{report}"
+        );
+        assert!(
+            findings(&report, "unused_functions")
+                .iter()
+                .any(|row| row["full_name"] == unused),
+            "{report}"
+        );
+    }
+}
+
+#[test]
 fn literal_globals_require_the_original_builtins_namespace() {
     let source = "__builtins__ = {}\nimport json\n\
                   def lookup(): return globals()['json']\nlookup()\n";

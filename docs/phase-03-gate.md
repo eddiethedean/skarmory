@@ -286,7 +286,9 @@ receiver and verify the presence or absence of the exact native call edges.
 
 The native model follows literal and computed attribute names on bounded
 source receivers, selected global namespace entries, and class-owned lookup
-tables. It follows keyword and positional `http_client` arguments to
+tables. It follows class-table writes across a proven module initialization
+order and invokes a bounded `__getattr__` hook only when the member is missing.
+It follows keyword and positional `http_client` arguments to
 `m3u8.load` when it can establish the source client's `download` method.
 The callback cases include dormant and rooted cycles, a client that calls a
 source plugin selected by a literal registry, and a source-library wrapper

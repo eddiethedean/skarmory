@@ -88,6 +88,8 @@ enum Datum {
     UnknownTruth,
     Generator,
     Opaque,
+    Identity,
+    IdentityFactory,
     EmptyDictionaryFactory,
     BuiltinsModule,
     ImportlibModule,
@@ -387,22 +389,22 @@ impl<'a> Graph<'a> {
         }
         // Multiple entry modules may be inspected in any order when their
         // initialization can only affect their own namespaces.
-        let initializers = (0..self.files.len())
+        let initializers: Vec<_> = (0..self.files.len())
             .filter(|&file| {
                 self.scopes[file]
                     .body
                     .iter()
                     .any(|statement| !passive_initializer(statement))
             })
-            .take(2)
-            .count();
-        if !registry_syntax && initializers == 0 {
+            .collect();
+        if !registry_syntax && initializers.is_empty() {
             return false;
         }
-        let independent_initializers = initializers > 1;
-        if independent_initializers && !packages.is_empty() {
+        if initializers.len() > 1 && !packages.is_empty() {
             return false;
         }
+        let independent_initializers =
+            initializers.len() > 1 && !self.ordered_registry_initializers(&initializers);
         let type_context = self.scopes.iter().enumerate().find_map(|(scope, facts)| {
             facts
                 .body
@@ -559,6 +561,41 @@ impl<'a> Graph<'a> {
         true
     }
 
+    fn ordered_registry_initializers(&self, initializers: &[ScopeId]) -> bool {
+        // Each initializer's unconditional import prefix runs before its
+        // first effect. A total order through those imports makes shared
+        // mutation independent of which module is loaded first.
+        let imports: Vec<Vec<_>> = (0..self.files.len())
+            .map(|file| {
+                self.scopes[file]
+                    .body
+                    .iter()
+                    .take_while(|statement| passive_initializer(statement))
+                    .filter_map(|statement| match &statement.kind {
+                        StatementKind::Import(import)
+                            if import.level == 0 && !import.wildcard_member =>
+                        {
+                            self.modules.get(import.module.as_str()).copied()
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect();
+        let dependencies: Vec<_> = initializers
+            .iter()
+            .map(|&file| initializer_dependencies(&imports, file))
+            .collect();
+        initializers.iter().enumerate().all(|(index, &file)| {
+            initializers[..index]
+                .iter()
+                .enumerate()
+                .all(|(prior, &other)| {
+                    dependencies[index].contains(&other) || dependencies[prior].contains(&file)
+                })
+        })
+    }
+
     fn prove_input_dispatch(
         &self,
         keys: Vec<Rc<str>>,
@@ -670,6 +707,17 @@ fn passive_initializer(statement: &Statement) -> bool {
         StatementKind::Evaluate(expr) => matches!(expr.kind, ExpressionKind::Text(_)),
         _ => false,
     }
+}
+
+fn initializer_dependencies(imports: &[Vec<ScopeId>], file: ScopeId) -> BTreeSet<ScopeId> {
+    let mut pending = vec![file];
+    let mut dependencies = BTreeSet::new();
+    while let Some(file) = pending.pop() {
+        if dependencies.insert(file) {
+            pending.extend(imports[file].iter().copied());
+        }
+    }
+    dependencies
 }
 
 fn passthrough_factory(definition: &Definition) -> bool {
@@ -998,6 +1046,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                                 return None;
                             }
                             *slot = value;
+                            self.selected = true;
                             continue;
                         }
                         Datum::Module(module)
@@ -1303,7 +1352,10 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     };
                     let name = method.name.text.as_str();
                     if !method.decorators.is_empty()
-                        || (name.starts_with("__") && name != "__init__" && !is_private_name(name))
+                        || (name.starts_with("__")
+                            && name != "__init__"
+                            && !(name == "__getattr__" && bounded_missing_attribute_hook(method))
+                            && !is_private_name(name))
                     {
                         return None;
                     }
@@ -1520,6 +1572,11 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                 [Datum::Table(id)] => self.copy_table(*id),
                 _ => None,
             },
+            Datum::IdentityFactory => {
+                self.selected = true;
+                Some(Datum::Identity)
+            }
+            Datum::Identity if args.len() == 1 => args.pop(),
             Datum::EmptyDictionaryFactory if args.is_empty() => {
                 self.selected = true;
                 self.alloc_table(Table::default())
@@ -1577,7 +1634,10 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     REFLECTED_MEMBER
                 },
             ),
-            Datum::Instance(instance) => (self.instance_member(instance, name)?, REFLECTED_MEMBER),
+            Datum::Instance(instance) => (
+                self.read_instance_member(frame, instance, name)?,
+                REFLECTED_MEMBER,
+            ),
             _ => return None,
         };
         if let Some(Datum::Function(function, _)) = value {
@@ -1680,6 +1740,31 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     value => value,
                 }),
         )
+    }
+
+    fn read_instance_member(
+        &mut self,
+        frame: usize,
+        id: usize,
+        name: &str,
+    ) -> Option<Option<Datum>> {
+        let member = self.instance_member(id, name)?;
+        if member.is_some() {
+            return Some(member);
+        }
+        let Some(Datum::Function(hook, None)) =
+            self.class_member(self.instances[id].class, "__getattr__")
+        else {
+            return Some(None);
+        };
+        self.selected = true;
+        self.call(
+            frame,
+            Datum::Function(hook, Some(id)),
+            vec![Datum::Text(Rc::from(name))],
+            Vec::new(),
+        )
+        .map(Some)
     }
 
     fn mro(&mut self, mut class: Type) -> Option<Datum> {
@@ -1835,6 +1920,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             ExpressionKind::ConstantLambda | ExpressionKind::NullaryConstantLambda => {
                 Some(Datum::Opaque)
             }
+            ExpressionKind::VariadicIdentityFactoryLambda => Some(Datum::IdentityFactory),
             ExpressionKind::DeferredLambda(body) if matches!(&body.kind, ExpressionKind::Dictionary(items) if items.is_empty()) => {
                 Some(Datum::EmptyDictionaryFactory)
             }
@@ -1878,7 +1964,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                 Datum::SysModule if member == "argv" => Some(Datum::Argv),
                 Datum::SysModule if member == "modules" => Some(Datum::SysModules),
                 Datum::Instance(id) if !member.starts_with("__") => {
-                    self.instance_member(id, member).flatten()
+                    self.read_instance_member(frame, id, member).flatten()
                 }
                 Datum::Type(class) if member == "__mro__" => self.mro(class),
                 Datum::Type(class) if member == "__name__" => {
@@ -2183,6 +2269,13 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             })
             .or(default)
     }
+}
+
+fn bounded_missing_attribute_hook(method: &Definition) -> bool {
+    field_dispatch::plain_method(method, 2)
+        && matches!(body_without_docstring(method),
+            [Statement { kind: StatementKind::Return(Some(value)), .. }]
+                if matches!(value.kind, ExpressionKind::Name(_)))
 }
 
 impl Key {

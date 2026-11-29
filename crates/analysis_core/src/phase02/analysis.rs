@@ -5999,7 +5999,9 @@ impl<'a> Graph<'a> {
             ExpressionKind::Scalar(_) | ExpressionKind::None => Value::Scalar,
             ExpressionKind::ConstantLambda => Value::ConstantFunction,
             ExpressionKind::NullaryConstantLambda => Value::NullaryConstantFunction,
-            ExpressionKind::IdentityLambda => Value::Unknown,
+            ExpressionKind::IdentityLambda | ExpressionKind::VariadicIdentityFactoryLambda => {
+                Value::Unknown
+            }
             ExpressionKind::IdentityDefaultLambda(default) => Value::IdentityDefaultFunction(
                 Box::new(self.identity(scope, default, default.at, depth + 1)),
             ),
@@ -8782,6 +8784,7 @@ impl<'a> Graph<'a> {
             ExpressionKind::ConstantLambda
             | ExpressionKind::NullaryConstantLambda
             | ExpressionKind::IdentityLambda
+            | ExpressionKind::VariadicIdentityFactoryLambda
             | ExpressionKind::IdentityDecoratorLambda
             | ExpressionKind::DeferredLambda(_)
             | ExpressionKind::DeferredBoolLambda
@@ -15093,6 +15096,7 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
             | ExpressionKind::LiteralTextSet(_)
             | ExpressionKind::DeferredCallbackLambda
             | ExpressionKind::IdentityLambda
+            | ExpressionKind::VariadicIdentityFactoryLambda
             | ExpressionKind::EmptyListComprehension
             | ExpressionKind::IdentityDecoratorLambda => {}
         }
