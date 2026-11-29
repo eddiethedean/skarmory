@@ -69,6 +69,8 @@ pub(super) struct Mutations {
     command_namespaces: BTreeSet<ScopeId>,
     module_globals: BTreeMap<ScopeId, BTreeMap<String, Vec<Write>>>,
     property_global_writers: BTreeMap<ScopeId, (Location, Value)>,
+    property_global_setters: BTreeSet<ScopeId>,
+    property_factory_code: BTreeMap<SymbolId, Vec<Write>>,
     flask_global_setters: BTreeSet<ScopeId>,
     command_code: BTreeMap<SymbolId, Vec<Write>>,
     django_command_installers: BTreeSet<(ScopeId, [usize; 2])>,
@@ -283,6 +285,7 @@ impl<'a> Graph<'a> {
         for scope in self.files.len()..self.scopes.len() {
             self.index_deferred_proof_writes(scope, self.scopes[scope].body);
         }
+        self.index_property_global_setters();
         self.index_parameter_proof_writes();
         self.read = reads;
     }
@@ -1513,7 +1516,8 @@ impl<'a> Graph<'a> {
     ) {
         if member == "__code__"
             && let Some(value) = value
-            && self.index_flask_login_code(file, at, receiver, value, conditional)
+            && (self.index_flask_login_code(file, at, receiver, value, conditional)
+                || !conditional && self.index_property_factory_code(file, at, receiver, value))
         {
             return;
         }
@@ -2491,6 +2495,71 @@ impl<'a> Graph<'a> {
         true
     }
 
+    fn index_property_factory_code(
+        &mut self,
+        file: ScopeId,
+        at: Location,
+        receiver: &Expression,
+        value: &Expression,
+    ) -> bool {
+        let ExpressionKind::Member(replacement, member) = &value.kind else {
+            return false;
+        };
+        if member != "__code__" {
+            return false;
+        }
+        let Value::Callable(target) = self.probe_identity(file, receiver, at) else {
+            return false;
+        };
+        let Value::Callable(replacement) = self.probe_identity(file, replacement, at) else {
+            return false;
+        };
+        let Binding::Definition(definition, _) = self.symbols[replacement.target].binding else {
+            return false;
+        };
+        if [target, replacement].iter().any(|call| {
+            call.verified
+                || !matches!(call.receiver, Receiver::Ordinary)
+                || self.symbols[call.target].scope != file
+        }) || !field_dispatch::plain_method(definition, 0)
+            || !matches!(body_without_docstring(definition), [Statement {
+                kind: StatementKind::Return(Some(value)), ..
+            }] if closures::inert_default(value))
+            || !self.property_factory_definition(target.target)
+        {
+            return false;
+        }
+        self.record_source_receiver_write(file, at, &Value::Callable(target), Some("__code__"));
+        self.mutations
+            .property_factory_code
+            .entry(target.target)
+            .or_default()
+            .push(Write {
+                file,
+                at,
+                value: MemberWriteValue::Replacement(Value::NullaryConstantFunction),
+            });
+        self.mutations.modeled.insert((file, position(at)));
+        self.edge(file, replacement.target, "code_reference", "certain");
+        true
+    }
+
+    pub(super) fn property_factory_call_target(
+        &self,
+        function: SymbolId,
+        access: (ScopeId, Location),
+    ) -> Option<Value> {
+        let origin = self.symbols[function].scope;
+        match self.write_value(
+            self.mutations.property_factory_code.get(&function)?,
+            Some(origin),
+            access,
+        )? {
+            MemberWriteValue::Replacement(value) => Some(value),
+            _ => Some(Value::Unknown),
+        }
+    }
+
     pub(super) fn walk_modeled_mock_start(
         &mut self,
         scope: ScopeId,
@@ -2950,6 +3019,83 @@ impl<'a> Graph<'a> {
             return Some(Value::Unknown);
         }
         None
+    }
+
+    fn index_property_global_setters(&mut self) {
+        if !self.scopes.iter().any(|scope| {
+            matches!(scope.body, [
+            Statement { kind: StatementKind::SetGlobalName { name, .. }, .. }
+        ] if name.text == "property")
+        }) {
+            return;
+        }
+        for scope in self.files.len()..self.scopes.len() {
+            let [
+                first,
+                Statement {
+                    kind: StatementKind::Return(Some(_)),
+                    ..
+                },
+            ] = self.scopes[scope].body
+            else {
+                continue;
+            };
+            let StatementKind::Evaluate(Expression {
+                kind:
+                    ExpressionKind::Call {
+                        function,
+                        arguments,
+                        keywords,
+                    },
+                ..
+            }) = &first.kind
+            else {
+                continue;
+            };
+            if !arguments.is_empty()
+                || !keywords.is_empty()
+                || !matches!(function.kind, ExpressionKind::Name(_))
+            {
+                continue;
+            }
+            let Value::Callable(call) = self.probe_identity(scope, function, first.at) else {
+                continue;
+            };
+            let Binding::Definition(definition, setter) = self.symbols[call.target].binding else {
+                continue;
+            };
+            let [
+                Statement {
+                    kind: StatementKind::SetGlobalName { name, value },
+                    ..
+                },
+            ] = definition.body.as_slice()
+            else {
+                continue;
+            };
+            if call.verified
+                || !matches!(call.receiver, Receiver::Ordinary)
+                || self.scopes[setter].file != self.scopes[scope].file
+                || !field_dispatch::plain_method(definition, 0)
+                || name.text != "property"
+                || !matches!(
+                    value.kind,
+                    ExpressionKind::ConstantLambda | ExpressionKind::NullaryConstantLambda
+                )
+                || self.source_function_may_change(call.target, (scope, first.at))
+            {
+                continue;
+            }
+            let replacement = self.probe_identity(setter, value, value.at);
+            self.mutations
+                .property_global_writers
+                .insert(scope, (first.at, replacement));
+            self.mutations.property_global_setters.insert(setter);
+        }
+    }
+
+    pub(super) fn modeled_property_global_setter(&self, scope: ScopeId) -> bool {
+        self.mutations.property_global_setters.contains(&scope)
     }
 
     pub(super) fn property_globals(

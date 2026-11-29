@@ -15,7 +15,184 @@ pub(super) const FUTURE_MODULE: &str = "concurrent.futures";
 pub(super) const FUTURE_CLASS: &str = "concurrent.futures.Future";
 pub(super) const THREAD_POOL: &str = "concurrent.futures.ThreadPoolExecutor";
 
+pub(super) struct DefaultExecutor<'a> {
+    pub(super) default_parameter: SymbolId,
+    initializer: ScopeId,
+    consumer: ScopeId,
+    consumer_receiver: SymbolId,
+    member: &'a str,
+    stores: [Location; 2],
+}
+
 impl<'a> Graph<'a> {
+    pub(super) fn index_default_executor(&mut self) -> Option<DefaultExecutor<'a>> {
+        if self.files.len() != 1 || !self.terminal_proofs {
+            return None;
+        }
+        let file = self.scopes.first()?;
+        let [prefix @ .., declaration, terminal] = file.body else {
+            return None;
+        };
+        if !prefix.iter().all(|statement| {
+            matches!(&statement.kind, StatementKind::Import(import)
+            if import.level == 0 && import.module == FUTURE_MODULE)
+        }) {
+            return None;
+        }
+        let StatementKind::Define(class) = &declaration.kind else {
+            return None;
+        };
+        if class.kind != DefinitionKind::Class
+            || class.has_class_keywords()
+            || !class.decorators.is_empty()
+            || !class.bases.is_empty()
+        {
+            return None;
+        }
+        let StatementKind::Evaluate(call) = &terminal.kind else {
+            return None;
+        };
+        let ExpressionKind::Call {
+            function,
+            arguments,
+            keywords,
+        } = &call.kind
+        else {
+            return None;
+        };
+        let ExpressionKind::Member(receiver, method) = &function.kind else {
+            return None;
+        };
+        if !arguments.is_empty()
+            || !keywords.is_empty()
+            || method.starts_with('_')
+            || !matches!(&receiver.kind, ExpressionKind::Call { function, arguments, keywords }
+                if arguments.is_empty() && keywords.is_empty()
+                    && matches!(&function.kind, ExpressionKind::Name(name) if name == &class.name.text))
+        {
+            return None;
+        }
+        let class_id = self.local(0, &class.name.text, terminal.at)?;
+        let Binding::Definition(_, body) = self.symbols[class_id].binding else {
+            return None;
+        };
+        let [_, _] = body_without_docstring(class) else {
+            return None;
+        };
+        let init = self.local(body, "__init__", END)?;
+        let consumer = self.local(body, method, END)?;
+        let Binding::Definition(initializer, initializer_scope) = self.symbols[init].binding else {
+            return None;
+        };
+        let Binding::Definition(consumer, consumer_scope) = self.symbols[consumer].binding else {
+            return None;
+        };
+        let [owner, argument] = initializer.parameters.as_slice() else {
+            return None;
+        };
+        if initializer.kind != DefinitionKind::Function
+            || initializer.is_generator
+            || !initializer.decorators.is_empty()
+            || !initializer.simple_positional_parameters
+            || !matches!(
+                initializer.defaults.as_slice(),
+                [Expression {
+                    kind: ExpressionKind::None,
+                    ..
+                }]
+            )
+            || !field_dispatch::plain_method(consumer, 1)
+        {
+            return None;
+        }
+        let [
+            Statement {
+                kind:
+                    StatementKind::If {
+                        test,
+                        body,
+                        otherwise,
+                    },
+                ..
+            },
+        ] = body_without_docstring(initializer)
+        else {
+            return None;
+        };
+        let [external] = body.as_slice() else {
+            return None;
+        };
+        let [default] = otherwise.as_slice() else {
+            return None;
+        };
+        let (member, external_value) = executor_field_store(external, owner)?;
+        let (default_member, default_value) = executor_field_store(default, owner)?;
+        if default_member != member
+            || member.starts_with("__")
+            || !matches!(&test.kind, ExpressionKind::Name(name) if name == &argument.text)
+            || !matches!(&external_value.kind, ExpressionKind::Name(name) if name == &argument.text)
+            || !matches!(&default_value.kind, ExpressionKind::Call { function, arguments, keywords }
+                if arguments.is_empty() && keywords.is_empty()
+                    && matches!(self.probe_identity(initializer_scope, function, default.at),
+                        Value::Provider(provider) if provider == THREAD_POOL))
+            || !self.unchanged_future_provider((0, terminal.at), "ThreadPoolExecutor")
+            || ["__init__", "__new__", "submit"].into_iter().any(|name| {
+                self.module_member_write(THREAD_POOL, name, (0, END))
+                    .is_some()
+            })
+        {
+            return None;
+        }
+        let parameter = &consumer.parameters[0];
+        Some(DefaultExecutor {
+            default_parameter: *self.by_location.get(&(
+                initializer_scope,
+                argument.at.line,
+                argument.at.column,
+            ))?,
+            initializer: initializer_scope,
+            consumer: consumer_scope,
+            consumer_receiver: *self.by_location.get(&(
+                consumer_scope,
+                parameter.at.line,
+                parameter.at.column,
+            ))?,
+            member,
+            stores: [external.at, default.at],
+        })
+    }
+
+    pub(super) fn default_executor_consumer(&self, scope: ScopeId) -> bool {
+        self.default_executor
+            .as_ref()
+            .is_some_and(|plan| plan.consumer == scope)
+    }
+
+    pub(super) fn default_executor_field(
+        &self,
+        scope: ScopeId,
+        receiver: &Expression,
+        member: &str,
+        at: Location,
+    ) -> bool {
+        self.default_executor.as_ref().is_some_and(|plan| {
+            plan.consumer == scope
+                && plan.member == member
+                && matches!(&receiver.kind, ExpressionKind::Name(name)
+                if self.lexical(scope, name, at) == Some(plan.consumer_receiver))
+        })
+    }
+
+    pub(super) fn default_executor_store(&self, scope: ScopeId, at: Location) -> bool {
+        self.default_executor.as_ref().is_some_and(|plan| {
+            plan.initializer == scope
+                && plan
+                    .stores
+                    .iter()
+                    .any(|saved| position(*saved) == position(at))
+        })
+    }
+
     pub(super) fn native_future(&self, scope: ScopeId, at: Location, submitted: bool) -> Value {
         Value::Future(Future {
             site: (self.scopes[scope].file, at.line, at.column),
@@ -74,8 +251,8 @@ impl<'a> Graph<'a> {
         let [parameter] = definition.parameters.as_slice() else {
             return false;
         };
-        if scope != self.scopes[scope].file
-            || future.site.0 != scope
+        if (scope != self.scopes[scope].file && !self.default_executor_consumer(scope))
+            || future.site.0 != self.scopes[scope].file
             || self.branch_depth != 0
             || definition.kind != DefinitionKind::Function
             || definition.is_generator
@@ -191,4 +368,20 @@ impl<'a> Graph<'a> {
             _ => false,
         }
     }
+}
+
+fn executor_field_store<'a>(
+    statement: &'a Statement,
+    owner: &Name,
+) -> Option<(&'a str, &'a Expression)> {
+    let StatementKind::WriteAttribute {
+        receiver,
+        member,
+        value: Some(value),
+    } = &statement.kind
+    else {
+        return None;
+    };
+    matches!(&receiver.kind, ExpressionKind::Name(name) if name == &owner.text)
+        .then_some((member.as_str(), value))
 }

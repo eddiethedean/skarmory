@@ -201,14 +201,18 @@ def verify_class_binding_evidence(case, report):
         if native != declarations or any(file != "paths.py" for file, _, _ in native):
             raise ValueError("Native ctypes field evidence has a different declaration owner")
     elif case["source"] == _FUTURE_SOURCE:
-        retained = "registers_only_its_function" in case["id"]
+        expected_name = None
+        if "registers_only_its_function" in case["id"]:
+            expected_name = "app.callback"
+        elif case["id"].endswith("::test_executor_member_submit_preserves_registered_callback"):
+            expected_name = "app.Runner.run._callback"
         attached = {(row["file"], row["line"], row["name"]) for row in definitions
                     if row.get("declaration") == "future_callback_attachment"}
         expected = {(row["file"], row["line"], row["name"]) for row in definitions
-                    if retained and row["name"] == "app.callback"}
+                    if row["name"] == expected_name}
         dispatched = {(row["file"], row["line"], row["qualified_name"]) for row in evidence
                       if any(item["kind"] == "future_callback_dispatch" for item in row["evidence"])}
-        if len(expected) != int(retained) or attached != expected or dispatched != expected:
+        if len(expected) != int(expected_name is not None) or attached != expected or dispatched != expected:
             raise ValueError("Native Future evidence attached or dispatched a different callback")
     elif case["source"] == _TYPING_SOURCE:
         if not any(row["name"] == "app.Repo" and row.get("declaration") == "typing_protocol"

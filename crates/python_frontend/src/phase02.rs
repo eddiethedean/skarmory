@@ -1934,6 +1934,12 @@ impl Lowering<'_> {
                         && target.id.as_str() == name.as_str()
                         && (matches!(assign.value.as_ref(), Expr::Name(_))
                             || self.4
+                                && name.as_str() == "property"
+                                && matches!(assign.value.as_ref(), Expr::Lambda(lambda)
+                                    if matches!(lambda.body.as_ref(), Expr::NumberLiteral(_) | Expr::StringLiteral(_) | Expr::NoneLiteral(_))
+                                        && lambda.parameters.as_ref().is_none_or(|parameters|
+                                            parameters.iter_non_variadic_params().all(|param| param.default.is_none())))
+                            || self.4
                                 && matches!(
                                     self.1,
                                     SyntaxScope::Function | SyntaxScope::AsyncFunction
@@ -2254,6 +2260,15 @@ impl Lowering<'_> {
                             annotation: None,
                         }
                     }
+                }
+                Stmt::AnnAssign(node)
+                    if self.4
+                        && matches!(self.1, SyntaxScope::Function | SyntaxScope::AsyncFunction)
+                        && matches!(node.target.as_ref(), Expr::Attribute(_))
+                        && let Some(value) = node.value.as_deref() =>
+                {
+                    // An attribute annotation inside a function is never evaluated.
+                    self.write_target(&node.target, Some(expression(value)?), next)?
                 }
                 Stmt::AnnAssign(node) => StatementKind::Assign {
                     names: vec![self.target(&node.target)?],

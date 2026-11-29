@@ -872,6 +872,7 @@ pub(super) fn analyze_with_verification(
         declaration_contracts: BTreeMap::new(),
         class_global_symbols: BTreeSet::new(),
         future_callbacks: BTreeMap::new(),
+        default_executor: None,
         future_callback_parameters: BTreeMap::new(),
         future_decorated: BTreeSet::new(),
         completed_futures: BTreeSet::new(),
@@ -989,6 +990,7 @@ pub(super) fn analyze_with_verification(
     graph.index_base_classes();
     if phase03 {
         graph.index_typing_protocols();
+        graph.default_executor = graph.index_default_executor();
         graph.index_property_declarations();
         graph.index_django_global_writes();
         graph.index_failed_flask_provider_initializers();
@@ -1201,6 +1203,7 @@ struct Graph<'a> {
     declaration_contracts: BTreeMap<SymbolId, &'static str>,
     class_global_symbols: BTreeSet<SymbolId>,
     future_callbacks: BTreeMap<futures::Future, Vec<SymbolId>>,
+    default_executor: Option<futures::DefaultExecutor<'a>>,
     future_callback_parameters: BTreeMap<SymbolId, futures::Future>,
     future_decorated: BTreeSet<SymbolId>,
     completed_futures: BTreeSet<futures::Future>,
@@ -3069,6 +3072,13 @@ impl<'a> Graph<'a> {
             Binding::Variable(None, _) => Value::Unknown,
             Binding::Deleted => Value::DeletedModuleBinding,
             Binding::Parameter => {
+                if self
+                    .default_executor
+                    .as_ref()
+                    .is_some_and(|plan| plan.default_parameter == id)
+                {
+                    return Value::None;
+                }
                 if let Some(&future) = self.future_callback_parameters.get(&id) {
                     return Value::Future(future);
                 }
@@ -5049,6 +5059,12 @@ impl<'a> Graph<'a> {
         depth: usize,
     ) -> Value {
         let value = self.identity(scope, expression, before, depth);
+        if let Value::Callable(call) = &value
+            && let Some(replacement) =
+                self.property_factory_call_target(call.target, (scope, before))
+        {
+            return replacement;
+        }
         if let Value::Method(site, ObjectKind::FlaskLoginManager, method) = &value
             && let Some(code) = self.flask_login_code_at_call(*site, method, (scope, before))
         {
@@ -5416,6 +5432,9 @@ impl<'a> Graph<'a> {
                 Value::Unknown
             }
             ExpressionKind::Member(receiver, name) => {
+                if self.default_executor_field(scope, receiver, name, before) {
+                    return Value::Executor(true);
+                }
                 let base = recurse(self, receiver);
                 if let ValueEvaluation::Lazy {
                     execution_scope, ..
@@ -5967,7 +5986,8 @@ impl<'a> Graph<'a> {
                     Value::Scalar
                 }
                 Value::Submit(true)
-                    if scope == self.scopes[scope].file
+                    if (scope == self.scopes[scope].file
+                        || self.default_executor_consumer(scope))
                         && !arguments.is_empty()
                         && self.unchanged_future_provider((scope, before), "Future") =>
                 {
@@ -10580,7 +10600,9 @@ impl<'a> Graph<'a> {
                     }
                 }
                 StatementKind::SetGlobalName { value, .. } => {
-                    if self.proved_closure_cell_write(scope).is_some() {
+                    if self.proved_closure_cell_write(scope).is_some()
+                        || self.modeled_property_global_setter(scope)
+                    {
                         self.walk(scope, value, at);
                     } else {
                         self.record_django_global_write(scope, value, at);
@@ -10676,6 +10698,7 @@ impl<'a> Graph<'a> {
                             || self.record_stdlib_module_publication(scope, statement)
                             || self.plain_first_instance_field_store(scope, statement)
                             || self.modeled_subclass_store(scope)
+                            || self.default_executor_store(scope, at)
                             || self.inert_builtin_property_replacement(scope, statement)
                             || self.source_instance_replacement_store(scope, statement));
                     let form_field_write =
