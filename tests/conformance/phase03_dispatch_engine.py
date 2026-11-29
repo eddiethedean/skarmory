@@ -11,6 +11,7 @@ from phase03_dispatch import FINITE_SOURCE, PATTERNS_SOURCE, REGISTRATION_SOURCE
 from phase03_registry import ENGINE_TEST
 
 ENGINE_PROOF = "native-finite-dispatch-admission-and-cache"
+DYNAMIC_SOURCE = "test/test_dead_code_dynamic_dispatch.py"
 UNSUPPORTED = "test_unsupported_reflection_skips_project_dispatch_work"
 CUSTOM = "test_custom_inherited_attribute_access_is_not_a_finite_native_proof"
 EMPTY = "test_empty_dispatch_edges_skip_active_graph_walk"
@@ -23,6 +24,13 @@ PATTERN_CONTROLS = {
     "TestGetAttrFStringPattern::test_inline_fstring_marks_matching_defs": (60, "export_csv", "export_json"),
     "TestGetAttrFStringPattern::test_non_matching_defs_not_marked": (86, "export_csv"),
 }
+STRING_CONTROLS = {
+    "TestFormatInGetattr::test_format_pattern": (522, "handle_open", 'dispatch("open")'),
+    "TestRightSideConcat::test_right_side_concat_pattern": (505, "handler_impl", "load_handler()"),
+}
+CONTEXT = "TestContextTracking::test_attr_context_tracked"
+COMPUTED = "test_fully_computed_getattr_name_registers_no_wildcard_pattern"
+BASE_CLASSES = "TestInitSubclassRegistry::test_base_classes_populated"
 
 
 def _variants(function, values, lines, source=FINITE_SOURCE):
@@ -63,6 +71,19 @@ ENGINE_CASES = {
         f"{PATTERNS_SOURCE}::{function}": (function, tuple(targets), [f"{PATTERNS_SOURCE}:{line}"])
         for function, (line, *targets) in PATTERN_CONTROLS.items()
     },
+    **{
+        f"{PATTERNS_SOURCE}::{function}": (function, (target, caller), [f"{PATTERNS_SOURCE}:{line}"])
+        for function, (line, target, caller) in STRING_CONTROLS.items()
+    },
+    f"{PATTERNS_SOURCE}::{CONTEXT}": (
+        CONTEXT, None, [f"{PATTERNS_SOURCE}:{line}" for line in (428, 430, 431)],
+    ),
+    f"{DYNAMIC_SOURCE}::{COMPUTED}": (
+        COMPUTED, None, [f"{DYNAMIC_SOURCE}:{line}" for line in (462, 463)],
+    ),
+    f"{PATTERNS_SOURCE}::{BASE_CLASSES}": (
+        BASE_CLASSES, None, [f"{PATTERNS_SOURCE}:{line}" for line in (154, 155)],
+    ),
 }
 
 
@@ -98,6 +119,12 @@ def replay_dispatch_engine(key, source, fixture, argv, env, trace):
             "lookups": sorted((row["qualified_name"], edge["kind"])
                               for row in report["dead_code_evidence"]["symbols"] for edge in row["evidence"]
                               if edge["kind"] in {"global_namespace_reference", "finite_reflective_member"}),
+            "direct": sorted(row["qualified_name"] for row in report["dead_code_evidence"]["symbols"]
+                             if any(edge["kind"] == "direct_call" for edge in row["evidence"])),
+            "class_evidence": sorted((row["qualified_name"], edge["kind"])
+                                     for row in report["dead_code_evidence"]["symbols"] for edge in row["evidence"]
+                                     if edge["kind"] in {"base_class", "subclass_hook"}),
+            "classes": sorted(row["name"] for row in report["definitions"].values() if row["type"] == "class"),
         }
         stages[label] = (outcome, evidence)
         return evidence
@@ -176,18 +203,28 @@ def replay_dispatch_engine(key, source, fixture, argv, env, trace):
             raise ValueError("The positive registration control did not retain its exact declaration")
         return []
 
-    def inspect_pattern_control():
+    def frozen_code(original):
         import ast
         import inspect
+        import textwrap
 
+        body = inspect.getsource(original)
+        if function == COMPUTED:
+            definition, = ast.parse(body).body
+        else:
+            owner_block, = ast.parse("if True:\n" + body).body
+            definition, = owner_block.body
+        assignment, = [statement.value for statement in definition.body
+                       if isinstance(statement, ast.Assign)
+                       and any(isinstance(target, ast.Name) and target.id == "code" for target in statement.targets)]
+        if function == COMPUTED:
+            return textwrap.dedent(ast.literal_eval(assignment.args[0]))
+        return ast.literal_eval(assignment)
+
+    def inspect_pattern_control():
         owner, method = function.split("::", 1)
-        instance = source[owner]()
-        original = getattr(instance, method)
-        owner_block, = ast.parse("if True:\n" + inspect.getsource(original)).body
-        definition, = owner_block.body
-        code, = [ast.literal_eval(statement.value) for statement in definition.body
-                 if isinstance(statement, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "code"
-                                                             for target in statement.targets)]
+        original = getattr(source[owner](), method)
+        code = frozen_code(original)
         (fixture / "mymod.py").write_text(code, encoding="utf-8")
         observed = probe("original", fixture)
         targets = {f"mymod.{target}" for target in value}
@@ -219,12 +256,86 @@ def replay_dispatch_engine(key, source, fixture, argv, env, trace):
         sys.settrace(trace)
         original()
 
+    def inspect_computed_names():
+        if function == COMPUTED:
+            original = source[function]
+        else:
+            owner, method = function.split("::", 1)
+            original = getattr(source[owner](), method)
+        code = frozen_code(original)
+        (fixture / "mymod.py").write_text(code, encoding="utf-8")
+        observed = probe("original", fixture)
+        if observed["calls"] or observed["lookups"]:
+            raise ValueError("The original source resolved an unbound or dormant reflective receiver")
+        control = fixture / "ordinary"
+        control.mkdir()
+        if function == CONTEXT:
+            twin = code.replace("obj.run()", "Foo().run()")
+            if (observed["coverage"]["status"] != "incomplete"
+                or [(item["kind"], item["path"], item["line"]) for item in observed["coverage"]["issues"]]
+                != [("unresolved_call", "mymod.py", 6)]
+                or "mymod.Foo.run" in observed["direct"]):
+                raise ValueError("The unresolved member call lost its original call-site diagnostic")
+            expected = set()
+        elif function == COMPUTED:
+            methods = ("open", "_open", "private_open", "view_open")
+            twin = code + "\n" + "".join(f"    def {name}(self): pass\n" for name in (*methods, "view_stale"))
+            twin += '\nRouter().route("open", "private")\n'
+            expected = {(f"mymod.Router.{name}", "mymod.Router.route") for name in methods}
+        else:
+            target, caller = value
+            twin = ("import sys\nmodule = sys.modules[__name__]\n"
+                    f"def {target}(): pass\n"
+                    "def handle_stale(): pass\ndef other_impl(): pass\n" + code + "\n" + caller + "\n")
+            expected = {(f"mymod.{target}", "finite_reflective_member")}
+        (control / "mymod.py").write_text(twin, encoding="utf-8")
+        (control / "peer.py").write_text("class Peer:\n    def run(self): pass\n"
+                                            "    def view_open(self): pass\ndef handle_open(): pass\n"
+                                            "def handler_impl(): pass\n", encoding="utf-8")
+        active = probe("ordinary", control)
+        if active["coverage"]["status"] != "complete":
+            raise ValueError("The resolved receiver control did not complete")
+        if function == CONTEXT:
+            if not {"mymod.Foo.run"} <= set(active["direct"]) or "peer.Peer.run" in active["direct"]:
+                raise ValueError("A resolved call must retain its own method and no same-name peer")
+        elif function == COMPUTED:
+            if set(active["calls"]) != expected:
+                raise ValueError("Each computed method name must call exactly its bound target")
+        elif set(active["lookups"]) != expected or active["calls"]:
+            raise ValueError("The computed attribute must read exactly its own target")
+        sys.settrace(trace)
+        original()
+
+    def inspect_base_classes():
+        owner, method = function.split("::", 1)
+        original = getattr(source[owner](), method)
+        code = frozen_code(original)
+        (fixture / "mymod.py").write_text(code, encoding="utf-8")
+        observed = probe("original", fixture)
+        expected = {("mymod.Base", "base_class"), ("mymod.Base.__init_subclass__", "subclass_hook")}
+        if (observed["coverage"]["status"] != "complete"
+            or set(observed["class_evidence"]) != expected
+            or observed["classes"] != ["mymod.Base", "mymod.Child"]):
+            raise ValueError("The original child must resolve its base and execute the inherited hook")
+        control = fixture / "unrelated"
+        control.mkdir()
+        (control / "mymod.py").write_text(code.replace("class Child(Base):", "class Child:"), encoding="utf-8")
+        without_base = probe("unrelated", control)
+        if without_base["coverage"]["status"] != "complete" or without_base["class_evidence"]:
+            raise ValueError("An unrelated class must leave the hook dormant")
+        sys.settrace(trace)
+        original()
+
     previous = sys.gettrace()
     failure = None
     try:
         with pytest.MonkeyPatch.context() as monkeypatch:
             if function in PATTERN_CONTROLS:
                 inspect_pattern_control()
+            elif function in {*STRING_CONTROLS, COMPUTED, CONTEXT}:
+                inspect_computed_names()
+            elif function == BASE_CLASSES:
+                inspect_base_classes()
             elif function in {CONSTRUCTOR_PATCH, UNKNOWN_PATCH}:
                 original = source[function]
                 lookup = "find_method_registered_targets" if function == CONSTRUCTOR_PATCH else "find_patched_instance_methods"

@@ -318,6 +318,13 @@ reviewed replacements preserve the frozen assertion outcomes and require the
 exact native caller edges, isolated key controls, unchanged cache and worker
 results, and runtime output from the original fixture.
 
+For subclass registries, the native proof follows the inherited hook with
+the actual child class. It records declarations still present in a published
+table after initialization. The frozen transitive fixture raises
+`AttributeError` because `Intermediate.name` is missing. Its reviewed
+replacement retains the original failure and verifies a control that supplies
+the missing name and registers all three classes.
+
 ### Closure safety audit
 
 The release inventory requires all 26 cases in the pinned Skylos 5.7.0

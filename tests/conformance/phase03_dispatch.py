@@ -192,6 +192,23 @@ def verify_dispatch(case, target, options, report, scan):
         declared = {name for name, entries in evidence.items() if (REGISTRY_DECLARATION, "certain") in entries}
         if declared != names or evidence[callback] != {(REGISTRY_DECLARATION, "certain")}:
             raise ValueError("Named registry must record its registrar and callback without executing the callback")
+    elif source == PATTERNS_SOURCE and function == "TestInitSubclassRegistry::test_subclasses_not_flagged_unused":
+        declared = {
+            row["qualified_name"] for row in report["dead_code_evidence"]["symbols"]
+            if {"kind": "subclass_registry_declaration", "certainty": "certain"} in row["evidence"]
+        }
+        if declared != {"registry.EmailHandler", "registry.SlackHandler"}:
+            raise ValueError("The class hook must retain exactly the registered subclasses")
+    elif source == PATTERNS_SOURCE and function == "TestLocalRegistrationDecorators::test_plain_wrapper_decorator_does_not_mask_unused_function":
+        factory_names = {"mod.wraps", "mod.wraps.inner"}
+        evidence = {
+            row["qualified_name"]: {item["kind"] for item in row["evidence"]}
+            for row in report["dead_code_evidence"]["symbols"] if row["file"] == "mod.py"
+        }
+        if (not all("closed_registry_call" in evidence.get(name, ()) for name in factory_names)
+            or REGISTRY_DECLARATION in evidence.get("mod.still_dead", ())
+            or finite_calls(report)):
+            raise ValueError("The wrapping decorator must run without executing or registering the wrapped callback")
     elif source == PATTERNS_SOURCE and function == "TestUnderscoreVarargSuppression::test_underscore_args_not_flagged":
         parameters = {
             row["name"] for row in report["definitions"].values()

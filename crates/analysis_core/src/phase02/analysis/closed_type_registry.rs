@@ -143,6 +143,8 @@ enum Datum {
     Function(usize, Option<usize>),
     ReflectedFunction(usize, Option<usize>),
     Property(usize),
+    SubclassSuper(Type, Type),
+    SubclassHook(Type, Option<usize>),
     EnumMember(Type, i64),
     Instance(usize),
     Table(usize),
@@ -150,6 +152,7 @@ enum Datum {
     Tuple(Rc<[Datum]>),
     List(Rc<[Datum]>),
     CallbackList(usize),
+    Keywords(Rc<[(String, Datum)]>),
     Builtin(Builtin),
     Method(Box<Datum>, String),
 }
@@ -168,6 +171,7 @@ enum Builtin {
     SimpleNamespace,
     Setattr,
     Property,
+    Super,
 }
 
 #[derive(Clone)]
@@ -201,6 +205,7 @@ impl<'a> Function<'a> {
         let definition = self.definition;
         let positional = definition.positional_parameter_count;
         let variadic = definition.has_variadic_positional_parameter;
+        let keyword_rest = definition.has_variadic_keyword_parameter && !self.passthrough_factory;
         let parameters = if self.passthrough_factory {
             &definition.parameters[..1]
         } else {
@@ -217,24 +222,28 @@ impl<'a> Function<'a> {
         if variadic && !self.passthrough_factory {
             supplied[positional] = Some(Datum::Tuple(arguments.collect()));
         }
+        let named_end = parameters.len() - usize::from(keyword_rest);
+        let mut extra = Vec::<(String, Datum)>::new();
         for (name, value) in keywords {
-            let index = parameters
-                .iter()
-                .enumerate()
-                .find_map(|(index, parameter)| {
-                    (parameter.text == name && !(variadic && index == positional)).then_some(index)
-                });
+            let index = (definition.positional_only_parameter_count..named_end).find(|&index| {
+                parameters[index].text == name && !(variadic && index == positional)
+            });
             let Some(index) = index else {
                 if self.passthrough_factory {
                     continue;
                 }
+                if keyword_rest && !extra.iter().any(|(key, _)| key == name) {
+                    extra.push((name.to_owned(), value));
+                    continue;
+                }
                 return None;
             };
-            if index < definition.positional_only_parameter_count
-                || supplied[index].replace(value).is_some()
-            {
+            if supplied[index].replace(value).is_some() {
                 return None;
             }
+        }
+        if keyword_rest {
+            supplied[named_end] = Some(Datum::Keywords(extra.into()));
         }
         let mut defaults = self.defaults.iter();
         let first_keyword = positional + usize::from(variadic);
@@ -243,6 +252,7 @@ impl<'a> Function<'a> {
                 index >= definition.required_positional_parameter_count
             } else {
                 index >= first_keyword
+                    && index < named_end
                     && !definition
                         .required_keyword_only_parameters
                         .contains(&(index - first_keyword))
@@ -328,6 +338,7 @@ struct Proof<'graph, 'a> {
     callback_lists: Vec<Vec<Datum>>,
     decorator_argument: Option<(ScopeId, usize)>,
     registrations: BTreeSet<(ScopeId, SymbolId, usize)>,
+    subclass_registrations: BTreeSet<(ScopeId, SymbolId, usize, Key)>,
     iteration_values: Vec<(ScopeId, [usize; 2], Datum)>,
     steps: usize,
     step_limit: usize,
@@ -404,7 +415,13 @@ impl<'a> Graph<'a> {
                                     .and_then(EnumKind::from_name)
                                     .is_some())
                 }
-                StatementKind::Define(definition) => passthrough_factory(definition),
+                StatementKind::Define(definition) => {
+                    passthrough_factory(definition) || definition.name.text == "__init_subclass__"
+                }
+                StatementKind::Return(Some(Expression {
+                    kind: ExpressionKind::ForwardingCall { .. },
+                    ..
+                })) => true,
                 StatementKind::Assign {
                     value: Some(value), ..
                 } => nested_mapping(value),
@@ -892,6 +909,22 @@ fn passthrough_factory(definition: &Definition) -> bool {
             if matches!(&expr.kind, ExpressionKind::Name(name) if *name == parameter.text))
 }
 
+fn forwarding_wrapper(definition: &Definition) -> bool {
+    definition.positional_parameter_count == 0
+        && definition.has_variadic_positional_parameter
+        && definition.has_variadic_keyword_parameter
+        && matches!(
+            body_without_docstring(definition),
+            [Statement {
+                kind: StatementKind::Return(Some(Expression {
+                    kind: ExpressionKind::ForwardingCall { .. },
+                    ..
+                })),
+                ..
+            }]
+        )
+}
+
 fn passive_value(expr: &Expression) -> bool {
     match &expr.kind {
         ExpressionKind::Name(_)
@@ -960,6 +993,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             callback_lists: Vec::new(),
             decorator_argument: None,
             registrations: BTreeSet::new(),
+            subclass_registrations: BTreeSet::new(),
             iteration_values: Vec::new(),
             steps: 0,
             step_limit,
@@ -998,6 +1032,26 @@ impl<'graph, 'a> Proof<'graph, 'a> {
         }
         if !self.registrations.is_empty() {
             self.retain_published_callbacks();
+        }
+        for (scope, target, table, key) in &self.subclass_registrations {
+            if !matches!(self.tables[*table].entries.get(key), Some(Datum::Type(Type::Source(current))) if current == target)
+            {
+                continue;
+            }
+            if self.frames[..self.graph.files.len()]
+                .iter()
+                .zip(&self.modules)
+                .any(|(frame, state)| {
+                    *state == ModuleState::Ready
+                        && frame
+                            .slots
+                            .values()
+                            .any(|slot| matches!(slot.value, Datum::Table(id) if id == *table))
+                })
+            {
+                self.edges
+                    .insert((*scope, *target, "subclass_registry_declaration"));
+            }
         }
         self.steps <= self.step_limit && (self.unresolved_name.is_none() || self.uncertain_branch)
     }
@@ -1299,6 +1353,18 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     };
                     let key = self.expression(frame, key)?;
                     let key = self.key(key, 0)?;
+                    if let Some(Datum::Type(Type::Source(target))) = &value
+                        && self
+                            .subclass_receiver(frame)
+                            .is_some_and(|(_, receiver)| receiver == Type::Source(*target))
+                    {
+                        self.subclass_registrations.insert((
+                            self.frames[frame].scope,
+                            *target,
+                            table,
+                            key.clone(),
+                        ));
+                    }
                     self.edit(table, key, value)?;
                 }
                 StatementKind::WriteModuleEntry {
@@ -1522,9 +1588,15 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     };
                     let previous = std::mem::replace(&mut self.decorator_argument, callback);
                     self.selected |= registration;
+                    let original = match value {
+                        Datum::Function(function, None) => Some(function),
+                        _ => None,
+                    };
                     let applied = self.call(frame, decorator, vec![value], Vec::new());
                     self.decorator_argument = previous;
                     value = applied?;
+                    self.selected |= matches!((original, &value), (Some(original), Datum::Function(replacement, None))
+                        if original != *replacement && forwarding_wrapper(self.functions[*replacement].definition));
                 }
                 value
             }
@@ -1617,7 +1689,14 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                                 self.edges
                                     .insert((scope, binding, "enum_member_declaration"));
                                 Datum::EnumMember(class, number)
-                            } else if matches!(value, Datum::Table(_)) {
+                            } else if matches!(
+                                value,
+                                Datum::Table(_)
+                                    | Datum::Text(_)
+                                    | Datum::Int(_)
+                                    | Datum::Bool(_)
+                                    | Datum::None
+                            ) {
                                 value
                             } else {
                                 return None;
@@ -1645,7 +1724,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                         _ => return None,
                     };
                     if name.starts_with("__")
-                        && name != "__init__"
+                        && !matches!(name, "__init__" | "__init_subclass__")
                         && !(name == "__getattr__" && bounded_missing_attribute_hook(method))
                         && !is_private_name(name)
                     {
@@ -1702,6 +1781,20 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     return None;
                 }
                 self.selected |= enum_kind.is_some();
+                if let Type::Source(parent) = base {
+                    self.edges.insert((scope, parent, "base_class"));
+                    if let Datum::SubclassHook(_, Some(hook)) = self.subclass_hook(class, base)? {
+                        self.selected = true;
+                        let target = self.functions[hook].target;
+                        self.edges.insert((scope, target, "subclass_hook"));
+                        self.call(
+                            frame,
+                            Datum::SubclassHook(class, Some(hook)),
+                            Vec::new(),
+                            Vec::new(),
+                        )?;
+                    }
+                }
                 Datum::Type(class)
             }
             _ => return None,
@@ -1719,7 +1812,6 @@ impl<'graph, 'a> Proof<'graph, 'a> {
         let passthrough_factory = passthrough_factory(definition);
         if definition.kind != DefinitionKind::Function
             || !definition.annotations.is_empty()
-            || (definition.has_variadic_keyword_parameter && !passthrough_factory)
             || definition.parameters.len() > 32
             || definition.defaults.len() > definition.parameters.len()
         {
@@ -1760,6 +1852,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                 Datum::Function(..)
                     | Datum::ReflectedFunction(..)
                     | Datum::Type(Type::Source(_))
+                    | Datum::SubclassHook(..)
                     | Datum::Builtin(Builtin::SimpleNamespace)
             )
         {
@@ -1855,6 +1948,31 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     .iter()
                     .all(|value| self.display_without_dispatch(value, 0)) =>
             {
+                Some(Datum::None)
+            }
+            Datum::Builtin(Builtin::Super) if args.is_empty() => {
+                let (owner, actual) = self.subclass_receiver(frame)?;
+                let Datum::Tuple(lineage) = self.mro(actual)? else {
+                    return None;
+                };
+                if !lineage
+                    .iter()
+                    .any(|base| matches!(base, Datum::Type(base) if *base == owner))
+                {
+                    return None;
+                }
+                Some(Datum::SubclassSuper(self.classes.get(&owner)?.base, actual))
+            }
+            Datum::SubclassHook(_, None) if args.is_empty() && keywords.is_empty() => {
+                Some(Datum::None)
+            }
+            Datum::SubclassHook(class, Some(hook)) if args.is_empty() => {
+                self.call(
+                    frame,
+                    Datum::Function(hook, None),
+                    vec![Datum::Type(class)],
+                    keywords,
+                )?;
                 Some(Datum::None)
             }
             Datum::Builtin(Builtin::Repr) if matches!(args.as_slice(), [value] if displayable(value) && !matches!(value, Datum::TextResult)) => {
@@ -2051,6 +2169,33 @@ impl<'graph, 'a> Proof<'graph, 'a> {
         self.class_slot(class, name).flatten()
     }
 
+    fn subclass_receiver(&self, frame: usize) -> Option<(Type, Type)> {
+        let frame = &self.frames[frame];
+        let owner = self.graph.scopes[frame.scope].owner?;
+        let symbol = &self.graph.symbols[owner];
+        if symbol.name.text != "__init_subclass__" {
+            return None;
+        }
+        let Binding::Definition(definition, _) = symbol.binding else {
+            return None;
+        };
+        let class = self.graph.scopes[symbol.scope].owner?;
+        let parameter = definition.parameters.first()?;
+        let Datum::Type(actual) = frame.slots.get(parameter.text.as_str())?.value else {
+            return None;
+        };
+        Some((Type::Source(class), actual))
+    }
+
+    fn subclass_hook(&self, actual: Type, base: Type) -> Option<Datum> {
+        let hook = match self.class_slot(base, "__init_subclass__")? {
+            Some(Datum::Function(id, None)) => Some(id),
+            Some(_) => return None,
+            None => None,
+        };
+        Some(Datum::SubclassHook(actual, hook))
+    }
+
     fn class_slot(&self, mut class: Type, name: &str) -> Option<Option<Datum>> {
         for _ in 0..DEPTH {
             if matches!(class, Type::Object | Type::EnumBase(_)) {
@@ -2202,6 +2347,11 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             (Datum::Text(text), "lower" | "casefold", []) if text.is_ascii() => {
                 Some(Datum::Text(text.to_ascii_lowercase().into()))
             }
+            (
+                Datum::Text(template),
+                "format",
+                [Datum::Text(value) | Datum::RegistryText(value)],
+            ) => interpolate(&template, "{}", &['{', '}'], value),
             (Datum::Text(_), "encode", []) => Some(Datum::Bytes),
             (Datum::RegistryText(text), "split", [Datum::Text(separator)])
                 if !separator.is_empty() =>
@@ -2453,6 +2603,9 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                 }
                 Datum::SysModule if member == "argv" => Some(Datum::Argv),
                 Datum::SysModule if member == "modules" => Some(Datum::SysModules),
+                Datum::SubclassSuper(base, actual) if member == "__init_subclass__" => {
+                    self.subclass_hook(actual, base)
+                }
                 Datum::Instance(id) if !member.starts_with("__") => {
                     let value = self.read_instance_member(frame, id, member)?;
                     if value.is_none() && self.decorator_argument.is_some() {
@@ -2485,7 +2638,15 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                 Datum::Type(class @ (Type::Source(_) | Type::Dynamic(_)))
                     if !member.starts_with("__") =>
                 {
-                    self.class_member(class, member)
+                    let value = self.class_slot(class, member)?;
+                    if value.is_none()
+                        && self
+                            .subclass_receiver(frame)
+                            .is_some_and(|(_, actual)| actual == class)
+                    {
+                        self.raised = true;
+                    }
+                    value
                 }
                 receiver @ (Datum::Table(_)
                 | Datum::CallbackList(_)
@@ -2569,7 +2730,10 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                 arguments,
                 keywords,
             } => {
-                let returned_callable = matches!(function.kind, ExpressionKind::Call { .. });
+                let returned_callable = matches!(
+                    function.kind,
+                    ExpressionKind::Call { .. } | ExpressionKind::Subscript { .. }
+                );
                 let function = match self.expression(frame, function)? {
                     Datum::Function(id, receiver) if returned_callable => {
                         self.selected = true;
@@ -2611,6 +2775,43 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     .map(|(name, expr)| Some((name.as_str(), self.expression(frame, expr)?)))
                     .collect::<Option<Vec<_>>>()?;
                 self.call(frame, function, arguments, keywords)
+            }
+            ExpressionKind::ForwardingCall {
+                function,
+                positional,
+                keywords,
+            } => {
+                let function = self.expression(frame, function)?;
+                let Datum::Tuple(positional) = self.expression(frame, positional)? else {
+                    return None;
+                };
+                let Datum::Keywords(keywords) = self.expression(frame, keywords)? else {
+                    return None;
+                };
+                let keywords = keywords
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.clone()))
+                    .collect();
+                self.call(frame, function, positional.to_vec(), keywords)
+            }
+            ExpressionKind::KeywordMappingCall {
+                function,
+                arguments,
+                mapping,
+            } => {
+                let function = self.expression(frame, function)?;
+                let positional = arguments
+                    .iter()
+                    .map(|arg| self.expression(frame, arg))
+                    .collect::<Option<Vec<_>>>()?;
+                let Datum::Keywords(keywords) = self.expression(frame, mapping)? else {
+                    return None;
+                };
+                let keywords = keywords
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.clone()))
+                    .collect();
+                self.call(frame, function, positional, keywords)
             }
             ExpressionKind::Conditional {
                 test,
@@ -2696,6 +2897,20 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                 };
                 (lhs.len() + rhs.len() <= SCALAR_BYTES)
                     .then(|| Datum::Text(format!("{lhs}{rhs}").into()))
+            }
+            ExpressionKind::PercentFormat(operands) => {
+                let [template, value] = operands.as_slice() else {
+                    return None;
+                };
+                let Datum::Text(template) = self.expression(frame, template)? else {
+                    return None;
+                };
+                let (Datum::Text(value) | Datum::RegistryText(value)) =
+                    self.expression(frame, value)?
+                else {
+                    return None;
+                };
+                interpolate(&template, "%s", &['%'], &value)
             }
             _ => None,
         }
@@ -2872,6 +3087,17 @@ impl<'graph, 'a> Proof<'graph, 'a> {
     }
 }
 
+fn interpolate(template: &str, placeholder: &str, syntax: &[char], value: &str) -> Option<Datum> {
+    let (prefix, suffix) = template.split_once(placeholder)?;
+    if prefix.contains(syntax)
+        || suffix.contains(syntax)
+        || prefix.len() + value.len() + suffix.len() > SCALAR_BYTES
+    {
+        return None;
+    }
+    Some(Datum::Text(format!("{prefix}{value}{suffix}").into()))
+}
+
 fn bounded_missing_attribute_hook(method: &Definition) -> bool {
     field_dispatch::plain_method(method, 2)
         && matches!(body_without_docstring(method),
@@ -2931,6 +3157,7 @@ fn builtin(name: &str) -> Option<Datum> {
         "hasattr" => Datum::Builtin(Builtin::Hasattr),
         "setattr" => Datum::Builtin(Builtin::Setattr),
         "property" => Datum::Builtin(Builtin::Property),
+        "super" => Datum::Builtin(Builtin::Super),
         "ValueError" | "RuntimeError" | "NotImplementedError" => Datum::ExceptionType,
         _ => return None,
     })

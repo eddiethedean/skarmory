@@ -637,6 +637,7 @@ pub enum ExpressionKind {
     Divide(Vec<Expression>),
     RegistryProduct(Vec<Expression>),
     BitwiseUnion(Vec<Expression>),
+    PercentFormat(Vec<Expression>),
     Operands(Vec<Expression>),
     RegistryDeferredLambda,
     LiteralTextSet(Vec<String>),
@@ -2942,6 +2943,11 @@ impl Lowering<'_> {
             }
             Expr::BinOp(node) if self.4 && node.op == Operator::BitOr => {
                 ExpressionKind::BitwiseUnion(vec![lower(&node.left)?, lower(&node.right)?])
+            }
+            Expr::BinOp(node)
+                if self.4 && node.op == Operator::Mod && matches!(node.left.as_ref(), Expr::StringLiteral(_)) =>
+            {
+                ExpressionKind::PercentFormat(vec![lower(&node.left)?, lower(&node.right)?])
             }
             Expr::BinOp(node) => {
                 ExpressionKind::Operands(vec![lower(&node.left)?, lower(&node.right)?])

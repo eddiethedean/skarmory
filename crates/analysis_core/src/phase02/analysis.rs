@@ -4948,6 +4948,7 @@ impl<'a> Graph<'a> {
                     | ExpressionKind::Divide(_)
                     | ExpressionKind::RegistryProduct(_)
                     | ExpressionKind::BitwiseUnion(_)
+                    | ExpressionKind::PercentFormat(_)
                     | ExpressionKind::Operands(_)
             )
         {
@@ -6033,6 +6034,7 @@ impl<'a> Graph<'a> {
             | ExpressionKind::Divide(operands)
             | ExpressionKind::RegistryProduct(operands)
             | ExpressionKind::BitwiseUnion(operands)
+            | ExpressionKind::PercentFormat(operands)
             | ExpressionKind::Operands(operands) => {
                 if self.has_namespace_reads(scope)
                     && operands
@@ -8649,6 +8651,7 @@ impl<'a> Graph<'a> {
             | ExpressionKind::Divide(values)
             | ExpressionKind::RegistryProduct(values)
             | ExpressionKind::BitwiseUnion(values)
+            | ExpressionKind::PercentFormat(values)
             | ExpressionKind::Operands(values) => {
                 for item in values {
                     self.walk(scope, item, before);
@@ -9871,6 +9874,7 @@ impl<'a> Graph<'a> {
             | ExpressionKind::Divide(values)
             | ExpressionKind::RegistryProduct(values)
             | ExpressionKind::BitwiseUnion(values)
+            | ExpressionKind::PercentFormat(values)
             | ExpressionKind::Operands(values)
             | ExpressionKind::Sequence { items: values, .. } => {
                 for reference in values {
@@ -15067,6 +15071,7 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
             | ExpressionKind::Divide(values)
             | ExpressionKind::RegistryProduct(values)
             | ExpressionKind::BitwiseUnion(values)
+            | ExpressionKind::PercentFormat(values)
             | ExpressionKind::Operands(values) => expressions.extend(values),
             ExpressionKind::Comprehension {
                 iterators,
