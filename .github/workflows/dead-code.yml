@@ -351,6 +351,18 @@ jobs:
           ref: ${{ steps.skylos.outputs.revision }}
           path: phase03-skylos-frozen
           persist-credentials: false
+      - name: Install the pinned ripgrep reference backend
+        run: |
+          rg_release=ripgrep-15.2.0-aarch64-apple-darwin
+          rg_archive="$RUNNER_TEMP/$rg_release.tar.gz"
+          curl --fail --silent --show-error --location --retry 2 \
+            "https://github.com/BurntSushi/ripgrep/releases/download/15.2.0/$rg_release.tar.gz" \
+            --output "$rg_archive"
+          printf '%s  %s\n' 3750b2e93f37e0c692657da574d7019a101c0084da05a790c83fd335bad973e4 \
+            "$rg_archive" | shasum --algorithm 256 --check -
+          tar -xzf "$rg_archive" -C "$RUNNER_TEMP" "$rg_release/rg"
+          "$RUNNER_TEMP/$rg_release/rg" --version
+          printf '%s\n' "$RUNNER_TEMP/$rg_release" >> "$GITHUB_PATH"
       - name: Replay the audited reference nodes
         run: |
           python -m pip install 'uv==0.11.3'

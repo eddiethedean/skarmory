@@ -130,6 +130,10 @@ node list to `reviewed-node-ids.txt`, the original pytest report to
 identity to `reviewed-reference.json`. CI publishes these files in
 the `phase03-python-audit` artifact.
 
+The CPython 3.11 replay requires ripgrep on `PATH` for the grep backend
+cases. CI uses ripgrep 15.2.0. The macOS arm64 archive SHA-256 is
+`3750b2e93f37e0c692657da574d7019a101c0084da05a790c83fd335bad973e4`.
+
 For the census digests, sort the emitted `test/…::…` node IDs and hash their
 UTF-8 encoding with a newline after each entry.
 
