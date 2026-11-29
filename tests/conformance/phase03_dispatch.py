@@ -10,6 +10,7 @@ FINITE_SOURCE = "test/test_finite_dispatch.py"
 DYNAMIC_SOURCE = "test/test_dead_code_dynamic_dispatch.py"
 PATTERNS_SOURCE = "test/test_dynamic_patterns.py"
 REGISTRATION_SOURCE = "test/test_dead_code_registration_precision.py"
+RECEIVER_SOURCE = "test/test_dead_code_unnamed_members.py"
 DISPATCH_PROOF = "native-bounded-dispatch-and-cache"
 FINITE_FIXTURES = "Generated source or original tracked benchmarks/dead_code/fixtures/finite_globals_dispatch and finite_method_registry, including original mutations, switches, and completeness check."
 PROTOCOL_EDGE = ("external_protocol", "possible")
@@ -220,6 +221,31 @@ def verify_dispatch(case, target, options, report, scan):
             for row in report["dead_code_evidence"]["symbols"]
         ):
             raise ValueError("The varargs control requires a reachable source function and both parameter declarations")
+    elif source == DYNAMIC_SOURCE and function == "test_module_reflection_through_parameter_keeps_filtered_subclasses":
+        selected = {
+            row["qualified_name"] for row in report["dead_code_evidence"]["symbols"]
+            if {"kind": "subclass_discovery", "certainty": "certain"} in row["evidence"]
+        }
+        if selected != {"pkg.files_default.Readme", "pkg.files_default.PyProject"}:
+            raise ValueError("The consumed generator must select exactly the provider subclasses")
+    elif source == RECEIVER_SOURCE:
+        targets = {
+            "test_unnamed_methods_of_an_escaped_instance_are_reported": {"app.Holder.use", "app.Cache.get"},
+            "test_unnamed_method_of_an_instance_captured_by_a_closure_is_reported": {
+                "app.make_handler.handler", "app.Browser.open",
+            },
+        }[function]
+        evidence = {
+            row["qualified_name"] for row in report["dead_code_evidence"]["symbols"]
+            if any(entry["kind"] in {"closed_registry_call", FINITE_CALL} and entry["certainty"] == "certain"
+                   for entry in row["evidence"])
+        }
+        if not targets <= evidence:
+            raise ValueError("The live retained receiver must reach its own exact source method")
+        if function == "test_unnamed_method_of_an_instance_captured_by_a_closure_is_reported" and finite_calls(report) != {
+            ("app.make_handler.handler", None),
+        }:
+            raise ValueError("The consumed list entry must point to the actual closure")
     else:
         calls = finite_calls(report)
         if source == REFLECTION_SOURCE:

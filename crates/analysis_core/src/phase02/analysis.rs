@@ -1411,6 +1411,11 @@ impl<'a> Graph<'a> {
                 StatementKind::ModuleSubclassLoop { target, .. } => {
                     self.bind(scope, target, Binding::Variable(None, statement.at));
                 }
+                StatementKind::ModuleSubclassYield { targets, .. } => {
+                    for target in targets {
+                        self.bind(scope, target, Binding::Variable(None, statement.at));
+                    }
+                }
                 StatementKind::RegistryLoop { targets, body, .. } => {
                     for target in targets {
                         self.bind(scope, target, Binding::Variable(None, statement.at));
@@ -10618,7 +10623,8 @@ impl<'a> Graph<'a> {
                     self.scope_issue(scope, at, "unresolved_attribute_write",
                         "augmented attribute assignment requires a proven plain receiver and integer field");
                 }
-                StatementKind::ModuleSubclassLoop { .. } => self.scope_issue(
+                StatementKind::ModuleSubclassLoop { .. }
+                | StatementKind::ModuleSubclassYield { .. } => self.scope_issue(
                     scope,
                     at,
                     "unsupported_construct",
@@ -14938,6 +14944,16 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
                 assigned.insert(target.text.as_str());
                 expressions.extend([module, class_test, subclass_test, base, result]);
             }
+            StatementKind::ModuleSubclassYield {
+                targets,
+                module,
+                base,
+                builtins,
+            } => {
+                assigned.extend(targets.iter().map(|target| target.text.as_str()));
+                expressions.extend([module, base]);
+                expressions.extend(builtins);
+            }
             StatementKind::RegistryLoop {
                 targets,
                 sequence,
@@ -15152,6 +15168,9 @@ fn suite_binds_name(body: &[Statement], name: &str) -> bool {
         StatementKind::LiteralRouteLoop { path, .. } => path.text == name,
         StatementKind::LiteralReceiverLoop { target, .. } => target.text == name,
         StatementKind::ModuleSubclassLoop { target, .. } => target.text == name,
+        StatementKind::ModuleSubclassYield { targets, .. } => {
+            targets.iter().any(|target| target.text == name)
+        }
         StatementKind::RegistryLoop { targets, body, .. } => {
             targets.iter().any(|target| target.text == name) || suite_binds_name(body, name)
         }

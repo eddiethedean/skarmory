@@ -265,6 +265,20 @@ impl<'a> Python<'a> {
                         self.expression(value, &bindings);
                     }
                 }
+                Stmt::ModuleSubclassYield {
+                    targets,
+                    module,
+                    base,
+                    builtins,
+                } => {
+                    self.expression(module, &bindings);
+                    for target in targets {
+                        bindings.insert(&target.text, None);
+                    }
+                    for value in builtins.iter().chain([base]) {
+                        self.expression(value, &bindings);
+                    }
+                }
                 Stmt::LiteralRouteLoop {
                     path, registration, ..
                 } => {
@@ -804,6 +818,11 @@ fn shadow<'a>(body: &'a [Statement], bindings: &mut Bindings<'a>) {
             | Stmt::ModuleSubclassLoop { target, .. }
             | Stmt::CallbackRegistryLoop { target, .. } => {
                 bindings.insert(&target.text, None);
+            }
+            Stmt::ModuleSubclassYield { targets, .. } => {
+                for target in targets {
+                    bindings.insert(&target.text, None);
+                }
             }
             Stmt::LiteralRouteLoop { path, .. } => {
                 bindings.insert(&path.text, None);

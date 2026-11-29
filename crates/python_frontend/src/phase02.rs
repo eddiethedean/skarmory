@@ -236,6 +236,12 @@ pub enum StatementKind {
         base: Expression,
         result: Expression,
     },
+    ModuleSubclassYield {
+        targets: [Name; 2],
+        module: Expression,
+        base: Expression,
+        builtins: Vec<Expression>,
+    },
     WriteAttribute {
         receiver: Expression,
         member: String,
@@ -873,7 +879,7 @@ impl<'ast> Visitor<'ast> for RegistrySyntaxVisitor<'_> {
             Expr::BytesLiteral(_) if usize::from(expression.range().len()) <= 8_192 => {
                 self.1.bytes.insert(position());
             }
-            Expr::Name(name) if matches!(name.id.as_str(), "getattr" | "globals") => {
+            Expr::Name(name) if matches!(name.id.as_str(), "dir" | "getattr" | "globals") => {
                 self.1.source_dispatch = true;
             }
             Expr::Attribute(attribute) if attribute.attr.as_str() == "getattr" => {
@@ -2316,6 +2322,22 @@ impl Lowering<'_> {
                 Stmt::For(node)
                     if self.4
                         && self.1 == SyntaxScope::Function
+                        && let Some((object, module, base, builtins)) =
+                            module_subclass_yield(node) =>
+                {
+                    StatementKind::ModuleSubclassYield {
+                        targets: [self.target(&node.target)?, self.target(object)?],
+                        module: expression(module)?,
+                        base: expression(base)?,
+                        builtins: builtins
+                            .into_iter()
+                            .map(expression)
+                            .collect::<Result<_, _>>()?,
+                    }
+                }
+                Stmt::For(node)
+                    if self.4
+                        && self.1 == SyntaxScope::Function
                         && let Some(filter) = module_subclass_loop(node) =>
                 {
                     StatementKind::ModuleSubclassLoop {
@@ -3212,6 +3234,99 @@ fn module_subclass_loop(node: &ruff_python_ast::StmtFor) -> Option<ModuleSubclas
             base,
             result: &append_method.value,
         })
+}
+
+fn module_subclass_yield(
+    node: &ruff_python_ast::StmtFor,
+) -> Option<(&Expr, &Expr, &Expr, [&Expr; 5])> {
+    let (Expr::Name(name), Expr::Call(dir)) = (node.target.as_ref(), node.iter.as_ref()) else {
+        return None;
+    };
+    let [module @ Expr::Name(_)] = dir.arguments.args.as_ref() else {
+        return None;
+    };
+    let [Stmt::Assign(assign), Stmt::If(skip), Stmt::If(check)] = node.body.as_slice() else {
+        return None;
+    };
+    let [target @ Expr::Name(object)] = assign.targets.as_slice() else {
+        return None;
+    };
+    let (Expr::Call(read), Expr::Compare(identity), Expr::BoolOp(filter)) = (
+        assign.value.as_ref(),
+        skip.test.as_ref(),
+        check.test.as_ref(),
+    ) else {
+        return None;
+    };
+    let [base @ Expr::Name(base_name)] = identity.comparators.as_ref() else {
+        return None;
+    };
+    let [Expr::Call(instance), Expr::Call(subclass)] = filter.values.as_slice() else {
+        return None;
+    };
+    let [Stmt::Expr(yielded)] = check.body.as_slice() else {
+        return None;
+    };
+    let Expr::Yield(yielded) = yielded.value.as_ref() else {
+        return None;
+    };
+    let same_name = |expr: &Expr, expected: &str| matches!(expr, Expr::Name(name) if name.id.as_str() == expected);
+    let Expr::Name(module_name) = module else {
+        unreachable!()
+    };
+    let [read_module, read_name] = read.arguments.args.as_ref() else {
+        return None;
+    };
+    let [instance_object, class_type @ Expr::Name(_)] = instance.arguments.args.as_ref() else {
+        return None;
+    };
+    let [subclass_object, subclass_base] = subclass.arguments.args.as_ref() else {
+        return None;
+    };
+    (!node.is_async
+        && node.orelse.is_empty()
+        && [
+            &dir.arguments,
+            &read.arguments,
+            &instance.arguments,
+            &subclass.arguments,
+        ]
+        .iter()
+        .all(|arguments| arguments.keywords.is_empty())
+        && [&dir.func, &read.func, &instance.func, &subclass.func]
+            .iter()
+            .all(|func| matches!(func.as_ref(), Expr::Name(_)))
+        && skip.elif_else_clauses.is_empty()
+        && check.elif_else_clauses.is_empty()
+        && matches!(skip.body.as_slice(), [Stmt::Continue(_)])
+        && identity.ops.as_ref() == [ruff_python_ast::CmpOp::Is]
+        && filter.op == BoolOp::And
+        && name.id != object.id
+        && [module_name, base_name]
+            .iter()
+            .all(|binding| binding.id != name.id && binding.id != object.id)
+        && same_name(read_module, module_name.id.as_str())
+        && same_name(read_name, name.id.as_str())
+        && same_name(&identity.left, object.id.as_str())
+        && same_name(instance_object, object.id.as_str())
+        && same_name(subclass_object, object.id.as_str())
+        && same_name(subclass_base, base_name.id.as_str())
+        && yielded
+            .value
+            .as_deref()
+            .is_some_and(|expr| same_name(expr, object.id.as_str())))
+    .then_some((
+        target,
+        module,
+        base,
+        [
+            &dir.func,
+            &read.func,
+            &instance.func,
+            class_type,
+            &subclass.func,
+        ],
+    ))
 }
 
 fn record_mutation_loop(node: &ruff_python_ast::StmtFor) -> Option<(&[Expr], &Expr, &Expr, &Expr)> {

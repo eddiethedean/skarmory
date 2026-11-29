@@ -30,7 +30,21 @@ STRING_CONTROLS = {
 }
 CONTEXT = "TestContextTracking::test_attr_context_tracked"
 COMPUTED = "test_fully_computed_getattr_name_registers_no_wildcard_pattern"
+LITERAL_PATTERNS = "test_specific_name_patterns"
+TRACKER_MERGE = "test_tracker_merge_and_class_scoped_patterns"
 BASE_CLASSES = "TestInitSubclassRegistry::test_base_classes_populated"
+INSPECTION_CONTROLS = {
+    "TestInspectGetmembers::test_inspect_getmembers_class_name": ((567, 568), "Handler", ("process",), None),
+    "TestInspectGetmembers::test_inspect_getmembers_self_marks_class_members": (
+        (547,), "Plugin", ("action_one", "action_two", "get_actions"), "Plugin().get_actions()",
+    ),
+}
+DIRECTORY_CONTROLS = {
+    "TestDirDetection::test_dir_class_name": ((612,), "Config", ("debug", "verbose"), None),
+    "TestDirDetection::test_dir_self_marks_class_members": (
+        (593,), "Validator", ("check_email", "check_name"), "Validator().run_checks()",
+    ),
+}
 
 
 def _variants(function, values, lines, source=FINITE_SOURCE):
@@ -81,9 +95,19 @@ ENGINE_CASES = {
     f"{DYNAMIC_SOURCE}::{COMPUTED}": (
         COMPUTED, None, [f"{DYNAMIC_SOURCE}:{line}" for line in (462, 463)],
     ),
+    f"{DYNAMIC_SOURCE}::{LITERAL_PATTERNS}": (
+        LITERAL_PATTERNS, None, [f"{DYNAMIC_SOURCE}:{line}" for line in range(546, 553)],
+    ),
+    f"{DYNAMIC_SOURCE}::{TRACKER_MERGE}": (
+        TRACKER_MERGE, None, [f"{DYNAMIC_SOURCE}:{line}" for line in (530, 531, 534, 535, 541, 542)],
+    ),
     f"{PATTERNS_SOURCE}::{BASE_CLASSES}": (
         BASE_CLASSES, None, [f"{PATTERNS_SOURCE}:{line}" for line in (154, 155)],
     ),
+    **{
+        f"{PATTERNS_SOURCE}::{function}": (function, (owner, targets, entry), [f"{PATTERNS_SOURCE}:{line}" for line in lines])
+        for function, (lines, owner, targets, entry) in {**INSPECTION_CONTROLS, **DIRECTORY_CONTROLS}.items()
+    },
 }
 
 
@@ -96,7 +120,7 @@ def replay_dispatch_engine(key, source, fixture, argv, env, trace):
     hashes = {}
 
     def probe(label, project):
-        paths = {p.name: p.read_bytes() for p in sorted(project.glob("*.py"))}
+        paths = {p.relative_to(project).as_posix(): p.read_bytes() for p in sorted(project.rglob("*.py"))}
         hashes.update({f"{label}/{name}": hashlib.sha256(data).hexdigest() for name, data in paths.items()})
         outcome = subprocess.run(
             argv, env={**env, "SKARMORY_PHASE03_REGISTRY_FIXTURE": str(project)},
@@ -118,7 +142,7 @@ def replay_dispatch_engine(key, source, fixture, argv, env, trace):
                                     if edge["kind"] in {REGISTRY_DECLARATION, "registry_publication"}),
             "lookups": sorted((row["qualified_name"], edge["kind"])
                               for row in report["dead_code_evidence"]["symbols"] for edge in row["evidence"]
-                              if edge["kind"] in {"global_namespace_reference", "finite_reflective_member"}),
+                              if edge["kind"] in {"global_namespace_reference", "finite_reflective_member", "inspected_member", "finite_directory_member"}),
             "direct": sorted(row["qualified_name"] for row in report["dead_code_evidence"]["symbols"]
                              if any(edge["kind"] == "direct_call" for edge in row["evidence"])),
             "class_evidence": sorted((row["qualified_name"], edge["kind"])
@@ -326,6 +350,108 @@ def replay_dispatch_engine(key, source, fixture, argv, env, trace):
         sys.settrace(trace)
         original()
 
+    def inspect_members():
+        owner, method = function.split("::", 1)
+        original = getattr(source[owner](), method)
+        code = frozen_code(original)
+        klass, members, entry = value
+        (fixture / "mymod.py").write_text(code, encoding="utf-8")
+        observed = probe("original", fixture)
+        if function in DIRECTORY_CONTROLS:
+            kind = "finite_reflective_member" if entry else "finite_directory_member"
+        else:
+            kind = "inspected_member"
+        expected = {(f"mymod.{klass}.{name}", kind) for name in members}
+        if observed["coverage"]["status"] != "complete" or set(observed["lookups"]) != (expected if entry is None else set()):
+            raise ValueError("Inspection must read only the members of the active source receiver")
+        control = fixture / "ordinary"
+        control.mkdir()
+        (control / "mymod.py").write_text(code + ("\n" + entry + "\n" if entry else ""), encoding="utf-8")
+        (control / "peer.py").write_text("class Peer:\n" + "".join(f"    def {name}(self): pass\n" for name in members),
+                                        encoding="utf-8")
+        active = probe("ordinary", control)
+        calls = ({(f"mymod.{klass}.{name}", f"mymod.{klass}.run_checks") for name in members}
+                 if function in DIRECTORY_CONTROLS and entry else set())
+        if active["coverage"]["status"] != "complete" or set(active["lookups"]) != expected or set(active["calls"]) != calls:
+            raise ValueError("Receiver inspection must preserve the original distinction between reads and calls")
+        sys.settrace(trace)
+        original()
+
+    def inspect_literal_patterns():
+        import ast
+        import inspect
+
+        original = source[function]
+        definition, = ast.parse(inspect.getsource(original)).body
+        keys = []
+        for statement in definition.body:
+            call = statement.test.operand if isinstance(statement.test, ast.UnaryOp) else statement.test
+            if call.func.id != "is_specific_name_pattern" or len(call.args) != 1 or call.keywords:
+                raise ValueError("The frozen specificity case changed its original patterns")
+            keys.append(ast.literal_eval(call.args[0]))
+        code = ("class Receiver:\n"
+                "    def handle_request(self): pass\n"
+                "    def filtered_queries(self): pass\n"
+                "    def do_send_action(self): pass\n"
+                "    def xray(self): pass\n"
+                "receiver = Receiver()\n"
+                "def fallback(): pass\n")
+        exact = "".join(f"def target_{index}(): pass\nsetattr(receiver, {key!r}, target_{index})\n"
+                        for index, key in enumerate(keys))
+        calls = "".join(f"getattr(receiver, {key!r}, fallback)()\n" for key in keys)
+        expected = {(f"mymod.target_{index}", None) for index in range(len(keys))}
+        (fixture / "mymod.py").write_text(code + exact + calls, encoding="utf-8")
+        bound = probe("original", fixture)
+        if bound["coverage"]["status"] != "complete" or set(bound["calls"]) != expected:
+            raise ValueError("Pattern characters in exact Python attribute names must call their own targets")
+        control = fixture / "unbound"
+        control.mkdir()
+        (control / "mymod.py").write_text(code + calls, encoding="utf-8")
+        unbound = probe("unbound", control)
+        if unbound["coverage"]["status"] != "complete" or set(unbound["calls"]) != {("mymod.fallback", None)}:
+            raise ValueError("An unbound spelling containing a pattern character must leave similar names dormant")
+        sys.settrace(trace)
+        original()
+
+    def inspect_tracker_merge():
+        package = fixture / "pkg"
+        package.mkdir()
+        inputs = {
+            "pkg/__init__.py": "",
+            "pkg/base.py": (
+                "class Widget:\n"
+                "    def dispatch(self, event):\n"
+                "        return getattr(self, f'on_{event}')()\n"
+            ),
+            "pkg/ui.py": (
+                "from pkg.base import Widget\n"
+                "class Button(Widget):\n    def on_click(self): pass\n"
+                "class Label:\n    def on_click(self): pass\n"
+            ),
+            "pkg/state.py": (
+                "def set_mode(): pass\ndef set_stale(): pass\n"
+                "def run(): return globals()['set_mode']()\n"
+            ),
+            "pkg/files.py": "def open_selected(): pass\ndef open_stale(): pass\n",
+            "app.py": (
+                "from pkg import files, state\nfrom pkg.ui import Button\n"
+                "Button().dispatch('click')\nButton().dispatch('click')\n"
+                "state.run()\ngetattr(files, 'open_selected')()\n"
+            ),
+        }
+        for name, code in inputs.items():
+            (fixture / name).write_text(code, encoding="utf-8")
+        observed = probe("original", fixture)
+        targets = {
+            ("pkg.ui.Button.on_click", "pkg.base.Widget.dispatch"),
+            ("pkg.state.set_mode", "pkg.state.run"),
+            ("pkg.files.open_selected", None),
+        }
+        if observed["coverage"]["status"] != "complete" or set(observed["calls"]) != targets:
+            raise ValueError("Worker results must contain each distinct bounded edge and exclude same-name peers")
+        sys.settrace(trace)
+        source[function]()
+
     previous = sys.gettrace()
     failure = None
     try:
@@ -336,6 +462,12 @@ def replay_dispatch_engine(key, source, fixture, argv, env, trace):
                 inspect_computed_names()
             elif function == BASE_CLASSES:
                 inspect_base_classes()
+            elif function in {*INSPECTION_CONTROLS, *DIRECTORY_CONTROLS}:
+                inspect_members()
+            elif function == LITERAL_PATTERNS:
+                inspect_literal_patterns()
+            elif function == TRACKER_MERGE:
+                inspect_tracker_merge()
             elif function in {CONSTRUCTOR_PATCH, UNKNOWN_PATCH}:
                 original = source[function]
                 lookup = "find_method_registered_targets" if function == CONSTRUCTOR_PATCH else "find_patched_instance_methods"

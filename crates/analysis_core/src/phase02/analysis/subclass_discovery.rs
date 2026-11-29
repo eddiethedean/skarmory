@@ -4,7 +4,7 @@ use super::*;
 
 use super::super::wildcards::cpython_initial_module;
 
-const INSPECT_IMPORTS: &str = "abc ast builtins collections contextlib copyreg dis enum functools \
+pub(super) const INSPECT_IMPORTS: &str = "abc ast builtins collections contextlib copyreg dis enum functools \
     genericpath importlib inspect io itertools keyword linecache ntpath opcode operator os \
     posixpath re reprlib stat token tokenize types warnings";
 

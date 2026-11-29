@@ -325,6 +325,11 @@ table after initialization. The frozen transitive fixture raises
 replacement retains the original failure and verifies a control that supplies
 the missing name and registers all three classes.
 
+Directory and inspection controls cover ordinary source classes and instances.
+They distinguish a published list of member names, an inspected method value,
+and an actual call. The module-subclass control checks the imported provider
+and the selected classes when the generator is consumed.
+
 ### Closure safety audit
 
 The release inventory requires all 26 cases in the pinned Skylos 5.7.0
