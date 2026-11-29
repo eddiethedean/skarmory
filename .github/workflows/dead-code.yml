@@ -245,9 +245,15 @@ jobs:
             --python "$(command -v python)" --frozen --extra test --no-install-project
           python -m pip install 'maturin==1.16.0'
           rustup toolchain install 1.96.0 --profile minimal
-          RUSTUP_TOOLCHAIN=1.96.0 maturin build --locked --manifest-path phase03-skylos/rust/Cargo.toml \
-            --interpreter "$accelerator_env/bin/python" --compatibility linux \
-            --out phase03-evidence/reference-accelerator
+          # Cargo must build Skylos outside the enclosing Skarmory workspace.
+          accelerator_source="$RUNNER_TEMP/phase03-skylos-accelerator-source"
+          git -C phase03-skylos-frozen worktree add --detach "$accelerator_source" HEAD
+          (
+            cd "$accelerator_source/rust"
+            RUSTUP_TOOLCHAIN=1.96.0 maturin build --locked \
+              --interpreter "$accelerator_env/bin/python" --compatibility linux \
+              --out "$GITHUB_WORKSPACE/phase03-evidence/reference-accelerator"
+          )
           accelerator_wheels=(phase03-evidence/reference-accelerator/*.whl)
           test "${#accelerator_wheels[@]}" -eq 1
           uv pip install --python "$accelerator_env/bin/python" --no-deps "${accelerator_wheels[0]}"
