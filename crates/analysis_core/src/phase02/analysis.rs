@@ -4942,6 +4942,7 @@ impl<'a> Graph<'a> {
                     | ExpressionKind::OrderingComparison { .. }
                     | ExpressionKind::Addition(_)
                     | ExpressionKind::Divide(_)
+                    | ExpressionKind::RegistryProduct(_)
                     | ExpressionKind::Operands(_)
             )
         {
@@ -5992,6 +5993,7 @@ impl<'a> Graph<'a> {
             }
             ExpressionKind::Addition(operands)
             | ExpressionKind::Divide(operands)
+            | ExpressionKind::RegistryProduct(operands)
             | ExpressionKind::Operands(operands) => {
                 if self.has_namespace_reads(scope)
                     && operands
@@ -8588,6 +8590,7 @@ impl<'a> Graph<'a> {
             | ExpressionKind::Dictionary(values)
             | ExpressionKind::Addition(values)
             | ExpressionKind::Divide(values)
+            | ExpressionKind::RegistryProduct(values)
             | ExpressionKind::Operands(values) => {
                 for item in values {
                     self.walk(scope, item, before);
@@ -9804,6 +9807,7 @@ impl<'a> Graph<'a> {
             }
             ExpressionKind::Addition(values)
             | ExpressionKind::Divide(values)
+            | ExpressionKind::RegistryProduct(values)
             | ExpressionKind::Operands(values)
             | ExpressionKind::Sequence { items: values, .. } => {
                 for reference in values {
@@ -14959,6 +14963,7 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
             | ExpressionKind::Boolean { values, .. }
             | ExpressionKind::Addition(values)
             | ExpressionKind::Divide(values)
+            | ExpressionKind::RegistryProduct(values)
             | ExpressionKind::Operands(values) => expressions.extend(values),
             ExpressionKind::Comprehension {
                 iterators,

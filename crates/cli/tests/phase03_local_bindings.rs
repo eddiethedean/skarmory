@@ -4,6 +4,10 @@ use std::process::Command;
 use serde_json::Value;
 
 fn scan(files: &[(&str, &str)]) -> (i32, Value) {
+    scan_with_options(files, &[])
+}
+
+fn scan_with_options(files: &[(&str, &str)], options: &[&str]) -> (i32, Value) {
     let root = tempfile::tempdir().unwrap();
     for (path, source) in files {
         let path = root.path().join(path);
@@ -23,6 +27,7 @@ fn scan(files: &[(&str, &str)]) -> (i32, Value) {
             "--confidence",
             "0",
         ])
+        .args(options)
         .output()
         .unwrap();
     assert!(output.status.code().is_some(), "{output:?}");
@@ -473,6 +478,124 @@ fn nested_registry_evidence_credits_the_selected_module_member() {
                     event["kind"] == "nested_dict_getattr_registry"
                         && event["certainty"] == "certain"
                 })),
+        "{report}"
+    );
+}
+
+#[test]
+fn registry_products_do_not_supply_an_operator_for_their_parent() {
+    let source = "def selected(): return 1\ndef other(): return 2\n\
+                  registry = {int: {2: selected, 24: other}}\n";
+    let exact = format!("{source}registry[type(1)][2 * 3 * 4]()\n");
+    let (code, report) = scan(&[("app.py", &exact)]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(findings(&report, "unused_functions").len(), 1, "{report}");
+    assert_eq!(report["unused_functions"][0]["full_name"], "app.selected");
+
+    let mixed = format!("{source}registry[type(1)][2 * 3 - 4]()\n");
+    assert_incomplete(&[("app.py", &mixed)], "unresolved_call", "app.py");
+}
+
+#[test]
+fn registry_method_defaults_use_the_class_namespace() {
+    let (code, report) = scan(&[(
+        "app.py",
+        "def default_handler(router): return 'module'\n\
+         class Router:\n\
+         \x20   def default_handler(self): return 'class'\n\
+         \x20   def run(self, handler=default_handler):\n\
+         \x20       return handler(self)\n\
+         router = Router()\n\
+         registry = {int: {'run': router.run}}\n\
+         registry[type(1)]['run']()\n",
+    )]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    let unused = findings(&report, "unused_functions");
+    assert_eq!(unused.len(), 1, "{report}");
+    assert_eq!(unused[0]["full_name"], "app.default_handler", "{report}");
+    assert!(
+        findings(&report["dead_code_evidence"], "symbols")
+            .iter()
+            .any(|row| row["qualified_name"] == "app.Router.default_handler"
+                && findings(row, "evidence").iter().any(|event| {
+                    event["kind"] == "closed_registry_call" && event["certainty"] == "certain"
+                })),
+        "{report}"
+    );
+}
+
+#[test]
+fn an_uninitialized_class_local_default_falls_back_to_globals() {
+    let (code, report) = scan(&[(
+        "app.py",
+        "def default_handler(router): return 'global'\n\
+         def make_router():\n\
+         \x20   def default_handler(router): return 'enclosing'\n\
+         \x20   class Router:\n\
+         \x20       def run(self, handler=default_handler): return handler(self)\n\
+         \x20       def default_handler(self): return 'class'\n\
+         \x20   return Router().run\n\
+         registry = {int: {'run': make_router()}}\n\
+         registry[type(1)]['run']()\n",
+    )]);
+    assert_eq!(code, 0, "{report}");
+    let unused: Vec<_> = findings(&report, "unused_functions")
+        .iter()
+        .map(|item| item["full_name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        unused,
+        [
+            "app.make_router.default_handler",
+            "app.make_router.Router.default_handler",
+        ],
+        "{report}"
+    );
+}
+
+#[test]
+fn a_conditional_provider_member_does_not_prove_registry_presence() {
+    let (code, report) = scan_with_options(
+        &[
+            (
+                "app.py",
+                "import handlers\nfrom handlers import backup\n\
+                    keys = {'section': {'x': 'selected'}}\n\
+                    if hasattr(handlers, keys['section']['x']):\n\
+                    \x20   print('present')\n\
+                    else:\n\
+                    \x20   backup()\n",
+            ),
+            (
+                "handlers.py",
+                "rollout_fraction = 0.0\n\
+                         if rollout_fraction:\n\
+                         \x20   def selected(): return 1\n\
+                         def backup(): return 2\n",
+            ),
+        ],
+        &["--no-grep-verify"],
+    );
+    assert_eq!(code, 2, "{report}");
+    assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+    assert!(findings(&report, "unused_functions").is_empty(), "{report}");
+    assert!(
+        findings(&report["coverage"], "issues").iter().any(|item| {
+            item["path"] == "app.py"
+                && item["kind"] == "unresolved_call"
+                && item["message"]
+                    == "registry member presence depends on a conditional module binding"
+        }),
+        "{report}"
+    );
+    assert!(
+        !findings(&report["dead_code_evidence"], "symbols")
+            .iter()
+            .filter(|row| row["qualified_name"] == "handlers.selected")
+            .any(|row| findings(row, "evidence").iter().any(|event| {
+                event["kind"] == "nested_dict_getattr_registry" && event["certainty"] == "certain"
+            })),
         "{report}"
     );
 }

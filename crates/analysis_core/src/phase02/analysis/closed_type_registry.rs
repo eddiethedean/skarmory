@@ -1055,16 +1055,18 @@ impl<'graph, 'a> Proof<'graph, 'a> {
         let mut current = Some(frame);
         while let Some(index) = current {
             self.charge(1)?;
-            let frame_scope = &self.frames[index];
-            if frame_scope.slots.contains_key(name)
-                || self.graph.in_function(frame_scope.scope)
-                    && self.graph.scopes[frame_scope.scope]
-                        .names
-                        .contains_key(name)
-            {
+            let frame = &self.frames[index];
+            let scope = &self.graph.scopes[frame.scope];
+            let local = scope.names.contains_key(name);
+            if frame.slots.contains_key(name) || local && self.graph.in_function(frame.scope) {
                 return self.read_slot(index, name, false);
             }
-            current = frame_scope.parent;
+            current = if local && scope.owner.is_some_and(|owner| self.graph.is_class(owner)) {
+                // An uninitialized class-local name falls back to globals.
+                Some(scope.file)
+            } else {
+                frame.parent
+            };
         }
         self.builtin(name)
     }
@@ -1086,7 +1088,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     .iter()
                     .map(|item| self.expression(frame, item))
                     .collect::<Option<Vec<_>>>()?;
-                let mut value = self.function(frame, target, definition)?;
+                let mut value = self.function(frame, frame, target, definition)?;
                 for decorator in decorators.into_iter().rev() {
                     value = self.call(frame, decorator, vec![value], Vec::new())?;
                 }
@@ -1110,7 +1112,14 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     }
                     _ => return None,
                 };
-                let mut members = BTreeMap::new();
+                // Defaults see previously defined class members. Method bodies
+                // close over the scope containing the class.
+                let class_frame = self.frames.len();
+                self.frames.push(Frame {
+                    scope: body,
+                    parent: Some(frame),
+                    slots: BTreeMap::new(),
+                });
                 for statement in body_without_docstring(definition) {
                     self.charge(1)?;
                     let StatementKind::Define(method) = &statement.kind else {
@@ -1122,16 +1131,25 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                         return None;
                     }
                     let member = self.binding(body, &method.name)?;
-                    if members
+                    let value = self.function(class_frame, frame, member, method)?;
+                    if self.frames[class_frame]
+                        .slots
                         .insert(
-                            Rc::from(method.name.text.as_str()),
-                            self.function(frame, member, method)?,
+                            &method.name.text,
+                            Slot {
+                                value,
+                                binding: member,
+                            },
                         )
                         .is_some()
                     {
                         return None;
                     }
                 }
+                let members = std::mem::take(&mut self.frames[class_frame].slots)
+                    .into_iter()
+                    .map(|(name, slot)| (Rc::from(name), slot.value))
+                    .collect();
                 let class = Type::Source(target);
                 let name = Rc::from(definition.name.text.as_str());
                 if self
@@ -1157,7 +1175,8 @@ impl<'graph, 'a> Proof<'graph, 'a> {
 
     fn function(
         &mut self,
-        frame: usize,
+        defaults_frame: usize,
+        parent: usize,
         target: SymbolId,
         definition: &'a Definition,
     ) -> Option<Datum> {
@@ -1176,13 +1195,13 @@ impl<'graph, 'a> Proof<'graph, 'a> {
         let defaults = definition
             .defaults
             .iter()
-            .map(|item| self.expression(frame, item))
+            .map(|item| self.expression(defaults_frame, item))
             .collect::<Option<_>>()?;
         let id = self.functions.len();
         self.functions.push(Function {
             target,
             body,
-            parent: frame,
+            parent,
             definition,
             defaults,
             passthrough_factory,
@@ -1679,7 +1698,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     (matches!(left, Datum::None) && matches!(right, Datum::None)) == *equal,
                 ))
             }
-            ExpressionKind::Operands(operands) if facts.products.contains(&position(expr.at)) => {
+            ExpressionKind::RegistryProduct(operands) => {
                 let [lhs, rhs] = operands.as_slice() else {
                     return None;
                 };

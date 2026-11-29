@@ -625,6 +625,7 @@ impl<'a> Python<'a> {
             | Expr::Boolean { values, .. }
             | Expr::Addition(values)
             | Expr::Divide(values)
+            | Expr::RegistryProduct(values)
             | Expr::Operands(values) => {
                 for item in values {
                     self.expression(item, bindings);

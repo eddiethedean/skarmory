@@ -118,12 +118,11 @@ pub struct ModuleFacts {
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct RegistrySyntax {
     pub bytes: BTreeSet<[usize; 2]>,
-    pub products: BTreeSet<[usize; 2]>,
 }
 
 impl RegistrySyntax {
     fn is_empty(&self) -> bool {
-        self.bytes.is_empty() && self.products.is_empty()
+        self.bytes.is_empty()
     }
 }
 
@@ -628,6 +627,7 @@ pub enum ExpressionKind {
     Await(Box<Expression>),
     Addition(Vec<Expression>),
     Divide(Vec<Expression>),
+    RegistryProduct(Vec<Expression>),
     Operands(Vec<Expression>),
     RegistryDeferredLambda,
     LiteralTextSet(Vec<String>),
@@ -826,14 +826,10 @@ struct RegistrySyntaxVisitor<'a>(&'a Lines, RegistrySyntax);
 impl<'ast> Visitor<'ast> for RegistrySyntaxVisitor<'_> {
     fn visit_expr(&mut self, expression: &'ast Expr) {
         let at = self.0.locate(expression.start());
-        match expression {
-            Expr::BytesLiteral(_) if usize::from(expression.range().len()) <= 8_192 => {
-                self.1.bytes.insert([at.line, at.column]);
-            }
-            Expr::BinOp(node) if node.op == Operator::Mult => {
-                self.1.products.insert([at.line, at.column]);
-            }
-            _ => {}
+        if matches!(expression, Expr::BytesLiteral(_))
+            && usize::from(expression.range().len()) <= 8_192
+        {
+            self.1.bytes.insert([at.line, at.column]);
         }
         visitor::walk_expr(self, expression);
     }
@@ -2816,6 +2812,9 @@ impl Lowering<'_> {
                 if node.op == Operator::Div && matches!(node.right.as_ref(), Expr::StringLiteral(_)) =>
             {
                 ExpressionKind::Divide(vec![lower(&node.left)?, lower(&node.right)?])
+            }
+            Expr::BinOp(node) if self.4 && node.op == Operator::Mult => {
+                ExpressionKind::RegistryProduct(vec![lower(&node.left)?, lower(&node.right)?])
             }
             Expr::BinOp(node) => {
                 ExpressionKind::Operands(vec![lower(&node.left)?, lower(&node.right)?])

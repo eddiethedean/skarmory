@@ -276,6 +276,15 @@ impl<'a> Graph<'a> {
             return None;
         }
         let member = self.local(file, &name, END);
+        if member.is_some_and(|id| self.binding_depends_on_branch(id, END)) {
+            self.scope_issue(
+                scope,
+                function.at,
+                "unresolved_call",
+                "registry member presence depends on a conditional module binding",
+            );
+            return Some((Value::Unknown, None));
+        }
         let evidence = member.map(|member| (member, from_registry));
         if builtin == "hasattr" {
             return Some((Value::Bool(member.is_some()), evidence));

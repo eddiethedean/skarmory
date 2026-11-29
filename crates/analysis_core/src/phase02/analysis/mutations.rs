@@ -484,6 +484,7 @@ impl<'a> Graph<'a> {
             | ExpressionKind::Dictionary(values)
             | ExpressionKind::Addition(values)
             | ExpressionKind::Divide(values)
+            | ExpressionKind::RegistryProduct(values)
             | ExpressionKind::Operands(values) => {
                 for value in values {
                     visit(self, value);
