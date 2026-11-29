@@ -483,10 +483,38 @@ fn finite_dictionary_keys_follow_registry_reads_and_capture_tuple_elements() {
 }
 
 #[test]
+fn local_dictionary_get_evaluates_the_default_before_lookup() {
+    let source = "def selected(): return 1\n\
+                  def dormant(): return 2\n\
+                  def run():\n\
+                  \x20   names = {'route': 'before'}\n\
+                  \x20   def default():\n\
+                  \x20       key = 'route'\n\
+                  \x20       names[key] = 'open'\n\
+                  \x20       return 'fallback'\n\
+                  \x20   registry = {}\n";
+    for (lookup, expected_key) in [
+        ("names.get('route', default())", "open"),
+        ("names.get('missing', default())", "fallback"),
+    ] {
+        let app = format!(
+            "{source}    registry[{lookup}] = selected\n    return registry['{expected_key}']()\nrun()\n"
+        );
+        let (code, report) = scan_with_options(&[("app.py", &app)], &["--no-grep-verify"]);
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(report["coverage"]["status"], "complete", "{report}");
+        let unused = findings(&report, "unused_functions");
+        assert_eq!(unused.len(), 1, "{report}");
+        assert_eq!(unused[0]["full_name"], "app.dormant", "{report}");
+    }
+}
+
+#[test]
 fn computed_writes_abstain_for_unknown_keys_and_escaping_tables() {
     for source in [
         "def run(key):\n    table = {}\n    table[key] = 1\n    return 1\nrun(input())\n",
         "def run(key):\n    table = {}\n    table[(key,)] = 1\n    return 1\nrun(input())\n",
+        "def run():\n    names = {'route': 'item'}\n    table = {}\n    table[names.get('route', input())] = 1\n    return table['item']\nrun()\n",
         "def run():\n    table = {}\n    key = 'item'\n    table[key] = 1\n    return table\nrun()\n",
         "def run():\n    table = {}\n    key = 'item'\n    table[key] = 1\n    del table['missing']\n    return table[key]\nrun()\n",
     ] {
@@ -496,6 +524,54 @@ fn computed_writes_abstain_for_unknown_keys_and_escaping_tables() {
             "app.py",
         );
     }
+}
+
+#[test]
+fn registry_proofs_reject_loop_control_without_a_loop_in_the_same_scope() {
+    let prefix = "def selected(): return 1\n\
+                  def dormant(): return 2\n\
+                  table = {int: {'route': selected}, str: {'route': dormant}}\n\
+                  table[type(1)]['route']()\n";
+    for (suffix, line) in [
+        ("def never_called():\n    break\n", 6),
+        ("raise ValueError()\ncontinue\n", 6),
+        ("for key in ():\n    def invalid():\n        break\n", 7),
+        ("for key in ():\n    class Invalid:\n        continue\n", 7),
+    ] {
+        let source = format!("{prefix}{suffix}");
+        let (code, report) = scan(&[("app.py", &source)]);
+        assert_eq!(code, 2, "{report}");
+        assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+        assert!(
+            findings(&report["coverage"], "issues").iter().any(|issue| {
+                issue["kind"] == "parse_error" && issue["path"] == "app.py" && issue["line"] == line
+            }),
+            "{report}"
+        );
+        assert!(findings(&report, "unused_functions").is_empty(), "{report}");
+    }
+}
+
+#[test]
+fn registry_proofs_accept_loop_control_inside_a_nested_branch() {
+    let (code, report) = scan(&[(
+        "app.py",
+        "def selected(): return 1\n\
+         def dormant(): return 2\n\
+         table = {int: {'route': selected}, str: {'route': dormant}}\n\
+         for key in (0, 1):\n\
+         \x20   if key:\n\
+         \x20       break\n\
+         \x20   else:\n\
+         \x20       continue\n\
+         \x20   dormant()\n\
+         table[type(1)]['route']()\n",
+    )]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    let unused = findings(&report, "unused_functions");
+    assert_eq!(unused.len(), 1, "{report}");
+    assert_eq!(unused[0]["full_name"], "app.dormant", "{report}");
 }
 
 #[test]

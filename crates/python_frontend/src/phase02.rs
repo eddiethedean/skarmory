@@ -782,7 +782,7 @@ fn extract_module(source: &str, project_wildcards: bool) -> Result<ModuleFacts, 
         None,
         &named_export_edit,
     )
-    .suite(&syntax.body, 0)?;
+    .suite(&syntax.body, 0, false)?;
     let mut noqa = NoqaImportAliases {
         lines: &lines,
         codes: &noqa_lines,
@@ -1704,7 +1704,12 @@ impl Lowering<'_> {
         Ok(true)
     }
 
-    fn suite(&self, statements: &[Stmt], depth: usize) -> Result<Vec<Statement>, FrontendError> {
+    fn suite(
+        &self,
+        statements: &[Stmt],
+        depth: usize,
+        in_loop: bool,
+    ) -> Result<Vec<Statement>, FrontendError> {
         let mut result: Vec<Statement> = Vec::new();
         let mut allows_future_import = depth == 0;
         let mut folded_export_position = None;
@@ -1863,7 +1868,7 @@ impl Lowering<'_> {
                                 value: lowering.expression(&assign.value, next + 1)?,
                             },
                         }];
-                        statements.extend(lowering.suite(tail, next)?);
+                        statements.extend(lowering.suite(tail, next, false)?);
                         statements
                     } else if self.4
                         && let [Stmt::Global(declare), statement @ Stmt::Return(_)] =
@@ -1876,9 +1881,9 @@ impl Lowering<'_> {
                         // A lone return cannot rebind the declared module names
                         // in the supported expression subset.
                         global_reads.extend(declare.names.iter().map(ToString::to_string));
-                        lowering.suite(std::slice::from_ref(statement), next)?
+                        lowering.suite(std::slice::from_ref(statement), next, false)?
                     } else {
-                        lowering.suite(&node.body, next)?
+                        lowering.suite(&node.body, next, false)?
                     };
                     let mut coverage = BodyCoverage {
                         source: self.0,
@@ -2017,7 +2022,7 @@ impl Lowering<'_> {
                             None,
                             self.7,
                         )
-                        .suite(&node.body, next)?,
+                        .suite(&node.body, next, false)?,
                         body_coverage_lines: Vec::new(),
                         global_reads: Vec::new(),
                         decorators: self.definition_decorators(
@@ -2163,7 +2168,7 @@ impl Lowering<'_> {
                     self.check(node, depth.saturating_add(node.elif_else_clauses.len()))?;
                     let mut otherwise = Vec::new();
                     for clause in node.elif_else_clauses.iter().rev() {
-                        let body = self.suite(&clause.body, next)?;
+                        let body = self.suite(&clause.body, next, in_loop)?;
                         otherwise = match &clause.test {
                             Some(test) => self.conditional_statements(
                                 self.0.locate(clause.start()),
@@ -2178,7 +2183,7 @@ impl Lowering<'_> {
                     result.extend(self.conditional_statements(
                         self.0.locate(node.start()),
                         &node.test,
-                        self.suite(&node.body, next)?,
+                        self.suite(&node.body, next, in_loop)?,
                         otherwise,
                         next,
                     )?);
@@ -2251,7 +2256,7 @@ impl Lowering<'_> {
                     StatementKind::RegistryLoop {
                         targets: vec![self.target(&node.target)?],
                         sequence: expression(&node.iter)?,
-                        body: self.suite(&node.body, next)?,
+                        body: self.suite(&node.body, next, true)?,
                     }
                 }
                 Stmt::For(node)
@@ -2306,7 +2311,7 @@ impl Lowering<'_> {
                         StatementKind::RegistryLoop {
                             targets,
                             sequence: expression(&node.iter)?,
-                            body: self.suite(&node.body, next)?,
+                            body: self.suite(&node.body, next, true)?,
                         }
                     } else {
                         return Err(self
@@ -2314,8 +2319,18 @@ impl Lowering<'_> {
                             .unsupported(node, "statement is outside the compatibility subset"));
                     }
                 }
-                Stmt::Break(_) if self.4 => StatementKind::RegistryBreak,
-                Stmt::Continue(_) if self.4 => StatementKind::RegistryContinue,
+                Stmt::Break(node) if self.4 => {
+                    if !in_loop {
+                        return Err(self.0.error("parse_error", node, "break outside a loop"));
+                    }
+                    StatementKind::RegistryBreak
+                }
+                Stmt::Continue(node) if self.4 => {
+                    if !in_loop {
+                        return Err(self.0.error("parse_error", node, "continue outside a loop"));
+                    }
+                    StatementKind::RegistryContinue
+                }
                 Stmt::With(node) if !node.is_async => StatementKind::With {
                     items: node
                         .items
@@ -2330,7 +2345,7 @@ impl Lowering<'_> {
                             ))
                         })
                         .collect::<Result<_, FrontendError>>()?,
-                    body: self.suite(&node.body, next)?,
+                    body: self.suite(&node.body, next, in_loop)?,
                 },
                 Stmt::Try(node)
                     if self.4
@@ -2352,7 +2367,7 @@ impl Lowering<'_> {
                     StatementKind::OptionalProjectClassFallback {
                         package: package.into(),
                         missing_member: missing_member.into(),
-                        fallback: self.suite(fallback, next)?,
+                        fallback: self.suite(fallback, next, in_loop)?,
                     }
                 }
                 Stmt::Try(node)
@@ -2363,14 +2378,14 @@ impl Lowering<'_> {
                             guarded_project_import(node) =>
                 {
                     let [import]: [Statement; 1] = self
-                        .suite(std::slice::from_ref(import), next)?
+                        .suite(std::slice::from_ref(import), next, in_loop)?
                         .try_into()
                         .expect("one bounded from-import");
                     StatementKind::GuardedProjectImport {
                         import: Box::new(import),
                         raises_import_error,
-                        fallback: self.suite(fallback, next)?,
-                        otherwise: self.suite(&node.orelse, next)?,
+                        fallback: self.suite(fallback, next, in_loop)?,
+                        otherwise: self.suite(&node.orelse, next, in_loop)?,
                     }
                 }
                 Stmt::Try(node)
@@ -2403,8 +2418,8 @@ impl Lowering<'_> {
                 {
                     // Fresh local bindings cannot release an earlier value
                     // and invoke its finalizer before the following suite.
-                    result.extend(self.suite(&node.body, next)?);
-                    result.extend(self.suite(&node.finalbody, next)?);
+                    result.extend(self.suite(&node.body, next, in_loop)?);
+                    result.extend(self.suite(&node.finalbody, next, in_loop)?);
                     continue;
                 }
                 Stmt::Return(node) => {

@@ -319,9 +319,14 @@ impl<'a> ProofBuilder<'_, 'a> {
                             self.charge(self.tables[table].len())?;
                             self.table(self.tables[table].clone())
                         }
-                        ("get", [key]) => {
+                        ("get", [key, fallback @ ..]) if fallback.len() <= 1 => {
                             let key = self.key(key, at)?;
-                            self.tables[table].get(&key).copied().unwrap_or(Datum::None)
+                            // Python evaluates the default before looking up the key.
+                            let default = match fallback.first() {
+                                Some(value) => self.expression(value, at, false)?,
+                                None => Datum::None,
+                            };
+                            self.tables[table].get(&key).copied().unwrap_or(default)
                         }
                         _ => return None,
                     };
