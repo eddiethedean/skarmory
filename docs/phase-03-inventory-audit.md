@@ -12,8 +12,8 @@ cases. The release runner still uses the separately reviewed derived checkout
 | Inventory disposition | Cases | Required variants |
 | --- | ---: | ---: |
 | Existing mapped Python cases | 1,816 | 1,816 |
-| Newly recorded unported Python cases | 1,902 | 1,903 |
-| Later language milestones | 174, including 132 added in this audit | Excluded |
+| Newly recorded unported Python cases | 1,905 | 1,906 |
+| Later language milestones | 171, including 129 added in this audit | Excluded |
 
 All newly required rows have an empty `port` and block release. The
 `audit_reference` entries document observations on the platform shown there.
@@ -22,6 +22,13 @@ candidate layers and reference prerequisites. `audit_workstream` identifies a
 Skarmory issue number. `inventory_complete` remains false because additional
 source assertions still need scope review.
 [Release inventory](../tests/conformance/phase03-inventory.toml)
+
+The audit records the assertions reached by each original parametrization.
+When the original test installs a failure sentinel, its prerequisite records
+what the candidate must prove about the guarded operation. Synthetic inputs
+to Python resolution and report consumers keep their original controls.
+Independent editor edits for other languages are deferred to their owning
+milestones.
 
 ## Frozen pytest collection
 
@@ -51,7 +58,7 @@ injects an AST default in 3.12 and parses source syntax in 3.13. Eleven
 package-local export cases keep their original strict expected-failure markers
 and exact failure locations. Each requires an ordinary candidate pass.
 
-The integrated CPython 3.11 replay of reviewed pytest IDs recorded 1,811
+The integrated CPython 3.11 replay of reviewed pytest IDs recorded 1,814
 passes and 11 expected failures. The separate runs below cover accelerator,
 manifest, and report variants and preserve the full mixed benchmark outcome.
 
@@ -92,31 +99,39 @@ From the original Skylos checkout, create an isolated environment for each
 interpreter with `uv sync --locked --extra test --no-install-project --python VERSION`.
 The `uv.lock` SHA-256 is
 `21dd281b15e9dc0cc872a5e7083bcf16acca0e8ae67e6a9bcb11c416efcbac41`.
-The Python 3.11 run used pytest 9.0.3. Set `reference_python` to the
-environment's interpreter and run from the checkout root.
+The Python 3.11 run used pytest 9.0.3. Set `reference_python` and
+`skarmory_checkout` to the absolute paths of the reference interpreter and the
+Skarmory checkout. Run from the frozen Skylos checkout root.
 
 ```sh
 export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0
 "$reference_python" -m pytest --collect-only --continue-on-collection-errors \
   -q -p no:cacheprovider test > collection.txt
-"$reference_python" -m pytest -q -p no:cacheprovider @reviewed-node-ids.txt \
-  --junitxml=reviewed-reference.xml
+"$reference_python" "$skarmory_checkout/tests/conformance/run_phase03_audit.py" \
+  --upstream "$PWD" --output-dir audit-evidence
 "$reference_python" scripts/corpus_ci.py --manifest corpus/manifest.json --json
 "$reference_python" scripts/dead_code_benchmark.py \
   --manifest benchmarks/dead_code/manifest.json --json
 "$reference_python" scripts/dead_code_benchmark.py \
   --manifest benchmarks/dead_code/adversarial_manifest.json --json
-"$reference_python" test/test_skylos.py
+PYTHONPATH="$PWD" "$reference_python" test/test_skylos.py
 cargo test --locked --manifest-path rust/Cargo.toml -- --list
 npm ci --prefix editors/vscode
 npm test --prefix editors/vscode
 ```
 
-Use one exact pytest ID per line in `reviewed-node-ids.txt`. Select the rows
-for the desired original interpreter and backend. Keep the source decorators
-and preserve skips and strict expected failures in the JUnit output. For the
-census digests, sort the emitted `test/…::…` node IDs and hash their UTF-8
-encoding with a newline after each entry.
+The replay selects the required pytest cases with recorded passes or expected
+failures on CPython 3.11 using the Python fallback. The accelerator, newer
+interpreter cases, and the failing full mixed benchmark wrapper have separate
+reference results in the inventory. The runner preserves upstream pytest
+markers and checks completed assertion locations per case. It writes the exact
+node list to `reviewed-node-ids.txt`, the original pytest report to
+`reviewed-reference.xml`, and case-level assertion evidence and replay
+identity to `reviewed-reference.json`. CI publishes these files in
+the `phase03-python-audit` artifact.
+
+For the census digests, sort the emitted `test/…::…` node IDs and hash their
+UTF-8 encoding with a newline after each entry.
 
 For the accelerator variant, build from the pinned `rust/Cargo.toml` using
 `maturin build --locked --manifest-path rust/Cargo.toml --interpreter "$reference_python"`.
