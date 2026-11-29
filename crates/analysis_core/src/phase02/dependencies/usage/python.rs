@@ -279,6 +279,18 @@ impl<'a> Python<'a> {
                         self.expression(value, &bindings);
                     }
                 }
+                Stmt::DirectorySuffixYield {
+                    target,
+                    receiver,
+                    directory,
+                    prefix,
+                    ..
+                } => {
+                    for value in [receiver, directory, prefix] {
+                        self.expression(value, &bindings);
+                    }
+                    bindings.insert(&target.text, None);
+                }
                 Stmt::LiteralRouteLoop {
                     path, registration, ..
                 } => {
@@ -816,6 +828,7 @@ fn shadow<'a>(body: &'a [Statement], bindings: &mut Bindings<'a>) {
             }
             Stmt::LiteralReceiverLoop { target, .. }
             | Stmt::ModuleSubclassLoop { target, .. }
+            | Stmt::DirectorySuffixYield { target, .. }
             | Stmt::CallbackRegistryLoop { target, .. } => {
                 bindings.insert(&target.text, None);
             }

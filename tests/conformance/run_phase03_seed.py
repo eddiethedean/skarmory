@@ -685,7 +685,7 @@ def run_framework_corpus_cases(args, cases):
 
 def pytest_worker(args):
     from check_dead_code_gate import matches_reviewed_failure
-    from phase03_replacement import replacement_evidence, sdk_observations
+    from phase03_replacement import assigned_receiver, replacement_evidence, sdk_observations
     from phase03_review_assertions import observe_review
 
     _, _, variant, cases = port_cases(args)
@@ -971,6 +971,10 @@ def pytest_worker(args):
                         qualification.update((WILDCARD_OPTIONS, WILDCARD_PROOF))
                         if WILDCARD_CAPTURE in case["prerequisites"]:
                             qualification.add(WILDCARD_CAPTURE)
+                    if key == assigned_receiver.CASE:
+                        output = json.loads(projected)
+                        output["definitions"] = assigned_receiver.indexed_definitions(report)
+                        return json.dumps(output)
                     return projected
                 if "native-framework-evidence" in case["prerequisites"]:
                     self.framework_evidence.add(key)

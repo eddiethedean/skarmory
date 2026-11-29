@@ -228,6 +228,13 @@ def verify_dispatch(case, target, options, report, scan):
         }
         if selected != {"pkg.files_default.Readme", "pkg.files_default.PyProject"}:
             raise ValueError("The consumed generator must select exactly the provider subclasses")
+    elif source == DYNAMIC_SOURCE and function == "test_dir_loop_with_startswith_scopes_reflection_to_prefix":
+        selected = {
+            row["qualified_name"] for row in report["dead_code_evidence"]["symbols"]
+            if {"kind": "finite_directory_member", "certainty": "certain"} in row["evidence"]
+        }
+        if selected != {"pkg.server.Server.cmd_ping"} or finite_calls(report):
+            raise ValueError("The consumed directory generator must expose exactly the prefixed name without calling it")
     elif source == RECEIVER_SOURCE:
         targets = {
             "test_unnamed_methods_of_an_escaped_instance_are_reported": {"app.Holder.use", "app.Cache.get"},
@@ -260,6 +267,8 @@ def verify_dispatch(case, target, options, report, scan):
                     raise ValueError("The dispatch edge must preserve the source module's import-name certainty")
         elif source == DYNAMIC_SOURCE and function == "test_self_prefix_dispatch_reaches_subclass_members_in_other_modules":
             expected = {("pkg.widgets.Button.on_click", "pkg.base.Widget.emit")}
+        elif source == DYNAMIC_SOURCE and function == "test_fstring_setter_dispatch_marks_setters":
+            expected = {("pkg.state.State.set_mode", "pkg.state.State.__setattr__")}
         elif source == FINITE_SOURCE and function.startswith("test_globals_"):
             if function == "test_globals_finite_argument_is_followed_across_source_imports":
                 expected = {("dispatch.scale_a", "dispatch.transform")}

@@ -242,6 +242,13 @@ pub enum StatementKind {
         base: Expression,
         builtins: Vec<Expression>,
     },
+    DirectorySuffixYield {
+        target: Name,
+        receiver: Expression,
+        directory: Expression,
+        prefix: Expression,
+        starts_at: usize,
+    },
     WriteAttribute {
         receiver: Expression,
         member: String,
@@ -879,10 +886,17 @@ impl<'ast> Visitor<'ast> for RegistrySyntaxVisitor<'_> {
             Expr::BytesLiteral(_) if usize::from(expression.range().len()) <= 8_192 => {
                 self.1.bytes.insert(position());
             }
-            Expr::Name(name) if matches!(name.id.as_str(), "dir" | "getattr" | "globals") => {
+            Expr::Name(name)
+                if matches!(
+                    name.id.as_str(),
+                    "dir" | "getattr" | "globals" | "locals" | "vars"
+                ) =>
+            {
                 self.1.source_dispatch = true;
             }
-            Expr::Attribute(attribute) if attribute.attr.as_str() == "getattr" => {
+            Expr::Attribute(attribute)
+                if matches!(attribute.attr.as_str(), "getattr" | "__dict__") =>
+            {
                 self.1.source_dispatch = true;
             }
             Expr::FString(node)
@@ -2282,6 +2296,20 @@ impl Lowering<'_> {
                 }
                 Stmt::For(node)
                     if self.4
+                        && self.1 == SyntaxScope::Function
+                        && let Some((receiver, directory, prefix, starts_at)) =
+                            directory_suffix_yield(node) =>
+                {
+                    StatementKind::DirectorySuffixYield {
+                        target: self.target(&node.target)?,
+                        receiver: expression(receiver)?,
+                        directory: expression(directory)?,
+                        prefix: expression(prefix)?,
+                        starts_at,
+                    }
+                }
+                Stmt::For(node)
+                    if self.4
                         && matches!(self.1, SyntaxScope::Function | SyntaxScope::AsyncFunction)
                         && let Expr::Name(target) = node.target.as_ref()
                         && let Some((selected, unreachable)) = terminating_literal_loop(node)
@@ -3327,6 +3355,67 @@ fn module_subclass_yield(
             &subclass.func,
         ],
     ))
+}
+
+fn directory_suffix_yield(node: &ruff_python_ast::StmtFor) -> Option<(&Expr, &Expr, &Expr, usize)> {
+    let (Expr::Name(target), Expr::Call(iterator)) = (node.target.as_ref(), node.iter.as_ref())
+    else {
+        return None;
+    };
+    let [receiver] = iterator.arguments.args.as_ref() else {
+        return None;
+    };
+    let [Stmt::If(skip), Stmt::Expr(yielded)] = node.body.as_slice() else {
+        return None;
+    };
+    let Expr::UnaryOp(condition) = skip.test.as_ref() else {
+        return None;
+    };
+    let Expr::Call(check) = condition.operand.as_ref() else {
+        return None;
+    };
+    let Expr::Attribute(startswith) = check.func.as_ref() else {
+        return None;
+    };
+    let [prefix] = check.arguments.args.as_ref() else {
+        return None;
+    };
+    let Expr::Yield(yielded) = yielded.value.as_ref() else {
+        return None;
+    };
+    let Some(Expr::Subscript(suffix)) = yielded.value.as_deref() else {
+        return None;
+    };
+    let Expr::Slice(slice) = suffix.slice.as_ref() else {
+        return None;
+    };
+    let Some(Expr::NumberLiteral(start)) = slice.lower.as_deref() else {
+        return None;
+    };
+    let ruff_python_ast::Number::Int(start) = &start.value else {
+        return None;
+    };
+    let start = usize::try_from(start.as_u64()?).ok()?;
+    let named_target = |expr: &Expr| matches!(expr, Expr::Name(name) if name.id == target.id);
+    (!node.is_async
+        && node.orelse.is_empty()
+        && iterator.arguments.keywords.is_empty()
+        && check.arguments.keywords.is_empty()
+        && condition.op == UnaryOp::Not
+        && startswith.attr.as_str() == "startswith"
+        && named_target(&startswith.value)
+        && named_target(&suffix.value)
+        && !named_target(receiver)
+        && !named_target(&iterator.func)
+        && !named_target(prefix)
+        && matches!(receiver, Expr::Name(_))
+        && matches!(iterator.func.as_ref(), Expr::Name(_))
+        && matches!(prefix, Expr::Name(_) | Expr::StringLiteral(_))
+        && skip.elif_else_clauses.is_empty()
+        && matches!(skip.body.as_slice(), [Stmt::Continue(_)])
+        && slice.upper.is_none()
+        && slice.step.is_none())
+    .then_some((receiver, iterator.func.as_ref(), prefix, start))
 }
 
 fn record_mutation_loop(node: &ruff_python_ast::StmtFor) -> Option<(&[Expr], &Expr, &Expr, &Expr)> {

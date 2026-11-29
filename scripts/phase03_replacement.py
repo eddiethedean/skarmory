@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import phase03_mixed_registry as mixed_registry
+import phase03_assigned_receiver_review as assigned_receiver
 import phase03_registry_dispatch_review as registry_dispatch
 import phase03_subclass_registry_review as subclass_registry
 
@@ -62,6 +63,8 @@ def contract(case_id):
     """Return the exact layer, source, frozen assertions, and replacement assertions."""
     if case_id in mixed_registry.CASES:
         return mixed_registry.contract(case_id)
+    if case_id == assigned_receiver.CASE:
+        return "sdk", assigned_receiver.SOURCE, assigned_receiver.FROZEN, assigned_receiver.ASSERTIONS
     if case_id in registry_dispatch.CASES:
         return "sdk", registry_dispatch.SOURCE, registry_dispatch.FROZEN, registry_dispatch.ASSERTIONS
     if case_id == subclass_registry.CASE:
@@ -82,6 +85,8 @@ def contract(case_id):
 def original_prerequisites(case_id):
     if case_id in mixed_registry.CASES:
         return mixed_registry.PREREQUISITES
+    if case_id == assigned_receiver.CASE:
+        return assigned_receiver.PREREQUISITES
     if case_id in registry_dispatch.CASES:
         return registry_dispatch.PREREQUISITES
     if case_id == subclass_registry.CASE:
@@ -132,6 +137,12 @@ def _replacement_evidence(case_id, result):
             return []
         return fastapi_assertions(replacement, result.get("native_test"))
     _, _, frozen, _ = details
+    if case_id == assigned_receiver.CASE:
+        if (result.get("original_candidate_status") != "failed"
+            or result.get("candidate_failed_assertion") != frozen[-1]
+            or result.get("original_candidate_assertions") != frozen):
+            return []
+        return assigned_receiver.assertions(replacement)
     if case_id in registry_dispatch.CASES:
         if (result.get("original_candidate_status") != "failed"
             or result.get("candidate_failed_assertion") != frozen[-1]
@@ -273,6 +284,8 @@ def fastapi_assertions(observed, native_test):
 def sdk_observations(case_id, path, options, original, scan, python):
     """Measure the original scan and the controls on the same installed SDK."""
     path = Path(path).resolve()
+    if case_id == assigned_receiver.CASE:
+        return assigned_receiver.observe(path, options, original, scan, python)
     if case_id in registry_dispatch.CASES:
         return registry_dispatch.observe(case_id, path, options, original, scan, python)
     if case_id == subclass_registry.CASE:

@@ -1408,7 +1408,8 @@ impl<'a> Graph<'a> {
                         Binding::Variable(values.last(), statement.at),
                     );
                 }
-                StatementKind::ModuleSubclassLoop { target, .. } => {
+                StatementKind::ModuleSubclassLoop { target, .. }
+                | StatementKind::DirectorySuffixYield { target, .. } => {
                     self.bind(scope, target, Binding::Variable(None, statement.at));
                 }
                 StatementKind::ModuleSubclassYield { targets, .. } => {
@@ -10630,6 +10631,12 @@ impl<'a> Graph<'a> {
                     "unsupported_construct",
                     "module subclass discovery requires a bounded source namespace and caller",
                 ),
+                StatementKind::DirectorySuffixYield { .. } => self.scope_issue(
+                    scope,
+                    at,
+                    "unsupported_construct",
+                    "directory filtering requires a bounded source receiver",
+                ),
                 StatementKind::CallbackRegistryLoop {
                     target,
                     registry,
@@ -14954,6 +14961,16 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
                 expressions.extend([module, base]);
                 expressions.extend(builtins);
             }
+            StatementKind::DirectorySuffixYield {
+                target,
+                receiver,
+                directory,
+                prefix,
+                ..
+            } => {
+                assigned.insert(target.text.as_str());
+                expressions.extend([receiver, directory, prefix]);
+            }
             StatementKind::RegistryLoop {
                 targets,
                 sequence,
@@ -15167,7 +15184,8 @@ fn suite_binds_name(body: &[Statement], name: &str) -> bool {
         }
         StatementKind::LiteralRouteLoop { path, .. } => path.text == name,
         StatementKind::LiteralReceiverLoop { target, .. } => target.text == name,
-        StatementKind::ModuleSubclassLoop { target, .. } => target.text == name,
+        StatementKind::ModuleSubclassLoop { target, .. }
+        | StatementKind::DirectorySuffixYield { target, .. } => target.text == name,
         StatementKind::ModuleSubclassYield { targets, .. } => {
             targets.iter().any(|target| target.text == name)
         }

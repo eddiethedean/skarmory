@@ -330,6 +330,17 @@ They distinguish a published list of member names, an inspected method value,
 and an actual call. The module-subclass control checks the imported provider
 and the selected classes when the generator is consumed.
 
+The namespace controls check source-owned instance fields and top-level
+function locals. An inherited class attribute is absent from the instance
+dictionary unless the instance also assigns it. A module-level function is
+absent from a function's locals unless it has a local binding. The receipts
+include the original lookup behavior and controls that bind the missing names.
+
+The setter control checks the source dataclass's ordinary initialization and
+later assignments through its actual `__setattr__` method. The assigned-name
+control preserves the frozen uncertain classification failure and verifies
+the certain call from the concrete argument alongside a dormant control.
+
 ### Closure safety audit
 
 The release inventory requires all 26 cases in the pinned Skylos 5.7.0

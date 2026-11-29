@@ -45,6 +45,11 @@ DIRECTORY_CONTROLS = {
         (593,), "Validator", ("check_email", "check_name"), "Validator().run_checks()",
     ),
 }
+NAMESPACE_CONTROLS = {
+    "TestLocalsHandling::test_locals_subscript_adds_ref": 450,
+    "TestVarsAndDictHandling::test_dict_subscript_adds_ref": 487,
+    "TestVarsAndDictHandling::test_vars_subscript_adds_ref": 471,
+}
 
 
 def _variants(function, values, lines, source=FINITE_SOURCE):
@@ -108,6 +113,10 @@ ENGINE_CASES = {
         f"{PATTERNS_SOURCE}::{function}": (function, (owner, targets, entry), [f"{PATTERNS_SOURCE}:{line}" for line in lines])
         for function, (lines, owner, targets, entry) in {**INSPECTION_CONTROLS, **DIRECTORY_CONTROLS}.items()
     },
+    **{
+        f"{PATTERNS_SOURCE}::{function}": (function, None, [f"{PATTERNS_SOURCE}:{line}"])
+        for function, line in NAMESPACE_CONTROLS.items()
+    },
 }
 
 
@@ -144,7 +153,7 @@ def replay_dispatch_engine(key, source, fixture, argv, env, trace):
                               for row in report["dead_code_evidence"]["symbols"] for edge in row["evidence"]
                               if edge["kind"] in {"global_namespace_reference", "finite_reflective_member", "inspected_member", "finite_directory_member"}),
             "direct": sorted(row["qualified_name"] for row in report["dead_code_evidence"]["symbols"]
-                             if any(edge["kind"] == "direct_call" for edge in row["evidence"])),
+                             if any(edge["kind"] in {"direct_call", "closed_registry_call"} for edge in row["evidence"])),
             "class_evidence": sorted((row["qualified_name"], edge["kind"])
                                      for row in report["dead_code_evidence"]["symbols"] for edge in row["evidence"]
                                      if edge["kind"] in {"base_class", "subclass_hook"}),
@@ -452,6 +461,48 @@ def replay_dispatch_engine(key, source, fixture, argv, env, trace):
         sys.settrace(trace)
         source[function]()
 
+    def inspect_namespaces():
+        owner, method = function.split("::", 1)
+        original = getattr(source[owner](), method)
+        code = frozen_code(original)
+        (fixture / "mymod.py").write_text(code, encoding="utf-8")
+        dormant = probe("original", fixture)
+        if dormant["coverage"]["status"] != "complete" or dormant["calls"] or dormant["direct"]:
+            raise ValueError("The dormant namespace lookup must supply no call evidence")
+        if owner == "TestLocalsHandling":
+            tail = '\ndispatch()\nprint("selected")\n'
+            positive = code.replace('    f = locals()["my_func"]', '    requested = my_func\n    f = locals()["requested"]')
+            negative, key = code, "my_func"
+            direct = None
+            calls = {("mymod.my_func", "mymod.dispatch")}
+        else:
+            direct, calls = "mymod.selected", set()
+            if method == "test_vars_subscript_adds_ref":
+                tail = '\ndef selected(): print("selected")\nif Foo().get_field(None) == "test": selected()\n'
+                positive, negative, key = code, code.replace("self.name =", "self.other ="), "name"
+            else:
+                tail = '\ndef selected(): print("selected")\nif Bar().get_x() == 10: selected()\n'
+                positive = code.replace("    def get_x", "    def __init__(self):\n        self.x = 10\n\n    def get_x")
+                negative, key = code, "x"
+        for label, content in (("bound", positive), ("missing", negative)):
+            control = fixture / label
+            control.mkdir()
+            project = control / "mymod.py"
+            project.write_text(content + tail, encoding="utf-8")
+            observed = probe(label, control)
+            runtime = subprocess.run([sys.executable, "-I", "-B", str(project)],
+                                     capture_output=True, text=True, timeout=20, check=False)
+            observed["runtime"] = {"exit_status": runtime.returncode, "stdout": runtime.stdout,
+                                   "error": runtime.stderr.splitlines()[-1] if runtime.stderr else ""}
+            expected_runtime = ({"exit_status": 0, "stdout": "selected\n", "error": ""} if label == "bound"
+                                else {"exit_status": 1, "stdout": "", "error": f"KeyError: {key!r}"})
+            if (observed["coverage"]["status"] != "complete" or observed["runtime"] != expected_runtime
+                or set(observed["calls"]) != (calls if label == "bound" else set())
+                or direct and (direct in observed["direct"]) != (label == "bound")):
+                raise ValueError("Namespace lookup must distinguish a stored value from a missing local or instance field")
+        sys.settrace(trace)
+        original()
+
     previous = sys.gettrace()
     failure = None
     try:
@@ -468,6 +519,8 @@ def replay_dispatch_engine(key, source, fixture, argv, env, trace):
                 inspect_literal_patterns()
             elif function == TRACKER_MERGE:
                 inspect_tracker_merge()
+            elif function in NAMESPACE_CONTROLS:
+                inspect_namespaces()
             elif function in {CONSTRUCTOR_PATCH, UNKNOWN_PATCH}:
                 original = source[function]
                 lookup = "find_method_registered_targets" if function == CONSTRUCTOR_PATCH else "find_patched_instance_methods"
