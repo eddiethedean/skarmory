@@ -236,6 +236,18 @@ impl<'a> Python<'a> {
                     bindings.insert(&target.text, None);
                     self.expression(call, &bindings);
                 }
+                Stmt::RegistryBreak | Stmt::RegistryContinue => {}
+                Stmt::RegistryLoop {
+                    targets,
+                    sequence,
+                    body,
+                } => {
+                    self.expression(sequence, &bindings);
+                    for target in targets {
+                        bindings.insert(&target.text, None);
+                    }
+                    self.suite(body, &bindings);
+                }
                 Stmt::ModuleSubclassLoop {
                     target,
                     module,
@@ -350,9 +362,16 @@ impl<'a> Python<'a> {
                     mapping: receiver,
                     value,
                     ..
+                }
+                | Stmt::WriteDictionaryEntry {
+                    mapping: receiver,
+                    value,
+                    ..
                 } => {
                     self.expression(receiver, &bindings);
-                    if let Stmt::WriteCeleryConfigEntry { key, .. } = &statement.kind {
+                    if let Stmt::WriteCeleryConfigEntry { key, .. }
+                    | Stmt::WriteDictionaryEntry { key, .. } = &statement.kind
+                    {
                         self.expression(key, &bindings);
                     }
                     if let Some(value) = value {
@@ -765,7 +784,9 @@ pub(super) fn is_local(locals: &BTreeSet<&str>, module: &str) -> bool {
 fn shadow<'a>(body: &'a [Statement], bindings: &mut Bindings<'a>) {
     for statement in body {
         match &statement.kind {
-            Stmt::Assign { names, .. } | Stmt::AssignUnpack { names, .. } => {
+            Stmt::Assign { names, .. }
+            | Stmt::AssignUnpack { names, .. }
+            | Stmt::RegistryLoop { targets: names, .. } => {
                 for name in names {
                     bindings.insert(&name.text, None);
                 }

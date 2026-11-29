@@ -37,9 +37,16 @@ enum Decoration {
     CacheWrapper,
 }
 
+struct NamedRegistration {
+    registry: SymbolId,
+    registrar: SymbolId,
+    binder: Option<SymbolId>,
+}
+
 #[derive(Default)]
 pub(super) struct Model {
     decorations: BTreeMap<SymbolId, Decoration>,
+    named: BTreeMap<SymbolId, NamedRegistration>,
     constructors: BTreeSet<(ScopeId, [usize; 2])>,
     loops: BTreeMap<ScopeId, Vec<SymbolId>>,
 }
@@ -69,10 +76,211 @@ impl<'a> Graph<'a> {
             }) {
                 continue;
             }
-            if let Some(model) = self.callback_registry_initializer(file) {
+            if let Some(model) = self
+                .callback_registry_initializer(file)
+                .or_else(|| self.closed_named_registry_initializer(file))
+            {
                 self.callback_registries = model;
                 return;
             }
+        }
+    }
+
+    fn closed_named_registry_initializer(&self, file: ScopeId) -> Option<Model> {
+        // The complete source executes only declarative registrations at
+        // startup. Dormant functions cannot read or mutate these registries.
+        let body = self.scopes[file].body;
+        if self.files.len() != 1
+            || self.files[file].is_package
+            || body.len() > MAX_DECLARATIONS
+            || !self.callback_registry_source(file)
+            || self.scopes[file].names.iter().any(|(name, ids)| {
+                ids.len() != 1
+                    || name.starts_with("__")
+                    || self.has_module_binding_write(file, name)
+            })
+        {
+            return None;
+        }
+        let mut registries = BTreeMap::new();
+        let mut registrars = BTreeMap::new();
+        let mut keys = BTreeSet::new();
+        let mut model = Model::default();
+        for statement in body {
+            match &statement.kind {
+                StatementKind::Assign {
+                    names,
+                    value: Some(value),
+                    annotation: None,
+                } => {
+                    let [name] = names.as_slice() else {
+                        return None;
+                    };
+                    let dictionary = match &value.kind {
+                        ExpressionKind::Dictionary(items) if items.is_empty() => true,
+                        ExpressionKind::Sequence { items, list: true } if items.is_empty() => false,
+                        _ => return None,
+                    };
+                    let id = *self
+                        .by_location
+                        .get(&(file, name.at.line, name.at.column))?;
+                    registries.insert(name.text.as_str(), (id, dictionary));
+                }
+                StatementKind::Define(definition) => {
+                    let name = &definition.name;
+                    let target = *self
+                        .by_location
+                        .get(&(file, name.at.line, name.at.column))?;
+                    if definition.kind != DefinitionKind::Function
+                        || definition.is_generator
+                        || !definition.defaults.is_empty()
+                        || !definition.annotations.is_empty()
+                    {
+                        return None;
+                    }
+                    match definition.decorators.as_slice() {
+                        [] => {
+                            if let Some((registry, binder)) =
+                                self.named_registrar(target, definition, &registries)
+                            {
+                                registrars.insert(
+                                    name.text.as_str(),
+                                    NamedRegistration {
+                                        registry,
+                                        registrar: target,
+                                        binder,
+                                    },
+                                );
+                            }
+                        }
+                        [decorator] => {
+                            let (name, key) = match &decorator.kind {
+                                ExpressionKind::Name(name) => (name.as_str(), None),
+                                _ => {
+                                    let (name, [argument]) = pos_call(decorator)? else {
+                                        return None;
+                                    };
+                                    let ExpressionKind::Text(key) = &argument.kind else {
+                                        return None;
+                                    };
+                                    (name, Some(key.as_str()))
+                                }
+                            };
+                            let registration = registrars.get(name)?;
+                            if registration.binder.is_some() != key.is_some()
+                                || key.is_some_and(|key| !keys.insert((registration.registry, key)))
+                            {
+                                return None;
+                            }
+                            model
+                                .decorations
+                                .insert(target, Decoration::StoreAndKeepFunction);
+                            model
+                                .named
+                                .insert(target, NamedRegistration { ..*registration });
+                        }
+                        _ => return None,
+                    }
+                }
+                StatementKind::Evaluate(expr) if matches!(expr.kind, ExpressionKind::Text(_)) => {}
+                _ => return None,
+            }
+        }
+        (!model.named.is_empty()).then_some(model)
+    }
+
+    fn named_registrar(
+        &self,
+        target: SymbolId,
+        definition: &Definition,
+        registries: &BTreeMap<&str, (SymbolId, bool)>,
+    ) -> Option<(SymbolId, Option<SymbolId>)> {
+        if !definition.simple_positional_parameters {
+            return None;
+        }
+        let [parameter] = definition.parameters.as_slice() else {
+            return None;
+        };
+        let [first, second] = body_without_docstring(definition) else {
+            return None;
+        };
+        let StatementKind::Return(Some(result)) = &second.kind else {
+            return None;
+        };
+        match &first.kind {
+            StatementKind::Define(binder)
+                if binder.kind == DefinitionKind::Function
+                    && !binder.is_generator
+                    && closures::passive_definition(binder)
+                    && binder.simple_positional_parameters
+                    && matches!(&result.kind, ExpressionKind::Name(name) if name == &binder.name.text) =>
+            {
+                let [callback] = binder.parameters.as_slice() else {
+                    return None;
+                };
+                let [write, returned] = body_without_docstring(binder) else {
+                    return None;
+                };
+                let StatementKind::WriteDictionaryEntry {
+                    mapping,
+                    key,
+                    value: Some(value),
+                } = &write.kind
+                else {
+                    return None;
+                };
+                let ExpressionKind::Name(registry) = &mapping.kind else {
+                    return None;
+                };
+                if registry == &parameter.text
+                    || registry == &callback.text
+                    || registry == &binder.name.text
+                    || parameter.text == binder.name.text
+                {
+                    return None;
+                }
+                let &(registry, true) = registries.get(registry.as_str())? else {
+                    return None;
+                };
+                if !matches!(&key.kind, ExpressionKind::Name(key) if key == &parameter.text && key != &callback.text)
+                    || !matches!(&value.kind, ExpressionKind::Name(value) if value == &callback.text)
+                    || !returns_parameter(returned, callback)
+                {
+                    return None;
+                }
+                let Binding::Definition(_, scope) = self.symbols[target].binding else {
+                    return None;
+                };
+                let binder =
+                    *self
+                        .by_location
+                        .get(&(scope, binder.name.at.line, binder.name.at.column))?;
+                Some((registry, Some(binder)))
+            }
+            StatementKind::Evaluate(Expression {
+                kind:
+                    ExpressionKind::Call {
+                        function,
+                        arguments,
+                        keywords,
+                    },
+                ..
+            }) if keywords.is_empty() => {
+                let ExpressionKind::Member(receiver, method) = &function.kind else {
+                    return None;
+                };
+                let ExpressionKind::Name(receiver) = &receiver.kind else {
+                    return None;
+                };
+                let &(registry, false) = registries.get(receiver.as_str())? else {
+                    return None;
+                };
+                (method == "append" && receiver != &parameter.text
+                    && matches!(arguments.as_slice(), [Expression { kind: ExpressionKind::Name(name), .. }] if name == &parameter.text)
+                    && returns_parameter(second, parameter))
+                .then_some((registry, None))
+            }
+            _ => None,
         }
     }
 
@@ -291,6 +499,18 @@ impl<'a> Graph<'a> {
         }
         if !matches!(effect, Decoration::CacheWrapper) {
             self.edge(scope, target, DECLARATION, "certain");
+        }
+        if let Some(registration) = self.callback_registries.named.get(&target) {
+            let NamedRegistration {
+                registry,
+                registrar,
+                binder,
+            } = *registration;
+            self.read.insert(registry);
+            self.edge(scope, registrar, DECLARATION, "certain");
+            if let Some(binder) = binder {
+                self.edge(scope, binder, DECLARATION, "certain");
+            }
         }
         true
     }
@@ -522,6 +742,11 @@ fn inert_literal(value: &Expression) -> bool {
             | ExpressionKind::Scalar(_)
             | ExpressionKind::Text(_)
     )
+}
+
+fn returns_parameter(statement: &Statement, parameter: &Name) -> bool {
+    matches!(&statement.kind, StatementKind::Return(Some(expr))
+        if matches!(&expr.kind, ExpressionKind::Name(name) if name == &parameter.text))
 }
 
 fn inert_callback(definition: &Definition) -> bool {

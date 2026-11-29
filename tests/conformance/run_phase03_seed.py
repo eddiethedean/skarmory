@@ -68,7 +68,10 @@ from phase03_fastapi import (
 )
 from phase03_framework_corpus import MANIFEST as CORPUS_SOURCE
 from phase03_framework_corpus import corpus_assertions, framework_cases, score_corpus
-from phase03_qualification_benchmarks import MANIFEST_CASES, WRAPPER_CASES, BenchmarkWrapper, run_manifest_cases
+from phase03_qualification_benchmarks import (
+    MANIFEST_CASES, TYPE_WRAPPER_CASES, WRAPPER_CASES, BenchmarkWrapper,
+    TypeRegistryWrapper, run_manifest_cases,
+)
 from phase03_qualification_controls import (
     ACCELERATOR_CASE,
     ACCELERATOR_VARIANT,
@@ -81,6 +84,10 @@ from phase03_qualification_controls import (
     verify_reference_accelerator,
 )
 from phase03_qualification_sdk import SDK_SOURCE_ADMISSION, patch_sdk_analysis, qualification_report, validate_sdk_scope
+from phase03_registry import (
+    PINNED_INPUTS as REGISTRY_INPUTS, SDK_PREFIX as REGISTRY_PREFIX, SDK_PROOF as REGISTRY_PROOF,
+    TYPE_INPUTS, TYPE_PROOF, TYPE_SDK_ABSTENTIONS, TYPE_SDK_CASES,
+)
 from phase03_wildcards import (
     FROZEN_CAPTURE as WILDCARD_CAPTURE,
     FROZEN_OPTIONS as WILDCARD_OPTIONS,
@@ -839,7 +846,7 @@ def pytest_worker(args):
                             json.dumps(sources, sort_keys=True).encode()
                         ).hexdigest()
                     self.runtime_results.setdefault(key, []).append(runtime)
-                elif report["coverage"]["status"] != "complete":
+                elif report["coverage"]["status"] != "complete" and key not in TYPE_SDK_ABSTENTIONS:
                     pytest.fail(f"candidate scan incomplete: {report['coverage']}")
                 if key == CONFIG_RECOVERY_CASE:
                     verify_config_recovery(path, report)
@@ -946,6 +953,10 @@ def pytest_worker(args):
                 if SDK_SOURCE_ADMISSION in case["prerequisites"]:
                     projected = qualification_report(case, path, options, report, scan)
                     qualification.add(SDK_SOURCE_ADMISSION)
+                    if key.startswith(REGISTRY_PREFIX):
+                        qualification.update((REGISTRY_INPUTS, REGISTRY_PROOF))
+                    if key in TYPE_SDK_CASES or key in TYPE_SDK_ABSTENTIONS:
+                        qualification.update((TYPE_INPUTS, TYPE_PROOF))
                     if case["source"] == WILDCARD_SOURCE:
                         qualification.update((WILDCARD_OPTIONS, WILDCARD_PROOF))
                         if WILDCARD_CAPTURE in case["prerequisites"]:
@@ -1011,7 +1022,10 @@ def pytest_worker(args):
                             cli = WorkflowCaseCli(args.artifact, item.funcargs["tmp_path"], key)
                             patch.setattr(item.module.cli, "main", cli.run)
                     elif key in WRAPPER_CASES:
-                        wrapper = BenchmarkWrapper(key, scan_raw)
+                        wrapper = (
+                            TypeRegistryWrapper(key, scan_raw, args.upstream)
+                            if key in TYPE_WRAPPER_CASES else BenchmarkWrapper(key, scan_raw)
+                        )
                         wrapper.install(patch, item)
                     elif key == ACCELERATOR_CASE:
                         accelerator_replay = AcceleratorReplay(

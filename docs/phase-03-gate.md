@@ -233,6 +233,21 @@ issues for cases that supply an unbound receiver or a deferred generator.
 The dynamic `python-exec-namespace` corpus case remains outside release
 credit while its arbitrary-code inputs leave coverage incomplete.
 
+### Finite registry qualification
+
+The [finite registry batch](https://github.com/eddiethedean/skarmory/issues/186)
+replays original nested lookup and closed type dispatch fixtures. Its ports
+check the source locations of registry owners and selected callback targets.
+They also check that a copied table retains its snapshot, that a rebound
+alias uses the current table, and that importing a package alone leaves its
+submodules unattached. The installed SDK ports compare uncached results with
+cold single-worker and warm multi-worker scans.
+
+The explicit abstention controls verify that escaping receivers, unknown
+inputs, or unsupported effects leave no certain registry-owner or target
+evidence. The mixed framework and plugin benchmarks and the remaining
+unmapped variants still require qualification.
+
 ### Closure safety audit
 
 The release inventory requires all 26 cases in the pinned Skylos 5.7.0

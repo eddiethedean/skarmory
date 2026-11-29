@@ -7,8 +7,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 from phase03_framework_corpus import MANIFEST as CORPUS_SOURCE, corpus_assertions
+from phase03_registry import TYPE_BENCHMARK_EVIDENCE, TYPE_INPUTS, TYPE_PROOF, TYPE_SOURCE, verify_type_evidence
 
 BENCHMARK_SOURCE = "benchmarks/dead_code/manifest.json"
+TYPE_REGISTRY_SOURCE = "benchmarks/dead_code/adversarial_manifest.json"
+TYPE_REGISTRY_FIXTURES = ("closure", "hierarchy", "mismatch", "owner", "private", "rebound", "snapshot")
+TYPE_REGISTRY_CASES = frozenset(
+    f"{TYPE_REGISTRY_SOURCE}::corpus-type-registry-{name}" for name in TYPE_REGISTRY_FIXTURES
+)
 CORPUS_CASES = frozenset(
     f"{CORPUS_SOURCE}::{name}"
     for name in ("python-public-api-exports", "python-pyproject-entrypoint", "python-type-checking-imports")
@@ -17,9 +23,10 @@ _DEFAULT_CONFIDENCE_CASES = {"python-module-variable-same-name", "wildcard-provi
 BENCHMARK_CASES = frozenset(
     f"{BENCHMARK_SOURCE}::{name}"
     for name in ("annotation-metadata-import-scope", "celery-task-entrypoints", "fastapi-route-used",
-                 "package-entrypoints", *_DEFAULT_CONFIDENCE_CASES)
+                 "package-entrypoints", "dynamic-registry-used", "local-registration-decorator-entrypoints",
+                 *_DEFAULT_CONFIDENCE_CASES)
 )
-MANIFEST_CASES = CORPUS_CASES | BENCHMARK_CASES
+MANIFEST_CASES = CORPUS_CASES | BENCHMARK_CASES | TYPE_REGISTRY_CASES
 
 CORPUS_ABSENT = "test/test_corpus_ci.py::test_manifest_runner_reports_absent_violation"
 CORPUS_SCOPE = (
@@ -34,7 +41,15 @@ IMPORT_IDENTITY = (
 BENCHMARK_SYNTAX = (
     "test/test_dead_code_benchmark_completeness.py::test_real_syntax_error_cannot_pass_used_only_contract"
 )
-WRAPPER_CASES = frozenset({CORPUS_ABSENT, CORPUS_SCOPE, CORPUS_SYNTAX, IMPORT_IDENTITY, BENCHMARK_SYNTAX})
+TYPE_WRAPPER_CASES = {
+    f"{TYPE_SOURCE}::test_all_source_frozen_type_registry_contracts[{name}]": name
+    for name in TYPE_REGISTRY_FIXTURES
+}
+TYPE_WRAPPER_INPUTS = TYPE_INPUTS + " Replay the exact named Python case from benchmarks/dead_code/adversarial_manifest.json and its pinned fixture. validate both false-positive and false-negative counts."
+WRAPPER_CASES = frozenset({
+    CORPUS_ABSENT, CORPUS_SCOPE, CORPUS_SYNTAX, IMPORT_IDENTITY, BENCHMARK_SYNTAX,
+    *TYPE_WRAPPER_CASES,
+})
 
 DISABLED_ANALYSIS = {"enable_danger": False, "enable_secrets": False}
 STATIC_SCAN = {
@@ -182,7 +197,7 @@ def run_manifest_cases(args, cases, scan_candidate):
         module = corpus_ci if case_id in CORPUS_CASES else dead_code
         corpus = module is corpus_ci
         expected_options = CORPUS_OPTIONS if corpus else BENCHMARK_OPTIONS
-        if name in _DEFAULT_CONFIDENCE_CASES:
+        if name in _DEFAULT_CONFIDENCE_CASES or case_id in TYPE_REGISTRY_CASES:
             expected_options = {**expected_options, "conf": 60}
         [original] = [entry for entry in module.load_manifest(manifest)["cases"] if entry["id"] == name]
         expected_files, fixture_hashes = _fixture_tree(args.upstream, manifest, original, case["fixtures"])
@@ -195,16 +210,20 @@ def run_manifest_cases(args, cases, scan_candidate):
 
         frozen_analyze = module.analyze
         calls = 0
+        registry = None
 
         def analyze(path, **options):
-            nonlocal calls
+            nonlocal calls, registry
             calls += 1
             if _fixture_files(Path(path)) != expected_files:
                 raise ValueError("staged benchmark files differ from the pinned fixture tree")
             native_options = _sdk_options(options, expected_options)
             if args.mode == "candidate":
                 raw = scan_candidate(args.sdk_python, path, native_options)
-                _verify_native_scan(json.loads(raw), paths, native_options)
+                report = json.loads(raw)
+                _verify_native_scan(report, paths, native_options)
+                if case_id in TYPE_REGISTRY_CASES:
+                    registry = verify_type_evidence(report, TYPE_BENCHMARK_EVIDENCE[name.removeprefix("corpus-type-registry-")])
                 return raw
             raw = frozen_analyze(path, **options)
             if json.loads(raw)["analysis_summary"]["total_files"] != len(paths):
@@ -237,6 +256,7 @@ def run_manifest_cases(args, cases, scan_candidate):
             "tracked fixture tree available": calls == 1,
             f"confidence={expected_options['conf']}": calls == 1,
             "grep-verification": calls == 1,
+            TYPE_PROOF: registry is not None,
             "present and absent corpus categories, exact location ranges for object labels": corpus and passed,
             "simple kind/file/symbol match, strict_labels=false, original max_seconds when specified": (
                 not corpus and passed
@@ -255,6 +275,8 @@ def run_manifest_cases(args, cases, scan_candidate):
             "fixture_sha256": fixture_hashes,
             "corpus" if corpus else "benchmark": outcome,
         }
+        if registry is not None:
+            results[case_id]["registry_proof"] = registry
     return results
 
 
@@ -309,3 +331,43 @@ class BenchmarkWrapper:
             WRAPPER_PREREQUISITES[self.key] | {"installed-sdk"}
             if self.proved else set()
         )
+
+
+class TypeRegistryWrapper:
+    """Run the original wrapper assertions against the exact installed scan."""
+
+    def __init__(self, key, scan, upstream):
+        from skylos.benchmarks import dead_code
+
+        self.fixture = TYPE_WRAPPER_CASES[key]
+        self.scan = scan
+        manifest = upstream / TYPE_REGISTRY_SOURCE
+        [case] = [
+            row for row in dead_code.load_manifest(manifest)["cases"]
+            if row["id"] == f"corpus-type-registry-{self.fixture}"
+        ]
+        self.files = _fixture_files(manifest.parent / case["path"])
+        self.observed = []
+
+    def install(self, patch, item):
+        from skylos.benchmarks import dead_code
+
+        patch.setattr(dead_code, "analyze", self.analyze)
+
+    def analyze(self, path, **options):
+        if self.observed or _fixture_files(Path(path)) != self.files:
+            raise ValueError("Type registry wrapper changed its original staged source tree")
+        native_options = _sdk_options(options, {**BENCHMARK_OPTIONS, "conf": 60})
+        raw = self.scan(path, native_options)
+        report = json.loads(raw)
+        _verify_native_scan(report, tuple(sorted(self.files)), native_options)
+        self.observed.append(verify_type_evidence(report, TYPE_BENCHMARK_EVIDENCE[self.fixture]))
+        return raw
+
+    @property
+    def proved(self):
+        return len(self.observed) == 1
+
+    @property
+    def prerequisites(self):
+        return {TYPE_WRAPPER_INPUTS, TYPE_PROOF, "installed-sdk"} if self.proved else set()

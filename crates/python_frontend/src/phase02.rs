@@ -111,6 +111,20 @@ pub struct ModuleFacts {
     pub named_export_edit: Option<NamedExportEdit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unreachable_tails: Vec<UnreachableTail>,
+    #[serde(default, skip_serializing_if = "RegistrySyntax::is_empty")]
+    pub registry_syntax: RegistrySyntax,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct RegistrySyntax {
+    pub bytes: BTreeSet<[usize; 2]>,
+    pub products: BTreeSet<[usize; 2]>,
+}
+
+impl RegistrySyntax {
+    fn is_empty(&self) -> bool {
+        self.bytes.is_empty() && self.products.is_empty()
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -250,6 +264,18 @@ pub enum StatementKind {
     Raise(Option<Expression>),
     Assert(Expression),
     Evaluate(Expression),
+    WriteDictionaryEntry {
+        mapping: Expression,
+        key: Expression,
+        value: Option<Expression>,
+    },
+    RegistryLoop {
+        targets: Vec<Name>,
+        sequence: Expression,
+        body: Vec<Statement>,
+    },
+    RegistryBreak,
+    RegistryContinue,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -743,6 +769,10 @@ fn extract_module(source: &str, project_wildcards: bool) -> Result<ModuleFacts, 
     if project_wildcards {
         table_references.visit_body(&syntax.body);
     }
+    let mut registry_syntax = RegistrySyntaxVisitor(&lines, RegistrySyntax::default());
+    if project_wildcards {
+        registry_syntax.visit_body(&syntax.body);
+    }
     Ok(ModuleFacts {
         body,
         explicit_lazy_table_access: table_references.0,
@@ -756,12 +786,31 @@ fn extract_module(source: &str, project_wildcards: bool) -> Result<ModuleFacts, 
         empty,
         inline_ignores,
         noqa_f401_imports: noqa.aliases,
+        registry_syntax: registry_syntax.1,
         postponed_annotations: syntax.body.iter().any(|statement|
             matches!(statement, Stmt::ImportFrom(node)
                 if node.level == 0 && node.module.as_ref().is_some_and(|name| name.as_str() == "__future__")
                     && node.names.iter().any(|alias| alias.name.as_str() == "annotations"))
         ),
     })
+}
+
+struct RegistrySyntaxVisitor<'a>(&'a Lines, RegistrySyntax);
+
+impl<'ast> Visitor<'ast> for RegistrySyntaxVisitor<'_> {
+    fn visit_expr(&mut self, expression: &'ast Expr) {
+        let at = self.0.locate(expression.start());
+        match expression {
+            Expr::BytesLiteral(_) if usize::from(expression.range().len()) <= 8_192 => {
+                self.1.bytes.insert([at.line, at.column]);
+            }
+            Expr::BinOp(node) if node.op == Operator::Mult => {
+                self.1.products.insert([at.line, at.column]);
+            }
+            _ => {}
+        }
+        visitor::walk_expr(self, expression);
+    }
 }
 
 #[derive(Default)]
@@ -1254,6 +1303,13 @@ impl Lowering<'_> {
                     if matches!(node.value.as_ref(), Expr::Attribute(member) if member.attr.as_str() == "conf")
                     {
                         return Ok(StatementKind::WriteCeleryConfigEntry {
+                            mapping: self.expression(&node.value, depth)?,
+                            key: self.expression(&node.slice, depth)?,
+                            value,
+                        });
+                    }
+                    if self.4 {
+                        return Ok(StatementKind::WriteDictionaryEntry {
                             mapping: self.expression(&node.value, depth)?,
                             key: self.expression(&node.slice, depth)?,
                             value,
@@ -2149,6 +2205,23 @@ impl Lowering<'_> {
                 Stmt::For(node)
                     if self.4
                         && self.1 == SyntaxScope::Function
+                        && !node.is_async
+                        && node.orelse.is_empty()
+                        && matches!(node.iter.as_ref(), Expr::Attribute(mro)
+                            if mro.attr.as_str() == "__mro__"
+                                && matches!(mro.value.as_ref(), Expr::Call(call)
+                                    if matches!(call.func.as_ref(), Expr::Name(name) if name.id.as_str() == "type")
+                                        && call.arguments.args.len() == 1 && call.arguments.keywords.is_empty())) =>
+                {
+                    StatementKind::RegistryLoop {
+                        targets: vec![self.target(&node.target)?],
+                        sequence: expression(&node.iter)?,
+                        body: self.suite(&node.body, next)?,
+                    }
+                }
+                Stmt::For(node)
+                    if self.4
+                        && self.1 == SyntaxScope::Function
                         && let Some((target, call)) = callback_registry_loop(node) =>
                 {
                     let target = self.binding_name(target.id.as_str(), target)?;
@@ -2180,17 +2253,34 @@ impl Lowering<'_> {
                     }
                 }
                 Stmt::For(node) => {
-                    let Some((last, registration)) = literal_route_loop(node) else {
+                    if let Some((last, registration)) = literal_route_loop(node) {
+                        StatementKind::LiteralRouteLoop {
+                            path: self.target(&node.target)?,
+                            last: expression(last)?,
+                            registration: expression(registration)?,
+                        }
+                    } else if self.4 && !node.is_async && node.orelse.is_empty() {
+                        let targets = match node.target.as_ref() {
+                            Expr::Tuple(targets) if targets.elts.len() > 1 => targets
+                                .elts
+                                .iter()
+                                .map(|target| self.target(target))
+                                .collect::<Result<_, _>>()?,
+                            target => vec![self.target(target)?],
+                        };
+                        StatementKind::RegistryLoop {
+                            targets,
+                            sequence: expression(&node.iter)?,
+                            body: self.suite(&node.body, next)?,
+                        }
+                    } else {
                         return Err(self
                             .0
                             .unsupported(node, "statement is outside the compatibility subset"));
-                    };
-                    StatementKind::LiteralRouteLoop {
-                        path: self.target(&node.target)?,
-                        last: expression(last)?,
-                        registration: expression(registration)?,
                     }
                 }
+                Stmt::Break(_) if self.4 => StatementKind::RegistryBreak,
+                Stmt::Continue(_) if self.4 => StatementKind::RegistryContinue,
                 Stmt::With(node) if !node.is_async => StatementKind::With {
                     items: node
                         .items

@@ -29,6 +29,7 @@ mod celery;
 mod celery_routes;
 mod class_fields;
 mod class_parameter_calls;
+mod closed_type_registry;
 mod closures;
 mod cog;
 mod comprehension;
@@ -47,6 +48,7 @@ mod django_views;
 mod drf;
 mod fastapi;
 mod field_dispatch;
+mod finite_dictionary;
 mod flask;
 mod frame_locals;
 mod frameworks;
@@ -70,6 +72,7 @@ mod module_import_timing;
 mod mutations;
 mod provider_factory;
 mod pydantic;
+mod read_only_registry;
 mod sanic;
 mod source_properties;
 mod source_provider_calls;
@@ -422,6 +425,7 @@ struct Scope<'a> {
     namespace_reads: BTreeMap<[usize; 2], NamespaceRead>,
     namespace_copy_cutoffs: BTreeMap<[usize; 2], [usize; 2]>,
     namespace_captures: OnceCell<Vec<SymbolId>>,
+    dictionary_proof: OnceCell<Option<finite_dictionary::DictionaryProof<'a>>>,
     namespace_exclusions: Vec<RangeInclusive<[usize; 2]>>,
     namespace_escape_exclusions: BTreeMap<[usize; 2], Vec<RangeInclusive<[usize; 2]>>>,
     edges: Vec<Edge>,
@@ -735,6 +739,7 @@ pub(super) fn analyze_with_verification(
         external_classes: framework.external_classes,
         wildcard_guards: framework.wildcard_guards,
         wildcard_modules: framework.wildcard_modules,
+        read_only_registries: false,
         modules: BTreeMap::new(),
         nested_packages: if phase03 {
             NestedPackages::index(files)
@@ -949,6 +954,7 @@ pub(super) fn analyze_with_verification(
         graph.index_metaclasses();
         graph.index_framework_mutations();
         graph.index_lazy_type_imports();
+        graph.read_only_registries = graph.closed_read_only_registries();
     }
     graph.index_base_classes();
     if phase03 {
@@ -958,9 +964,11 @@ pub(super) fn analyze_with_verification(
         graph.index_flask_context();
         graph.index_callback_registries();
     }
-    for scope in 0..graph.scopes.len() {
-        let body = graph.scopes[scope].body;
-        graph.suite(scope, body);
+    if !graph.prove_closed_type_registries() {
+        for scope in 0..graph.scopes.len() {
+            let body = graph.scopes[scope].body;
+            graph.suite(scope, body);
+        }
     }
     if phase03 {
         graph.check_literal_loop_lifetimes();
@@ -1051,6 +1059,7 @@ struct Graph<'a> {
     external_classes: Option<&'a external_classes::ExternalClassIndex>,
     wildcard_guards: Option<&'a super::wildcards::Guards>,
     wildcard_modules: Option<&'a BTreeSet<String>>,
+    read_only_registries: bool,
     expression_reader: Option<ScopeId>,
     wildcard_import_path: Vec<SymbolId>,
     wildcard_reads: BTreeSet<(ScopeId, SymbolId, bool)>,
@@ -1209,6 +1218,7 @@ impl<'a> Graph<'a> {
             namespace_reads: BTreeMap::new(),
             namespace_copy_cutoffs: BTreeMap::new(),
             namespace_captures: OnceCell::new(),
+            dictionary_proof: OnceCell::new(),
             namespace_exclusions: Vec::new(),
             namespace_escape_exclusions: BTreeMap::new(),
             edges: Vec::new(),
@@ -1388,6 +1398,12 @@ impl<'a> Graph<'a> {
                 }
                 StatementKind::ModuleSubclassLoop { target, .. } => {
                     self.bind(scope, target, Binding::Variable(None, statement.at));
+                }
+                StatementKind::RegistryLoop { targets, body, .. } => {
+                    for target in targets {
+                        self.bind(scope, target, Binding::Variable(None, statement.at));
+                    }
+                    self.index(scope, body);
                 }
                 StatementKind::CallbackRegistryLoop { target, .. } => {
                     self.bind(scope, target, Binding::Variable(None, statement.at));
@@ -4928,6 +4944,19 @@ impl<'a> Graph<'a> {
         let recurse = |this: &mut Self, expression| {
             this.expression_value(scope, expression, before, depth + 1, evaluation)
         };
+        if let Some((value, binding)) = self.proved_dictionary_read(scope, expression) {
+            self.read.extend(binding);
+            return match value {
+                finite_dictionary::Datum::Leaf(owner, stored, at) => {
+                    self.expression_value(owner, stored, at, depth + 1, evaluation)
+                }
+                finite_dictionary::Datum::Closure(child) => {
+                    Value::Callable(Invocation::ordinary(self.scopes[child].owner.unwrap()))
+                }
+                finite_dictionary::Datum::None => Value::None,
+                _ => Value::Unknown,
+            };
+        }
         match &expression.kind {
             ExpressionKind::IterationVariable(binding) => {
                 let binding = position(*binding);
@@ -5134,6 +5163,7 @@ impl<'a> Graph<'a> {
                     return Value::Unknown;
                 }
                 if ((self.resolve_dynamic_calls || lazy) && name == "getattr"
+                    || self.read_only_registries && matches!(name.as_str(), "getattr" | "hasattr")
                     || self.phase03 && matches!(name.as_str(), "setattr" | "delattr")
                     || name == "input" && self.is_wildcard_module(self.scopes[scope].file)
                     || matches!(
@@ -5213,6 +5243,24 @@ impl<'a> Graph<'a> {
                 && let Value::Text(value) = call.value =>
             {
                 Value::Text(value)
+            }
+            ExpressionKind::Call {
+                function,
+                arguments,
+                keywords,
+            } if let Some((value, _)) = self
+                .registry_module_lookup(scope, function, arguments, keywords, before, depth) =>
+            {
+                value
+            }
+            ExpressionKind::Call {
+                function,
+                arguments,
+                keywords,
+            } if let Some(value) = self
+                .read_only_dictionary_get(scope, function, arguments, keywords, before, depth) =>
+            {
+                value
             }
             ExpressionKind::Call {
                 function,
@@ -7079,6 +7127,35 @@ impl<'a> Graph<'a> {
                 arguments,
                 keywords,
             } => {
+                if let Some((_, target)) =
+                    self.registry_module_lookup(scope, function, arguments, keywords, before, 0)
+                {
+                    self.walk(scope, function, before);
+                    for argument in arguments {
+                        self.walk(scope, argument, before);
+                    }
+                    if let Some((target, registry)) = target {
+                        let kind = if registry {
+                            read_only_registry::MEMBER_READ
+                        } else {
+                            "type_reference"
+                        };
+                        self.edge(scope, target, kind, "certain");
+                    }
+                    return;
+                }
+                if (self.proved_dictionary_read(scope, expr).is_some()
+                    || self
+                        .read_only_dictionary_get(scope, function, arguments, keywords, before, 0)
+                        .is_some())
+                    && let ExpressionKind::Member(receiver, _) = &function.kind
+                {
+                    self.walk(scope, receiver, before);
+                    for argument in arguments {
+                        self.walk(scope, argument, before);
+                    }
+                    return;
+                }
                 if self.modeled_framework_write(scope, before)
                     && keywords.is_empty()
                     && let [
@@ -8520,7 +8597,9 @@ impl<'a> Graph<'a> {
                 }
                 self.walk(scope, value, before);
                 self.walk(scope, index, before);
-                if self.phase03 && self.local_dictionary_result(scope, expr).is_some() {
+                if self.proved_dictionary_read(scope, expr).is_some()
+                    || self.phase03 && self.local_dictionary_result(scope, expr).is_some()
+                {
                     return;
                 }
                 let mapping = self.identity(scope, value, before, 0);
@@ -8528,6 +8607,22 @@ impl<'a> Graph<'a> {
                     return;
                 }
                 let key = self.identity(scope, index, before, 0);
+                if self.read_only_registries
+                    && let (Value::Mapping(items), Value::Text(key)) = (&mapping, &key)
+                    && items
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .all(|[name, _]| matches!(name, Value::Text(name) if name != key))
+                {
+                    self.scope_issue(
+                        scope,
+                        expr.at,
+                        "unresolved_subscript",
+                        "a registry subscript requires an existing dictionary key",
+                    );
+                    return;
+                }
                 if !(self.phase03 && is_typing_annotated(&mapping))
                     && !self.bounded_generic_alias(&mapping, &key, (scope, before))
                     && (!Self::has_literal_mapping_keys(&mapping)
@@ -10175,6 +10270,7 @@ impl<'a> Graph<'a> {
                         && !form_field_write
                         && !command_write
                         && !registry_write
+                        && !self.proved_dictionary_write(scope, at)
                         && !(self.phase03 && self.modeled_local_dictionary_write(scope, statement))
                         && !self.modeled_framework_write(scope, at)
                     {
@@ -10214,6 +10310,25 @@ impl<'a> Graph<'a> {
                             at,
                             "unsupported_construct",
                             "forwarded super initializer is outside the bounded Django form model",
+                        );
+                    }
+                }
+                StatementKind::WriteDictionaryEntry {
+                    mapping,
+                    key,
+                    value,
+                } => {
+                    if let Some(value) = value {
+                        self.walk(scope, value, at);
+                    }
+                    self.walk(scope, mapping, at);
+                    self.walk(scope, key, at);
+                    if !self.proved_dictionary_write(scope, at) {
+                        self.scope_issue(
+                            scope,
+                            at,
+                            "unresolved_attribute_write",
+                            "computed mutation requires a fresh dictionary and a bounded key",
                         );
                     }
                 }
@@ -10382,6 +10497,14 @@ impl<'a> Graph<'a> {
                         discarded_results,
                     });
                 }
+                StatementKind::RegistryLoop { .. }
+                | StatementKind::RegistryBreak
+                | StatementKind::RegistryContinue => self.scope_issue(
+                    scope,
+                    at,
+                    "unsupported_construct",
+                    "registry iteration requires a closed receiver and sequence",
+                ),
                 StatementKind::ModuleSubclassLoop { .. } => self.scope_issue(
                     scope,
                     at,
@@ -13428,6 +13551,9 @@ impl<'a> Graph<'a> {
                 if matches!(
                     edge.kind,
                     "type_reference"
+                        | read_only_registry::MEMBER_READ
+                        | closed_type_registry::OWNER
+                        | closed_type_registry::TARGET
                         | "subclass_discovery"
                         | "code_reference"
                         | cog::OUTPUT
@@ -14595,7 +14721,9 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
             }
             StatementKind::ProjectWildcardImport { .. }
             | StatementKind::OptionalProjectClassFallback { .. }
-            | StatementKind::GuardedProjectImport { .. } => {}
+            | StatementKind::GuardedProjectImport { .. }
+            | StatementKind::RegistryBreak
+            | StatementKind::RegistryContinue => {}
             StatementKind::Assign {
                 names,
                 value,
@@ -14657,6 +14785,15 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
                 assigned.insert(target.text.as_str());
                 expressions.extend([module, class_test, subclass_test, base, result]);
             }
+            StatementKind::RegistryLoop {
+                targets,
+                sequence,
+                body,
+            } => {
+                assigned.extend(targets.iter().map(|target| target.text.as_str()));
+                expressions.push(sequence);
+                statements.extend(body);
+            }
             StatementKind::LiteralRouteLoop {
                 path, registration, ..
             } => {
@@ -14675,6 +14812,11 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
                 expressions.extend(value);
             }
             StatementKind::WriteCeleryConfigEntry {
+                mapping,
+                key,
+                value,
+            }
+            | StatementKind::WriteDictionaryEntry {
                 mapping,
                 key,
                 value,
@@ -14849,6 +14991,9 @@ fn suite_binds_name(body: &[Statement], name: &str) -> bool {
         StatementKind::LiteralRouteLoop { path, .. } => path.text == name,
         StatementKind::LiteralReceiverLoop { target, .. } => target.text == name,
         StatementKind::ModuleSubclassLoop { target, .. } => target.text == name,
+        StatementKind::RegistryLoop { targets, body, .. } => {
+            targets.iter().any(|target| target.text == name) || suite_binds_name(body, name)
+        }
         StatementKind::CallbackRegistryLoop { target, .. } => target.text == name,
         StatementKind::If {
             body, otherwise, ..

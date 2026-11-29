@@ -756,6 +756,44 @@ impl Project {
         self.directories.keys()
     }
 
+    pub(super) fn closed_registry_root(&self, packages: &BTreeSet<&str>) -> bool {
+        fn cached_fact(name: &OsStr) -> bool {
+            name.to_str()
+                .and_then(|name| name.strip_prefix("skarmory-fact-"))
+                .and_then(|name| name.strip_suffix(".bin"))
+                .is_some_and(|key| {
+                    key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+        }
+        std::fs::read_dir(&self.base).is_ok_and(|mut entries| {
+            entries.all(|entry| {
+                entry.is_ok_and(|entry| {
+                    entry.file_type().is_ok_and(|kind| {
+                        let path = entry.path();
+                        kind.is_file()
+                            && (self.files_by_path.contains_key(&path)
+                                || cached_fact(&entry.file_name()))
+                            || kind.is_dir()
+                                && (entry.file_name() == ".git"
+                                    || std::fs::read_dir(path).is_ok_and(|mut children| {
+                                        children.all(|child| {
+                                            child.is_ok_and(|child| {
+                                                child.file_type().is_ok_and(|kind| kind.is_file())
+                                                    && (cached_fact(&child.file_name())
+                                                        || entry.file_name().to_str().is_some_and(
+                                                            |name| packages.contains(name),
+                                                        ) && self
+                                                            .files_by_path
+                                                            .contains_key(&child.path()))
+                                            })
+                                        })
+                                    }))
+                    })
+                })
+            })
+        })
+    }
+
     pub(super) fn direct_submodule_absent(
         &self,
         initializer: &str,

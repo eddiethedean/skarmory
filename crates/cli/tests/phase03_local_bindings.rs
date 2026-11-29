@@ -382,3 +382,97 @@ fn wildcard_imports_resolve_children_attached_under_their_original_names() {
     assert_eq!(unused.len(), 1, "{report}");
     assert_eq!(unused[0]["full_name"], "app.Previous.run", "{report}");
 }
+
+#[test]
+fn finite_dictionary_keys_preserve_aliases_and_copy_order() {
+    let (code, report) = scan(&[(
+        "app.py",
+        "def retained(): return 1\n\
+         def overwritten(): return 2\n\
+         def run():\n\
+         \x20   handlers = {}\n\
+         \x20   alias = handlers\n\
+         \x20   key = 'route'\n\
+         \x20   alias[key] = retained\n\
+         \x20   saved = handlers.copy()\n\
+         \x20   alias[key] = overwritten\n\
+         \x20   del alias[key]\n\
+         \x20   key = 'unrelated'\n\
+         \x20   return saved.get('route')()\n\
+         run()\n",
+    )]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    let unused = findings(&report, "unused_functions");
+    assert_eq!(unused.len(), 1, "{report}");
+    assert_eq!(unused[0]["full_name"], "app.overwritten", "{report}");
+}
+
+#[test]
+fn computed_writes_abstain_for_unknown_keys_and_escaping_tables() {
+    for source in [
+        "def run(key):\n    table = {}\n    table[key] = 1\n    return 1\nrun(input())\n",
+        "def run():\n    table = {}\n    key = 'item'\n    table[key] = 1\n    return table\nrun()\n",
+        "def run():\n    table = {}\n    key = 'item'\n    table[key] = 1\n    del table['missing']\n    return table[key]\nrun()\n",
+    ] {
+        assert_incomplete(
+            &[("app.py", source)],
+            "unresolved_attribute_write",
+            "app.py",
+        );
+    }
+}
+
+#[test]
+fn a_local_registry_closure_uses_its_current_captured_key() {
+    let (code, report) = scan(&[(
+        "app.py",
+        "def before(): return 1\n\
+         def after(): return 2\n\
+         def run():\n\
+         \x20   table = {}\n\
+         \x20   table['original'] = before\n\
+         \x20   key = 'original'\n\
+         \x20   def register(callback):\n\
+         \x20       table[key] = callback\n\
+         \x20   key = 'latest'\n\
+         \x20   register(after)\n\
+         \x20   return table['latest']()\n\
+         run()\n",
+    )]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    let unused = findings(&report, "unused_functions");
+    assert_eq!(unused.len(), 1, "{report}");
+    assert_eq!(unused[0]["full_name"], "app.before", "{report}");
+}
+
+#[test]
+fn nested_registry_evidence_credits_the_selected_module_member() {
+    let (code, report) = scan(&[
+        (
+            "handlers.py",
+            "def selected(): return 1\ndef obsolete(): return 2\n",
+        ),
+        ("other.py", "TABLE = {'row': {'name': 'obsolete'}}\n"),
+        (
+            "app.py",
+            "import handlers\nTABLE = {'row': {'name': 'selected'}}\ndef lookup():\n    name = TABLE['row'].get('name')\n    return hasattr(handlers, name)\nlookup()\n",
+        ),
+    ]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    let unused = findings(&report, "unused_functions");
+    assert_eq!(unused.len(), 1, "{report}");
+    assert_eq!(unused[0]["full_name"], "handlers.obsolete", "{report}");
+    assert!(
+        findings(&report["dead_code_evidence"], "symbols")
+            .iter()
+            .any(|row| row["qualified_name"] == "handlers.selected"
+                && findings(row, "evidence").iter().any(|event| {
+                    event["kind"] == "nested_dict_getattr_registry"
+                        && event["certainty"] == "certain"
+                })),
+        "{report}"
+    );
+}

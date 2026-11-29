@@ -360,6 +360,11 @@ impl<'a> Graph<'a> {
                 mapping,
                 key,
                 value,
+            }
+            | StatementKind::WriteDictionaryEntry {
+                mapping,
+                key,
+                value,
             } => {
                 for value in value.iter().chain([mapping, key]) {
                     visit(self, value, true);

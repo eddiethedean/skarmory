@@ -10,6 +10,10 @@ from tempfile import TemporaryDirectory
 import tomllib
 from types import SimpleNamespace
 
+from phase03_registry import (
+    SDK_PREFIX as REGISTRY_SDK_PREFIX, TYPE_SDK_ABSTENTIONS, TYPE_SDK_CASES, analyzer_definitions,
+    type_abstentions, verify_cache_and_workers, verify_sdk_registry, verify_type_evidence,
+)
 from phase03_wildcards import SOURCE as WILDCARD_SOURCE, patch_wildcard_capture, wildcard_report
 
 SDK_SOURCE_ADMISSION = "installed-sdk-qualification-source-admission"
@@ -113,6 +117,8 @@ def patch_sdk_analysis(patch, item, analyze):
                 self.defs = {
                     key: SimpleNamespace(name=row["name"]) for key, row in json.loads(report)["definitions"].items()
                 }
+            elif item.nodeid.startswith(REGISTRY_SDK_PREFIX):
+                self.defs = analyzer_definitions(json.loads(report))
             return report
 
     def reject_original(*args, **kwargs):
@@ -130,7 +136,7 @@ def patch_sdk_analysis(patch, item, analyze):
     patch.setattr(original_class, "analyze", reject_original)
 
 
-def _exact_coverage(target, report):
+def _exact_coverage(target, report, *, require_complete=True):
     if target.is_dir():
         sources = sorted(path.relative_to(target).as_posix() for path in target.rglob("*.py") if path.is_file())
     elif target.is_file() and target.suffix == ".py":
@@ -140,14 +146,16 @@ def _exact_coverage(target, report):
     coverage = report["coverage"]
     if (
         not sources or sorted(report["selected_paths"]) != sources
-        or coverage["status"] != "complete"
         or coverage["selected_files"] != len(sources)
         or coverage["extracted_files"] != len(sources)
-        or coverage["issues"] or report["analysis_errors"]
+        or require_complete and (
+            coverage["status"] != "complete" or coverage["issues"] or report["analysis_errors"]
+        )
     ):
+        expected = "complete native coverage" if require_complete else "native coverage of every source"
         raise ValueError(
-            "Expected complete native coverage of the pinned Python fixture "
-            f"{sources}; found {report['selected_paths']} with {report['coverage']}"
+            f"Expected {expected} for the pinned Python fixture {sources}. "
+            f"Found {report['selected_paths']} with {report['coverage']}"
         )
 
 
@@ -192,13 +200,28 @@ def _verify_rule_scope(target, options, report, scan):
 def qualification_report(case, path, options, report, scan=None):
     """Prove admission of the exact pinned inputs and project only the required report fields."""
     target = Path(path).resolve()
-    _exact_coverage(target, report)
+    key = case["id"]
+    _exact_coverage(target, report, require_complete=key not in TYPE_SDK_ABSTENTIONS)
     if "grep_verify" in options and (
         report["analysis_summary"]["grep_verify"]["enabled"] is not options["grep_verify"]
     ):
         raise ValueError("Native scan did not preserve the pinned grep setting")
 
-    key = case["id"]
+    if key.startswith(REGISTRY_SDK_PREFIX):
+        verify_sdk_registry(key, target, options, report, scan)
+    if key in TYPE_SDK_CASES:
+        if report["selected_paths"] != ["app.py", "routes.py"]:
+            raise ValueError("Type registry replay changed the original two selected sources")
+        verify_type_evidence(report, TYPE_SDK_CASES[key])
+        verify_cache_and_workers(target, options, report, scan)
+    if key in TYPE_SDK_ABSTENTIONS:
+        if (
+            report["selected_paths"] != ["app.py", "routes.py"]
+            or report["coverage"]["status"] != "incomplete"
+            or not type_abstentions(report)
+        ):
+            raise ValueError("Unknown type registry effects require explicit native abstention")
+        verify_cache_and_workers(target, options, report, scan)
     if key == _RUST_CASE and (
         report["selected_paths"] != ["app.py"]
         or not (target / "Cargo.toml").is_file()
