@@ -555,6 +555,42 @@ impl Graph<'_> {
             )
     }
 
+    pub(super) fn literal_assertion_raise(
+        &self,
+        scope: ScopeId,
+        exception: &Expression,
+        before: Location,
+    ) -> bool {
+        let ExpressionKind::Call {
+            function,
+            arguments,
+            keywords,
+        } = &exception.kind
+        else {
+            return false;
+        };
+        let file = self.scopes[scope].file;
+        self.full_phase03_sources
+            && matches!(&function.kind, ExpressionKind::Name(name) if name == "AssertionError")
+            && keywords.is_empty()
+            && matches!(
+                arguments.as_slice(),
+                [] | [Expression {
+                    kind: ExpressionKind::Text(_),
+                    ..
+                }]
+            )
+            && !self.scopes[file].open_wildcard
+            && self.local(file, "__builtins__", END).is_none()
+            && matches!(
+                self.lexical_binding(scope, "AssertionError", before, true),
+                LexicalBinding::Missing
+            )
+            && self
+                .module_member_write("builtins", "AssertionError", (scope, before))
+                .is_none()
+    }
+
     pub(super) fn report_failed_terminal_module_consumers(&mut self) {
         if self.failed_terminal_modules.is_empty() {
             return;

@@ -10,6 +10,20 @@ impl Graph<'_> {
         function: &Expression,
         call: CallArguments<'_>,
     ) -> bool {
+        let Some(callback) = self.m3u8_client_target(function, call) else {
+            return false;
+        };
+        if let Some(callback) = callback {
+            self.invoke(call.scope, callback, CALL, "possible", call.at);
+        }
+        true
+    }
+
+    pub(super) fn m3u8_client_target(
+        &mut self,
+        function: &Expression,
+        call: CallArguments<'_>,
+    ) -> Option<Option<Invocation>> {
         let access = (call.scope, call.before);
         if !self.full_phase03_sources
             || !self
@@ -19,43 +33,39 @@ impl Graph<'_> {
             || !matches!(self.identity_with_dormant_declarations(call.scope, function, call.before, 0),
                 Value::Provider(name) if name == "m3u8.load")
         {
-            return false;
+            return None;
         }
 
         // m3u8.load(uri, timeout, headers, custom_tags_parser, http_client, verify_ssl).
-        let Some([Some(uri), _, _, custom_parser, client, _]) = load_arguments(call) else {
-            return false;
+        let [Some(uri), _, _, custom_parser, client, _] = load_arguments(call)? else {
+            return None;
         };
         if custom_parser.is_some_and(|value| !matches!(value.kind, ExpressionKind::None)) {
-            return false;
+            return None;
         }
-        let Some(client) = client.filter(|value| !matches!(value.kind, ExpressionKind::None))
-        else {
-            return client.is_none();
+        let Some(client) = client else {
+            return Some(None);
         };
-        let Some(class) = self
+        let class = self
             .plain_provider_constructor(call.scope, client, call.before)
-            .or_else(|| self.late_m3u8_client(call, client))
-        else {
-            return false;
-        };
+            .or_else(|| self.late_m3u8_client(call, client))?;
         if !self.plain_default_provider(class, access, &BTreeSet::new())
             || self.source_instance_member_may_change(class, "download", access)
         {
-            return false;
+            return None;
         }
         // The upstream load function only calls download for a URL with
         // both a scheme and a network location. A local path cannot select it.
         if matches!(self.probe_identity(call.scope, uri, call.before), Value::Text(uri) if !uri.contains(':'))
         {
-            return true;
+            return Some(None);
         }
         let Value::Callable(callback) = self.member(Value::Instance(class), "download", access, 0)
         else {
-            return false;
+            return None;
         };
         let Binding::Definition(definition, _) = self.symbols[callback.target].binding else {
-            return false;
+            return None;
         };
         let supplied = 4 + usize::from(matches!(callback.receiver, Receiver::Bound(_)));
         if callback.verified
@@ -66,10 +76,9 @@ impl Graph<'_> {
                 && !definition.has_variadic_positional_parameter)
             || !definition.required_keyword_only_parameters.is_empty()
         {
-            return false;
+            return None;
         }
-        self.invoke(call.scope, callback, CALL, "possible", call.at);
-        true
+        Some(Some(callback))
     }
 
     fn late_m3u8_client(

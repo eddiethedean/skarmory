@@ -321,6 +321,48 @@ fn external_callback_cycle_requires_its_client_bindings_and_a_live_root() {
 }
 
 #[test]
+fn constructor_field_preserves_the_nested_playlist_callback_edge() {
+    let source = "from m3u8 import load\n\
+                  class Inner:\n\
+                  \x20   @staticmethod\n\
+                  \x20   def download(uri, *_): return uri, ''\n\
+                  class Decoder:\n\
+                  \x20   def __init__(self):\n\
+                  \x20       self.contents = load('https://example.org/inner', http_client=Inner())\n\
+                  \x20   def result(self): return self.contents\n\
+                  class Outer:\n\
+                  \x20   @staticmethod\n\
+                  \x20   def download(uri, *_): return Decoder().result()\n";
+    let entry = "load('https://example.org/outer', http_client=Outer())\n";
+    for (entry, caller) in [("", None), (entry, Some("app.Decoder.__init__"))] {
+        let source = format!("{source}{entry}");
+        let (code, report) = scan_with_options(&[("app.py", &source)], &["--no-grep-verify"]);
+        assert_eq!(code, 0, "{report}");
+        let callback = report["definitions"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|row| row["name"] == "app.Inner.download")
+            .unwrap();
+        assert_eq!(
+            callback["dispatch_callers"][0]["name"].as_str(),
+            caller,
+            "{report}"
+        );
+    }
+    let source = source.replace(
+        "    def result(self):",
+        "    @property\n    def contents(self): return None\n    def result(self):",
+    );
+    let source = format!("{source}{entry}");
+    assert_incomplete(
+        &[("app.py", &source)],
+        "unresolved_attribute_write",
+        "app.py",
+    );
+}
+
+#[test]
 fn named_decorators_retain_only_the_callbacks_written_into_their_registry() {
     let source = "COMMANDS = {}\nRESOLVERS = {}\n\
                   def register(fn):\n\
@@ -434,6 +476,38 @@ fn bounded_attribute_hook_runs_only_for_missing_members() {
             "{report}"
         );
     }
+}
+
+#[test]
+fn literal_sys_modules_lookup_preserves_import_name_uncertainty() {
+    let source = "import sys\ndef handle_open(): return 1\n\
+                  def route(action): return getattr(sys.modules['dispatch'], f'handle_{action}')()\n\
+                  route('open')\n";
+    let (code, report) = scan_with_options(
+        &[
+            ("dispatch.py", source),
+            ("peer.py", "def handle_open(): return 2\n"),
+        ],
+        &["--no-grep-verify"],
+    );
+    assert_eq!(code, 0, "{report}");
+    assert!(
+        findings(&report["dead_code_evidence"], "symbols")
+            .iter()
+            .any(|row| {
+                row["qualified_name"] == "dispatch.handle_open"
+                    && findings(row, "evidence").contains(&serde_json::json!({
+                        "kind": "finite_dispatch_call", "certainty": "possible",
+                    }))
+            }),
+        "{report}"
+    );
+    assert!(
+        findings(&report, "unused_functions")
+            .iter()
+            .any(|row| { row["full_name"] == "peer.handle_open" }),
+        "{report}"
+    );
 }
 
 #[test]

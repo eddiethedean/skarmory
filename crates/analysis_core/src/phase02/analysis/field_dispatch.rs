@@ -438,6 +438,92 @@ impl<'a> Graph<'a> {
                 .any(|entry| std::ptr::eq(entry, statement))
     }
 
+    pub(super) fn bounded_call_initializer_store(
+        &mut self,
+        scope: ScopeId,
+        statement: &Statement,
+    ) -> bool {
+        let Some(initializer) = self.scopes[scope].owner else {
+            return false;
+        };
+        let Some(class) = self.scopes[self.symbols[initializer].scope].owner else {
+            return false;
+        };
+        let Some(class_definition) = self.fresh_field_class(class) else {
+            return false;
+        };
+        let Binding::Definition(method, _) = self.symbols[initializer].binding else {
+            return false;
+        };
+        let StatementKind::WriteAttribute {
+            receiver,
+            member,
+            value: Some(value),
+        } = &statement.kind
+        else {
+            return false;
+        };
+        if method.name.text != "__init__"
+            || !plain_method(method, 1)
+            || member.starts_with("__")
+            || !matches!(body_without_docstring(method), [only] if std::ptr::eq(only, statement))
+            || !matches!(&receiver.kind, ExpressionKind::Name(name) if name == &method.parameters[0].text)
+            || !self.class_discovery_writes(class, scope).is_empty()
+            || self.source_class_may_change(class, (scope, statement.at))
+            || !self.receiver_parameter(initializer).is_some_and(|parameter| {
+                self.instance_receivers.get(&parameter) == Some(&class)
+            })
+            || !body_without_docstring(class_definition).iter().all(|entry| {
+                matches!(&entry.kind, StatementKind::Define(definition)
+                    if std::ptr::eq(definition, method) || (definition.kind == DefinitionKind::Function
+                        && definition.decorators.is_empty() && !definition.name.text.starts_with("__")
+                        && &definition.name.text != member))
+            })
+        {
+            return false;
+        }
+        let ExpressionKind::Call {
+            function,
+            arguments,
+            keywords,
+        } = &value.kind
+        else {
+            return false;
+        };
+        if self
+            .m3u8_client_target(
+                function,
+                CallArguments {
+                    scope,
+                    at: value.at,
+                    before: statement.at,
+                    positional: arguments,
+                    keywords,
+                },
+            )
+            .is_some()
+        {
+            return true;
+        }
+        if !arguments.is_empty() || !keywords.is_empty() {
+            return false;
+        }
+        let Value::Callable(invocation) = self.probe_identity(scope, function, statement.at) else {
+            return false;
+        };
+        let Binding::Definition(callee, _) = self.symbols[invocation.target].binding else {
+            return false;
+        };
+        !invocation.verified
+            && matches!(invocation.receiver, Receiver::Ordinary)
+            && !invocation.implicit_descriptor_receiver
+            && plain_method(callee, 0)
+            && matches!(body_without_docstring(callee),
+                [Statement { kind: StatementKind::Return(Some(result)), .. }]
+                    if closures::inert_default(result) || matches!(&result.kind,
+                        ExpressionKind::Sequence { items, .. } if items.iter().all(closures::inert_default)))
+    }
+
     pub(super) fn defer_constructor_hook_store(
         &mut self,
         scope: ScopeId,

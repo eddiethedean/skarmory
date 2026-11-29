@@ -124,6 +124,13 @@ def verify_dispatch(case, target, options, report, scan):
             callback = "playlist.Boto3Client.download"
             if finite_calls(report) != {(callback, "external_m3u8.load")} or definitions[callback].called_by:
                 raise ValueError("The source library must reach its client through its own call body")
+        elif function == "test_callback_constructor_keeps_its_dependencies":
+            nested, live, _ = variant.removesuffix("]").split("-")
+            outer_callers = {"playlist.load_wrapper"} if live == "True" else set()
+            inner_callers = {"playlist.Decoder.__init__"} if live == nested == "True" else set()
+            if (definitions["playlist.Client.download"].called_by != outer_callers
+                or definitions["playlist.SecondClient.download"].called_by != inner_callers):
+                raise ValueError("The playlist constructor must preserve only its active callback edges")
         elif function == "test_callback_cycle_needs_a_live_caller":
             live, mutual, _ = variant.removesuffix("]").split("-")
             first = "playlist.FirstClient.download"
@@ -146,10 +153,29 @@ def verify_dispatch(case, target, options, report, scan):
         declared = {name for name, entries in evidence.items() if (REGISTRY_DECLARATION, "certain") in entries}
         if declared != names or evidence[callback] != {(REGISTRY_DECLARATION, "certain")}:
             raise ValueError("Named registry must record its registrar and callback without executing the callback")
+    elif source == PATTERNS_SOURCE and function == "TestUnderscoreVarargSuppression::test_underscore_args_not_flagged":
+        parameters = {
+            row["name"] for row in report["definitions"].values()
+            if row["file"] == "mod.py" and row["type"] == "parameter"
+        }
+        if parameters != {"mod.fail_render._args", "mod.fail_render._kwargs"} or not any(
+            row["qualified_name"] == "mod.fail_render"
+            and {"kind": "direct_call", "certainty": "certain"} in row["evidence"]
+            for row in report["dead_code_evidence"]["symbols"]
+        ):
+            raise ValueError("The varargs control requires a reachable source function and both parameter declarations")
     else:
         calls = finite_calls(report)
         if source == REFLECTION_SOURCE:
             expected = REFLECTION_CALLS[function]
+            if function == "test_sys_modules_dispatch_stays_in_its_known_module":
+                certainty = "possible" if variant == '"dispatch"]' else "certain"
+                if not any(
+                    row["qualified_name"] == "dispatch.handle_refund"
+                    and {"kind": FINITE_CALL, "certainty": certainty} in row["evidence"]
+                    for row in report["dead_code_evidence"]["symbols"]
+                ):
+                    raise ValueError("The dispatch edge must preserve the source module's import-name certainty")
         elif source == DYNAMIC_SOURCE and function == "test_self_prefix_dispatch_reaches_subclass_members_in_other_modules":
             expected = {("pkg.widgets.Button.on_click", "pkg.base.Widget.emit")}
         elif source == FINITE_SOURCE and function.startswith("test_globals_"):

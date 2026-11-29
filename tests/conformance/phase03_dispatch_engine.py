@@ -102,9 +102,15 @@ def replay_dispatch_engine(key, source, fixture, argv, env, trace):
             evidence = probe(label, project)
             if label == "custom" and (evidence["calls"] or evidence["execution"]["complete"]):
                 raise ValueError("The native engine used finite class dispatch through a custom attribute hook")
-            if label == "ordinary" and (evidence["coverage"]["status"] != "complete" or set(evidence["calls"]) != {
-                ("app.Formatter.render_a", "app.Formatter.render"), ("app.Formatter.render_b", "app.Formatter.render"),
-            }):
+            if label == "ordinary" and (
+                evidence["coverage"]["status"] != "complete"
+                or not evidence["execution"]["complete"]
+                or not 0 < evidence["execution"]["steps"] <= evidence["execution"]["limit"]
+                or set(evidence["calls"]) != {
+                    ("app.Formatter.render_a", "app.Formatter.render"),
+                    ("app.Formatter.render_b", "app.Formatter.render"),
+                }
+            ):
                 raise ValueError("The ordinary inherited registry did not prove both bounded receiver calls")
         return []
 

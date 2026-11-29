@@ -53,6 +53,22 @@ pub(super) fn audit_execution<T>(
     (report, EXECUTION_AUDIT.replace(previous).unwrap())
 }
 
+#[cfg(test)]
+fn record_execution(complete: bool, steps: usize, limit: usize) {
+    if let Some(mut audit) = EXECUTION_AUDIT.get() {
+        audit.complete = complete;
+        audit.steps = steps;
+        audit.incomplete_reason = if complete {
+            None
+        } else if steps > limit {
+            Some("step_budget")
+        } else {
+            Some("unsupported_effect")
+        };
+        EXECUTION_AUDIT.set(Some(audit));
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Type {
     Bool,
@@ -261,6 +277,14 @@ enum InputChoice {
 
 type RegistryEdges = BTreeSet<(ScopeId, SymbolId, &'static str)>;
 
+struct InputDispatchProof {
+    read: BTreeSet<SymbolId>,
+    all: RegistryEdges,
+    certain: RegistryEdges,
+    #[cfg(test)]
+    remaining: usize,
+}
+
 struct Proof<'graph, 'a> {
     graph: &'graph Graph<'a>,
     frames: Vec<Frame<'a>>,
@@ -289,6 +313,8 @@ struct Proof<'graph, 'a> {
     input_consumed: bool,
     argv_read: bool,
     stdin_read: bool,
+    self_module_lookup: Option<ScopeId>,
+    absent_module_alias: bool,
 }
 
 impl<'a> Graph<'a> {
@@ -434,6 +460,51 @@ impl<'a> Graph<'a> {
         let limit = step_limit();
         let mut proof = Proof::new(self, limit, !independent_initializers, None);
         let complete = proof.run();
+        #[cfg(test)]
+        record_execution(complete, proof.steps, limit);
+        if proof.self_module_lookup.is_some() {
+            if !complete || proof.stdin_read || proof.argv_read {
+                #[cfg(test)]
+                record_execution(false, proof.steps, limit);
+                return false;
+            }
+            let mut absent = Proof::new(self, limit - proof.steps, !independent_initializers, None);
+            absent.absent_module_alias = true;
+            if !absent.run()
+                || absent.self_module_lookup != proof.self_module_lookup
+                || absent.stdin_read
+                || absent.argv_read
+                || !project.closed_registry_root(&packages)
+            {
+                #[cfg(test)]
+                record_execution(false, proof.steps + absent.steps, limit);
+                return false;
+            }
+            #[cfg(test)]
+            record_execution(true, proof.steps + absent.steps, limit);
+            let Proof { read, edges, .. } = proof;
+            let Proof {
+                read: absent_reads,
+                edges: absent_edges,
+                ..
+            } = absent;
+            self.read.extend(read);
+            self.read.extend(absent_reads);
+            for &(scope, target, kind) in edges.union(&absent_edges) {
+                let certain = edges.contains(&(scope, target, kind))
+                    && absent_edges.contains(&(scope, target, kind));
+                if certain && matches!(kind, CALL | REFLECTED_CALL) {
+                    self.direct.insert(target);
+                }
+                self.edge(
+                    scope,
+                    target,
+                    kind,
+                    if certain { "certain" } else { "possible" },
+                );
+            }
+            return true;
+        }
         let partitions_input = proof.input_partition.is_some();
         let unconsumed_input =
             complete && proof.selected && proof.stdin_read && !proof.input_consumed;
@@ -449,7 +520,11 @@ impl<'a> Graph<'a> {
             )
             && project.closed_registry_root(&packages)
         {
-            let (read, all, certain) = effects;
+            #[cfg(test)]
+            record_execution(true, limit - effects.remaining, limit);
+            let InputDispatchProof {
+                read, all, certain, ..
+            } = effects;
             self.read.extend(read);
             for edge @ (scope, target, kind) in all {
                 let definite = certain.contains(&edge);
@@ -481,6 +556,7 @@ impl<'a> Graph<'a> {
                 if !branch.run()
                     || !branch.uncertain_branch
                     || branch.unresolved_name != proof.unresolved_name
+                    || branch.self_module_lookup.is_some()
                 {
                     return false;
                 }
@@ -488,6 +564,8 @@ impl<'a> Graph<'a> {
                 edges.extend(branch.edges);
                 true
             }) {
+                #[cfg(test)]
+                record_execution(false, limit - remaining, limit);
                 self.issue(
                     self.scopes[scope].file,
                     at,
@@ -499,19 +577,6 @@ impl<'a> Graph<'a> {
                 }
                 return true;
             }
-        }
-        #[cfg(test)]
-        if let Some(mut audit) = EXECUTION_AUDIT.get() {
-            audit.complete = complete;
-            audit.steps = proof.steps;
-            audit.incomplete_reason = if complete {
-                None
-            } else if proof.steps > limit {
-                Some("step_budget")
-            } else {
-                Some("unsupported_effect")
-            };
-            EXECUTION_AUDIT.set(Some(audit));
         }
         if !complete {
             if proof.steps > limit {
@@ -602,7 +667,7 @@ impl<'a> Graph<'a> {
         mut remaining: usize,
         allow_shared_mutation: bool,
         partitions_input: bool,
-    ) -> Option<(BTreeSet<SymbolId>, RegistryEdges, RegistryEdges)> {
+    ) -> Option<InputDispatchProof> {
         let mut read = BTreeSet::new();
         let mut all = RegistryEdges::new();
         let mut certain = None::<RegistryEdges>;
@@ -614,7 +679,10 @@ impl<'a> Graph<'a> {
             let present = matches!(choice, InputChoice::Present(_));
             let mut proof = Proof::new(self, remaining, allow_shared_mutation, None);
             proof.input_choice = choice;
-            if !proof.run() || (partitions_input && present && !proof.input_consumed) {
+            if !proof.run()
+                || proof.self_module_lookup.is_some()
+                || (partitions_input && present && !proof.input_consumed)
+            {
                 return None;
             }
             remaining -= proof.steps;
@@ -626,7 +694,13 @@ impl<'a> Graph<'a> {
                 certain = Some(proof.edges);
             }
         }
-        Some((read, all, certain.unwrap_or_default()))
+        Some(InputDispatchProof {
+            read,
+            all,
+            certain: certain.unwrap_or_default(),
+            #[cfg(test)]
+            remaining,
+        })
     }
 
     fn nested_lookup_context(&self) -> Option<(ScopeId, Location)> {
@@ -832,6 +906,8 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             input_consumed: false,
             argv_read: false,
             stdin_read: false,
+            self_module_lookup: None,
+            absent_module_alias: false,
         }
     }
 
@@ -2029,6 +2105,23 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     (Datum::SysModules, Datum::ModuleName(module)) => Some(Datum::Module(module)),
                     (Datum::SysModules, Datum::Text(name) | Datum::RegistryText(name)) => {
                         let module = *self.graph.modules.get(name.as_ref())?;
+                        if module == file && self.modules[module] == ModuleState::Initializing {
+                            // The module is published under its import name when
+                            // imported. A direct script can be registered only
+                            // under __main__, so the canonical key can be absent.
+                            if self
+                                .self_module_lookup
+                                .is_some_and(|previous| previous != module)
+                            {
+                                return None;
+                            }
+                            self.self_module_lookup = Some(module);
+                            if self.absent_module_alias {
+                                self.raised = true;
+                                return None;
+                            }
+                            return Some(Datum::Module(module));
+                        }
                         (self.modules[module] == ModuleState::Ready)
                             .then_some(Datum::Module(module))
                     }

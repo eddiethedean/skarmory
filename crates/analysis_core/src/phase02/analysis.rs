@@ -10346,6 +10346,7 @@ impl<'a> Graph<'a> {
                         && self.record_celery_backend_write(scope, at, &statement.kind);
                     let fresh_field_write = self.phase03
                         && (self.is_fresh_field_initializer(scope, statement)
+                            || self.bounded_call_initializer_store(scope, statement)
                             || self.modeled_aliased_method_store(scope, statement)
                             || self.defer_constructor_hook_store(scope, statement)
                             || self.source_registry_member_store(scope, statement)
@@ -10471,7 +10472,9 @@ impl<'a> Graph<'a> {
                     return true;
                 }
                 StatementKind::Raise(value) => {
-                    if let Some(value) = value {
+                    if let Some(value) = value
+                        && !self.literal_assertion_raise(scope, value, at)
+                    {
                         self.walk(scope, value, at);
                     }
                     return true;
