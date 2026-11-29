@@ -375,24 +375,13 @@ impl<'a> Resolver<'a> {
                 StatementKind::Import(import)
                     if !import.exposes_top_level && !import.local.text.starts_with("__") =>
                 {
-                    let absolute = absolute_module(file, &import.module, import.level)?;
                     if proof.wrote_module_member {
                         return None;
                     }
-                    let source = self.source(&absolute, &proof.active)?;
-                    let mut namespace = self.provider(source, proof)?;
+                    let value = self.provider_import_value(file, import, bindings, proof)?;
                     if proof.wrote_module_member {
                         invalidate_modules(bindings);
                     }
-                    let value = if let Some(member) = &import.member {
-                        namespace.remove(member.as_str())?
-                    } else {
-                        if proof.wrote_module_member {
-                            Pure::ChangedModule
-                        } else {
-                            Pure::Module(Rc::new(namespace))
-                        }
-                    };
                     bindings.insert(&import.local.text, value);
                 }
                 StatementKind::ProjectWildcardImport {
@@ -445,17 +434,71 @@ impl<'a> Resolver<'a> {
         }
         Some(())
     }
+
+    fn provider_import_value(
+        &self,
+        file: &'a AnalyzedFile,
+        import: &'a Import,
+        bindings: &mut Bindings<'a>,
+        proof: &mut ProviderProof<'a, '_>,
+    ) -> Option<Pure<'a>> {
+        let absolute = if import.module.is_empty() && import.level > 0 {
+            relative_package(file, import.level)?.to_owned()
+        } else {
+            absolute_module(file, &import.module, import.level)?
+        };
+        let source = self.source(&absolute, &proof.active)?;
+        let own_package = source.is_package && source.module == file.module;
+        let namespace = if own_package && import.member.is_some() {
+            // A package initializer can read its own bindings established so far.
+            None
+        } else {
+            Some(self.provider(source, proof)?)
+        };
+        let (namespace, attached) = match import.member.as_deref() {
+            Some(member) => {
+                if let Some(value) = namespace.as_ref().unwrap_or(bindings).get(member) {
+                    return Some(value.clone());
+                }
+                if !source.is_package || member.starts_with("__") || proof.wrote_module_member {
+                    return None;
+                }
+                // Only an absent package attribute can load the selected child.
+                let child = self.source(&format!("{absolute}.{member}"), &proof.active)?;
+                (self.provider(child, proof)?, own_package.then_some(member))
+            }
+            None => (namespace?, None),
+        };
+        let value = if proof.wrote_module_member {
+            Pure::ChangedModule
+        } else {
+            Pure::Module(Rc::new(namespace))
+        };
+        if let Some(member) = attached
+            && member != import.local.text
+        {
+            // Importing the child also attaches it to the parent under its
+            // original name, even when the explicit local binding is renamed.
+            bindings.insert(member, value.clone());
+        }
+        Some(value)
+    }
 }
 
 fn absolute_module(file: &AnalyzedFile, module: &str, level: u32) -> Option<String> {
     if level == 0 {
         return Some(module.to_owned());
     }
+    let scope = relative_package(file, level)?;
+    (!module.is_empty()).then(|| format!("{scope}.{module}"))
+}
+
+fn relative_package(file: &AnalyzedFile, level: u32) -> Option<&str> {
     let mut scope = package(file)?;
     for _ in 1..level {
         scope = scope.rsplit_once('.')?.0;
     }
-    (!module.is_empty()).then(|| format!("{scope}.{module}"))
+    Some(scope)
 }
 
 fn inert_definition(definition: &skarmory_python::phase02::Definition) -> bool {

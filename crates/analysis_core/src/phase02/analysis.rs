@@ -753,7 +753,7 @@ pub(super) fn analyze_with_verification(
         by_location: BTreeMap::new(),
         read: BTreeSet::new(),
         expression_reader: None,
-        wildcard_read: None,
+        wildcard_import_path: Vec::new(),
         wildcard_reads: BTreeSet::new(),
         namespace_exports: BTreeMap::new(),
         source_registry_writers: BTreeMap::new(),
@@ -1052,7 +1052,7 @@ struct Graph<'a> {
     wildcard_guards: Option<&'a super::wildcards::Guards>,
     wildcard_modules: Option<&'a BTreeSet<String>>,
     expression_reader: Option<ScopeId>,
-    wildcard_read: Option<SymbolId>,
+    wildcard_import_path: Vec<SymbolId>,
     wildcard_reads: BTreeSet<(ScopeId, SymbolId, bool)>,
     modules: BTreeMap<&'a str, usize>,
     nested_packages: NestedPackages<'a>,
@@ -2410,7 +2410,17 @@ impl<'a> Graph<'a> {
             if let Some(write) =
                 self.module_member_write(module, member, (source_scope, import.local.at))
             {
-                if matches!(write, mutations::MemberWriteValue::Ambiguous)
+                if import.wildcard_member && matches!(write, mutations::MemberWriteValue::Deleted) {
+                    // Expansion used the initializer's namespace. A deletion
+                    // before the star import can leave the consumer's earlier
+                    // binding in place, or fail if __all__ still lists the name.
+                    self.scope_issue(
+                        scope,
+                        import.local.at,
+                        "unresolved_attribute_write",
+                        "a deleted provider member changes the wildcard export set",
+                    );
+                } else if matches!(write, mutations::MemberWriteValue::Ambiguous)
                     && self.wildcard_scalar_writes(module, member).is_none()
                 {
                     self.scope_issue(
@@ -2978,9 +2988,8 @@ impl<'a> Graph<'a> {
                         .unwrap_or(END);
                     let wildcard =
                         import.wildcard_member && self.modules.contains_key(module.as_str());
-                    let previous = self.wildcard_read;
                     if wildcard {
-                        self.wildcard_read = Some(id);
+                        self.wildcard_import_path.push(id);
                     }
                     let value = self.module_member_at(
                         &module,
@@ -2990,7 +2999,9 @@ impl<'a> Graph<'a> {
                         ModuleMemberAccess::FromImport,
                         depth + 1,
                     );
-                    self.wildcard_read = previous;
+                    if wildcard {
+                        self.wildcard_import_path.pop();
+                    }
                     value
                 } else {
                     let visible_module = self.visible_import_module(file, import, &module);
@@ -3009,10 +3020,10 @@ impl<'a> Graph<'a> {
     }
 
     fn mark_binding_read(&mut self, id: SymbolId) {
-        let Some(alias) = self.wildcard_read else {
+        if self.wildcard_import_path.is_empty() {
             self.read.insert(id);
             return;
-        };
+        }
         let symbol = &self.symbols[id];
         if matches!(symbol.binding, Binding::Import(import) if import.wildcard_member) {
             return;
@@ -3020,26 +3031,44 @@ impl<'a> Graph<'a> {
         if let Some(reader) = self.expression_reader
             && !self.probing_identity
         {
+            let earlier = self.independent_wildcard_import(id);
+            self.wildcard_reads
+                .insert((reader, earlier.unwrap_or(id), earlier.is_none()));
+        }
+    }
+
+    fn independent_wildcard_import(&self, target: SymbolId) -> Option<SymbolId> {
+        let symbol = &self.symbols[target];
+        let Binding::Import(import) = symbol.binding else {
+            return None;
+        };
+        if import.member.is_some() || import.exposes_top_level {
+            return None;
+        }
+        let module = self.import_module(self.scopes[symbol.scope].file, import)?;
+        // An earlier import of the same module can supply its identity at
+        // any hop. Prefer the first one along the reader's lookup path.
+        self.wildcard_import_path.iter().find_map(|&alias| {
             let alias = &self.symbols[alias];
-            // An already imported copy of the same module has independent
-            // identity. It does not require the provider's import binding.
-            if let Binding::Import(target) = symbol.binding
-                && target.member.is_none()
-                && let Some(previous) = self.local(alias.scope, &alias.name.text, alias.name.at)
-                && let Binding::Import(earlier) = self.symbols[previous].binding
-                && !earlier.wildcard_member
+            let previous = self.local(alias.scope, &alias.name.text, alias.name.at)?;
+            let Binding::Import(earlier) = self.symbols[previous].binding else {
+                return None;
+            };
+            let file = self.scopes[alias.scope].file;
+            let access = (alias.scope, alias.name.at);
+            (!earlier.wildcard_member
                 && earlier.member.is_none()
-                && !target.exposes_top_level
                 && !earlier.exposes_top_level
                 && !self.binding_depends_on_branch(previous, alias.name.at)
-                && self.import_module(self.scopes[alias.scope].file, earlier)
-                    == self.import_module(self.scopes[symbol.scope].file, target)
-            {
-                self.wildcard_reads.insert((reader, previous, false));
-            } else {
-                self.wildcard_reads.insert((reader, id, true));
-            }
-        }
+                && self.import_module(file, earlier).as_deref() == Some(module.as_str())
+                && self
+                    .module_global_write(file, &alias.name.text, alias.name.at, access)
+                    .is_none()
+                && self
+                    .module_member_write(&self.files[file].module, &alias.name.text, access)
+                    .is_none())
+            .then_some(previous)
+        })
     }
 
     fn retain_wildcard_reads(&mut self, reach: &mut Reachability) {

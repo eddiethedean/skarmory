@@ -231,3 +231,154 @@ fn wildcard_branch_input_does_not_change_unknown_calls_in_other_modules() {
         "unrelated.py",
     );
 }
+
+#[test]
+fn wildcard_deletion_before_import_does_not_hide_an_earlier_binding() {
+    let (code, report) = scan(&[
+        ("config.py", "VALUE = 1\n"),
+        ("provider.py", "import config\nREADY = 1\n"),
+        (
+            "app.py",
+            "import provider\nconfig = 2\ndel provider.config\nfrom provider import *\nprint(config)\n",
+        ),
+    ]);
+    assert_eq!(code, 2, "{report}");
+    assert_eq!(report["coverage"]["status"], "incomplete", "{report}");
+    assert!(
+        findings(&report["coverage"], "issues").iter().any(|item| {
+            item["kind"] == "unresolved_attribute_write"
+                && item["path"] == "app.py"
+                && item["line"] == 4
+        }),
+        "{report}"
+    );
+    assert!(findings(&report, "unused_variables").is_empty(), "{report}");
+
+    let (code, report) = scan(&[
+        ("config.py", "VALUE = 1\n"),
+        ("provider.py", "import config\n"),
+        (
+            "app.py",
+            "import provider\nfrom provider import *\ndel provider.config\nprint(config.VALUE)\n",
+        ),
+    ]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    assert!(findings(&report, "unused_imports").is_empty(), "{report}");
+}
+
+#[test]
+fn wildcard_chains_keep_an_independent_import_at_any_hop() {
+    for (app_prefix, bridge_prefix, unused_file) in [
+        ("", "", None),
+        ("import config\n", "", Some("provider.py")),
+        ("", "import config\n", Some("provider.py")),
+        (
+            "import config\nglobals()['config'] = 2\n",
+            "",
+            Some("app.py"),
+        ),
+    ] {
+        let (code, report) = scan(&[
+            ("config.py", "VALUE = 1\n"),
+            ("provider.py", "import config\n"),
+            (
+                "bridge.py",
+                &format!("{bridge_prefix}from provider import *\n"),
+            ),
+            (
+                "app.py",
+                &format!("{app_prefix}from bridge import *\nprint(config.VALUE)\n"),
+            ),
+        ]);
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(report["coverage"]["status"], "complete", "{report}");
+        let imports = findings(&report, "unused_imports");
+        assert_eq!(
+            imports.len(),
+            usize::from(unused_file.is_some()),
+            "{report}"
+        );
+        assert_eq!(
+            findings(&report["dead_code_evidence"], "symbols")
+                .iter()
+                .any(|row| {
+                    row["qualified_name"] == "provider.config"
+                        && findings(row, "evidence")
+                            .iter()
+                            .any(|item| item["kind"] == "wildcard_binding_read")
+                }),
+            unused_file != Some("provider.py"),
+            "{report}"
+        );
+        if let Some(file) = unused_file {
+            assert_eq!(imports[0]["file"], file, "{report}");
+        }
+    }
+}
+
+#[test]
+fn wildcard_imports_resolve_package_from_lists() {
+    for (provider, package) in [
+        ("package/provider.py", ""),
+        ("package/__init__.py", "from . import config\n"),
+    ] {
+        let mut files = vec![
+            ("package/__init__.py", package),
+            ("package/config.py", "VALUE = 1\n"),
+        ];
+        let app = if provider == "package/provider.py" {
+            files.push((provider, "from . import config\n"));
+            "from package.provider import *\nprint(config.VALUE)\n"
+        } else {
+            "from package import *\nprint(config.VALUE)\n"
+        };
+        files.push(("app.py", app));
+        let (code, report) = scan(&files);
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(report["coverage"]["status"], "complete", "{report}");
+        assert!(findings(&report, "unused_imports").is_empty(), "{report}");
+        assert!(
+            findings(&report["dead_code_evidence"], "symbols")
+                .iter()
+                .any(|row| {
+                    row["file"] == provider
+                        && row["line"] == 1
+                        && findings(row, "evidence")
+                            .iter()
+                            .any(|item| item["kind"] == "wildcard_binding_read")
+                }),
+            "{report}"
+        );
+    }
+
+    let (code, report) = scan(&[
+        ("package/__init__.py", "config = 3\n"),
+        ("package/config.py", "VALUE = 1\n"),
+        ("provider.py", "from package import config\n"),
+        ("app.py", "from provider import *\nprint(config)\n"),
+    ]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    assert!(findings(&report, "unused_imports").is_empty(), "{report}");
+    let unused = findings(&report, "unused_variables");
+    assert_eq!(unused.len(), 1, "{report}");
+    assert_eq!(unused[0]["file"], "package/config.py", "{report}");
+}
+
+#[test]
+fn wildcard_imports_resolve_children_attached_under_their_original_names() {
+    let (code, report) = scan(&[
+        ("package/__init__.py", "from . import config as selected\n"),
+        ("package/config.py", "def run(): print('actual')\n"),
+        (
+            "app.py",
+            "class Previous:\n    @staticmethod\n    def run(): print('stale')\nconfig = Previous\nfrom package import *\nconfig.run()\n",
+        ),
+    ]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    let unused = findings(&report, "unused_functions");
+    assert_eq!(unused.len(), 1, "{report}");
+    assert_eq!(unused[0]["full_name"], "app.Previous.run", "{report}");
+}
