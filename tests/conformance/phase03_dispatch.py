@@ -1,6 +1,8 @@
 """Project scoped native dispatch and callback evidence into the pinned tests."""
 
 from types import SimpleNamespace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from phase03_registry import verify_cache_and_workers
 
@@ -16,6 +18,7 @@ FINITE_FIXTURES = "Generated source or original tracked benchmarks/dead_code/fix
 PROTOCOL_EDGE = ("external_protocol", "possible")
 FINITE_CALL = "finite_dispatch_call"
 REGISTRY_DECLARATION = "callback_registry_declaration"
+UNRESOLVED_RECEIVER = f"{PATTERNS_SOURCE}::TestWeightedHeuristicRefs::test_heuristic_refs_in_json_output"
 
 REFLECTION_CALLS = {
     "test_attribute_pattern_is_bounded_to_receiver_and_spelling": {("dispatch.Dispatcher.do_refund_now", "dispatch.Dispatcher.dispatch")},
@@ -109,7 +112,10 @@ def finite_calls(report):
     return calls
 
 
-def dispatch_receipt(report):
+def dispatch_receipt(report, *, abstention=False):
+    if abstention:
+        return {"coverage": report["coverage"], "diagnostics": report["analysis_errors"],
+                "calls": sorted(finite_calls(report))}
     return [
         {name: row[name] for name in ("name", "file", "line", "dispatch_callers")}
         for row in report["definitions"].values() if row.get("dispatch_callers")
@@ -119,7 +125,23 @@ def dispatch_receipt(report):
 def verify_dispatch(case, target, options, report, scan):
     source = case["source"]
     function, _, variant = case["id"].partition("::")[2].partition("[")
-    if source == CALLBACK_SOURCE:
+    if case["id"] == UNRESOLVED_RECEIVER:
+        issues = report["coverage"]["issues"]
+        if (report["coverage"]["status"] != "incomplete" or report["selected_paths"] != ["mod.py"]
+            or report["unused_functions"] or finite_calls(report)
+            or [(row["kind"], row["path"], row["line"]) for row in issues] != [("unresolved_call", "mod.py", 6)]):
+            raise ValueError("An unbound receiver must preserve its call-site diagnostic and supply no liveness proof")
+        with TemporaryDirectory(prefix="skarmory-receiver-control-") as directory:
+            control = Path(directory)
+            source_text = (target / "mod.py").read_text(encoding="utf-8")
+            (control / "mod.py").write_text(source_text.replace("obj.run()", "Service().run()"), encoding="utf-8")
+            resolved = scan(control, options)
+        if resolved["coverage"]["status"] != "complete" or not any(
+            row["qualified_name"] == "mod.Service.run" and {"kind": "direct_call", "certainty": "certain"} in row["evidence"]
+            for row in resolved["dead_code_evidence"]["symbols"]
+        ):
+            raise ValueError("The resolved control must establish the exact source method")
+    elif source == CALLBACK_SOURCE:
         definitions = callback_definitions(report)
         if function == "test_external_callback_reaches_literal_plugin_registry":
             expected = {("plugins.decode_playlist", "playlist.Client.download")} if variant == "True]" else set()
@@ -235,6 +257,14 @@ def verify_dispatch(case, target, options, report, scan):
         }
         if selected != {"pkg.server.Server.cmd_ping"} or finite_calls(report):
             raise ValueError("The consumed directory generator must expose exactly the prefixed name without calling it")
+    elif source == DYNAMIC_SOURCE and function == "test_dir_prefix_from_class_attribute_marks_prefixed_members":
+        certain = {(row["qualified_name"], edge["kind"]) for row in report["dead_code_evidence"]["symbols"]
+                   for edge in row["evidence"] if edge["certainty"] == "certain"}
+        targets = {name for name, kind in certain if kind == "finite_reflective_member"}
+        if (targets != {"pkg.funcs.TemplateFunctions.tmpl_lower", "pkg.funcs.TemplateFunctions.tmpl_first"}
+            or ("pkg.funcs.cached_classproperty.__get__", "closed_registry_call") not in certain
+            or finite_calls(report)):
+            raise ValueError("The source descriptor must enumerate only methods matching its actual class prefix")
     elif source == RECEIVER_SOURCE:
         targets = {
             "test_unnamed_methods_of_an_escaped_instance_are_reported": {"app.Holder.use", "app.Cache.get"},

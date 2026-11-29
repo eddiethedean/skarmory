@@ -627,7 +627,9 @@ impl<'a> Python<'a> {
                 }
                 self.expression(value, bindings);
             }
-            Expr::Not(value) | Expr::Await(value) => self.expression(value, bindings),
+            Expr::Not(value) | Expr::Await(value) | Expr::IntegerHexFormat { value, .. } => {
+                self.expression(value, bindings);
+            }
             Expr::DeferredLambda(value) => {
                 self.expression(value, bindings);
                 self.usage.reasons.push(Reason::new(

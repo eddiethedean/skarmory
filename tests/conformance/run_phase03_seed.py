@@ -84,7 +84,7 @@ from phase03_qualification_controls import (
     verify_reference_accelerator,
 )
 from phase03_qualification_sdk import SDK_SOURCE_ADMISSION, patch_sdk_analysis, qualification_report, validate_sdk_scope
-from phase03_dispatch import DISPATCH_PROOF, FINITE_FIXTURES, FINITE_SOURCE, dispatch_receipt
+from phase03_dispatch import DISPATCH_PROOF, FINITE_FIXTURES, FINITE_SOURCE, UNRESOLVED_RECEIVER, dispatch_receipt
 from phase03_registry import (
     PINNED_INPUTS as REGISTRY_INPUTS, SDK_PREFIX as REGISTRY_PREFIX, SDK_PROOF as REGISTRY_PROOF,
     TRACE_CASE as REGISTRY_TRACE, TRACE_INPUTS as REGISTRY_TRACE_INPUTS, TRACE_PROOF as REGISTRY_TRACE_PROOF,
@@ -685,7 +685,7 @@ def run_framework_corpus_cases(args, cases):
 
 def pytest_worker(args):
     from check_dead_code_gate import matches_reviewed_failure
-    from phase03_replacement import assigned_receiver, replacement_evidence, sdk_observations
+    from phase03_replacement import assigned_receiver, opaque_callback, parallel_dispatch, replacement_evidence, runtime_name, sdk_observations
     from phase03_review_assertions import observe_review
 
     _, _, variant, cases = port_cases(args)
@@ -851,7 +851,8 @@ def pytest_worker(args):
                             json.dumps(sources, sort_keys=True).encode()
                         ).hexdigest()
                     self.runtime_results.setdefault(key, []).append(runtime)
-                elif report["coverage"]["status"] != "complete" and key not in TYPE_SDK_ABSTENTIONS:
+                elif (report["coverage"]["status"] != "complete"
+                      and key not in TYPE_SDK_ABSTENTIONS and key != UNRESOLVED_RECEIVER):
                     pytest.fail(f"candidate scan incomplete: {report['coverage']}")
                 if key == CONFIG_RECOVERY_CASE:
                     verify_config_recovery(path, report)
@@ -962,7 +963,7 @@ def pytest_worker(args):
                         qualification.add(DISPATCH_PROOF)
                         if case["source"] == FINITE_SOURCE:
                             qualification.add(FINITE_FIXTURES)
-                        self.dispatch_proofs[key] = dispatch_receipt(report)
+                        self.dispatch_proofs[key] = dispatch_receipt(report, abstention=key == UNRESOLVED_RECEIVER)
                     if key.startswith(REGISTRY_PREFIX):
                         qualification.update((REGISTRY_INPUTS, REGISTRY_PROOF))
                     if key in TYPE_SDK_CASES or key in TYPE_SDK_ABSTENTIONS:
@@ -1051,6 +1052,8 @@ def pytest_worker(args):
                             item.module._run_dead_code_parity_scans_in_subprocess,
                         )
                         patch.setattr(item.module, "_run_dead_code_parity_scans_in_subprocess", accelerator_replay.run)
+                    elif key in opaque_callback.CASES or key in runtime_name.CASES or key == parallel_dispatch.CASE:
+                        patch_sdk_analysis(patch, item, analyze)
                     elif SDK_SOURCE_ADMISSION in case["prerequisites"]:
                         if key in SDK_CONTROL_CASES:
                             control = ControlReplay(key, item.funcargs["tmp_path"], scan)

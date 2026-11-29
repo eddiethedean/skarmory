@@ -32,6 +32,7 @@ CONTEXT = "TestContextTracking::test_attr_context_tracked"
 COMPUTED = "test_fully_computed_getattr_name_registers_no_wildcard_pattern"
 LITERAL_PATTERNS = "test_specific_name_patterns"
 TRACKER_MERGE = "test_tracker_merge_and_class_scoped_patterns"
+MODULE_REFINEMENT = "TestModuleReachabilityRefinement::test_refine_removes_deep_modules"
 BASE_CLASSES = "TestInitSubclassRegistry::test_base_classes_populated"
 INSPECTION_CONTROLS = {
     "TestInspectGetmembers::test_inspect_getmembers_class_name": ((567, 568), "Handler", ("process",), None),
@@ -49,6 +50,11 @@ NAMESPACE_CONTROLS = {
     "TestLocalsHandling::test_locals_subscript_adds_ref": 450,
     "TestVarsAndDictHandling::test_dict_subscript_adds_ref": 487,
     "TestVarsAndDictHandling::test_vars_subscript_adds_ref": 471,
+}
+REASON_FIELDS = {
+    "TestDefinitionReasonFields::test_definition_has_new_fields": tuple(range(390, 396)),
+    "TestDefinitionReasonFields::test_to_dict_includes_new_fields_when_populated": (402, 403, 404),
+    "TestDefinitionReasonFields::test_to_dict_excludes_empty_fields": (409, 410, 411),
 }
 
 
@@ -106,6 +112,9 @@ ENGINE_CASES = {
     f"{DYNAMIC_SOURCE}::{TRACKER_MERGE}": (
         TRACKER_MERGE, None, [f"{DYNAMIC_SOURCE}:{line}" for line in (530, 531, 534, 535, 541, 542)],
     ),
+    f"{PATTERNS_SOURCE}::{MODULE_REFINEMENT}": (
+        MODULE_REFINEMENT, None, [f"{PATTERNS_SOURCE}:{line}" for line in (693, 694, 695)],
+    ),
     f"{PATTERNS_SOURCE}::{BASE_CLASSES}": (
         BASE_CLASSES, None, [f"{PATTERNS_SOURCE}:{line}" for line in (154, 155)],
     ),
@@ -116,6 +125,10 @@ ENGINE_CASES = {
     **{
         f"{PATTERNS_SOURCE}::{function}": (function, None, [f"{PATTERNS_SOURCE}:{line}"])
         for function, line in NAMESPACE_CONTROLS.items()
+    },
+    **{
+        f"{PATTERNS_SOURCE}::{function}": (function, None, [f"{PATTERNS_SOURCE}:{line}" for line in lines])
+        for function, lines in REASON_FIELDS.items()
     },
 }
 
@@ -158,7 +171,12 @@ def replay_dispatch_engine(key, source, fixture, argv, env, trace):
                                      for row in report["dead_code_evidence"]["symbols"] for edge in row["evidence"]
                                      if edge["kind"] in {"base_class", "subclass_hook"}),
             "classes": sorted(row["name"] for row in report["definitions"].values() if row["type"] == "class"),
+            "unused_functions": sorted(row["full_name"] for row in report["unused_functions"]),
         }
+        if function in REASON_FIELDS:
+            evidence["definitions"] = sorted(report["definitions"].values(), key=lambda row: row["name"])
+            evidence["finding_reasons"] = {row["full_name"]: row["dead_code_evidence"]
+                                           for row in report["unused_functions"]}
         stages[label] = (outcome, evidence)
         return evidence
 
@@ -503,6 +521,65 @@ def replay_dispatch_engine(key, source, fixture, argv, env, trace):
         sys.settrace(trace)
         original()
 
+    def inspect_module_refinement():
+        owner, method = function.split("::", 1)
+        original = getattr(source[owner](), method)
+        inputs = {
+            "pkg/__init__.py": "",
+            "pkg/sub1.py": "from .sub2 import deep1\ndef run(): return deep1.live()\n",
+            "pkg/sub2/__init__.py": "def touch(): pass\n",
+            "pkg/sub2/deep1.py": "def live(): pass\n",
+            "pkg/sub2/deep2.py": "def live(): return None\n",
+        }
+        prefix = "from pkg import sub1, sub2\nsub2.touch()\n"
+        for label in ("original", "inactive"):
+            project = fixture if label == "original" else fixture / label
+            for name, code in inputs.items():
+                path = project / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(code, encoding="utf-8")
+            (project / "app.py").write_text(prefix + ("sub1.run()\n" if label == "original" else ""), encoding="utf-8")
+            observed = probe(label, project)
+            expected = {"pkg.sub2.touch"}
+            if label == "original":
+                expected.update({"pkg.sub1.run", "pkg.sub2.deep1.live"})
+            if (observed["coverage"]["status"] != "complete" or set(observed["direct"]) != expected
+                or "pkg.sub2.deep2.live" not in observed["unused_functions"]):
+                raise ValueError("A package import must preserve the explicit deep call and exclude the unrelated sibling")
+        sys.settrace(trace)
+        original()
+
+    def inspect_definition_reasons():
+        owner, method = function.split("::", 1)
+        original = getattr(source[owner](), method)
+        filename = "mymod.py"
+        empty = "class Handler:\n    def process(self): pass\nHandler()\n"
+        (fixture / filename).write_text(empty, encoding="utf-8")
+        dormant = probe("original", fixture)
+        member = "mymod.Handler.process"
+        location = {"file": filename, "line": 2, "column": 9, "name": member, "type": "function"}
+        if (dormant["coverage"]["status"] != "complete"
+            or location not in dormant["definitions"]
+            or dormant["calls"] or dormant["lookups"]
+            or member not in dormant["unused_functions"]
+            or not any(row["kind"] == "no_call_path_from_root" and row["role"] == "supports_dead"
+                       for row in dormant["finding_reasons"].get(member, ()))):
+            raise ValueError("Native definitions must preserve their identity and report unused reasons separately")
+        control = fixture / "populated"
+        control.mkdir()
+        source_text = empty + "import inspect\ninspect.getmembers(Handler)\ngetattr(Handler(), 'process')()\n"
+        (control / filename).write_text(source_text, encoding="utf-8")
+        active = probe("populated", control)
+        caller = {"file": filename, "line": 1, "name": None, "kind": "finite_dispatch_call"}
+        if (active["coverage"]["status"] != "complete"
+            or {**location, "dispatch_callers": [caller]} not in active["definitions"]
+            or set(active["calls"]) != {(member, None)}
+            or set(active["lookups"]) != {(member, "finite_reflective_member"), (member, "inspected_member")}
+            or member in active["unused_functions"]):
+            raise ValueError("Populated native evidence must carry the supported dynamic read and its actual caller")
+        sys.settrace(trace)
+        original()
+
     previous = sys.gettrace()
     failure = None
     try:
@@ -521,6 +598,10 @@ def replay_dispatch_engine(key, source, fixture, argv, env, trace):
                 inspect_tracker_merge()
             elif function in NAMESPACE_CONTROLS:
                 inspect_namespaces()
+            elif function == MODULE_REFINEMENT:
+                inspect_module_refinement()
+            elif function in REASON_FIELDS:
+                inspect_definition_reasons()
             elif function in {CONSTRUCTOR_PATCH, UNKNOWN_PATCH}:
                 original = source[function]
                 lookup = "find_method_registered_targets" if function == CONSTRUCTOR_PATCH else "find_patched_instance_methods"

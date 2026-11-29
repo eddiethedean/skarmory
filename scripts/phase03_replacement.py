@@ -8,6 +8,12 @@ from tempfile import TemporaryDirectory
 
 import phase03_mixed_registry as mixed_registry
 import phase03_assigned_receiver_review as assigned_receiver
+import phase03_enum_method_review as enum_method
+import phase03_opaque_callback_review as opaque_callback
+import phase03_parallel_dispatch_review as parallel_dispatch
+import phase03_runtime_name_review as runtime_name
+import phase03_signal_dispatch_review as signal_dispatch
+import phase03_typed_receiver_review as typed_receiver
 import phase03_registry_dispatch_review as registry_dispatch
 import phase03_subclass_registry_review as subclass_registry
 
@@ -65,6 +71,18 @@ def contract(case_id):
         return mixed_registry.contract(case_id)
     if case_id == assigned_receiver.CASE:
         return "sdk", assigned_receiver.SOURCE, assigned_receiver.FROZEN, assigned_receiver.ASSERTIONS
+    if case_id == enum_method.CASE:
+        return "sdk", enum_method.SOURCE, enum_method.FROZEN, enum_method.ASSERTIONS
+    if case_id in opaque_callback.CASES:
+        return "sdk", opaque_callback.SOURCE, opaque_callback.FROZEN, opaque_callback.ASSERTIONS
+    if case_id in runtime_name.CASES:
+        return runtime_name.contract(case_id)
+    if case_id == signal_dispatch.CASE:
+        return "sdk", signal_dispatch.SOURCE, signal_dispatch.FROZEN, signal_dispatch.ASSERTIONS
+    if case_id == typed_receiver.CASE:
+        return "sdk", typed_receiver.SOURCE, typed_receiver.FROZEN, typed_receiver.ASSERTIONS
+    if case_id == parallel_dispatch.CASE:
+        return "sdk", parallel_dispatch.SOURCE, parallel_dispatch.FROZEN, parallel_dispatch.ASSERTIONS
     if case_id in registry_dispatch.CASES:
         return "sdk", registry_dispatch.SOURCE, registry_dispatch.FROZEN, registry_dispatch.ASSERTIONS
     if case_id == subclass_registry.CASE:
@@ -87,6 +105,18 @@ def original_prerequisites(case_id):
         return mixed_registry.PREREQUISITES
     if case_id == assigned_receiver.CASE:
         return assigned_receiver.PREREQUISITES
+    if case_id == enum_method.CASE:
+        return enum_method.PREREQUISITES
+    if case_id in opaque_callback.CASES:
+        return opaque_callback.prerequisites(case_id)
+    if case_id in runtime_name.CASES:
+        return runtime_name.PREREQUISITES
+    if case_id == signal_dispatch.CASE:
+        return signal_dispatch.PREREQUISITES
+    if case_id == typed_receiver.CASE:
+        return typed_receiver.PREREQUISITES
+    if case_id == parallel_dispatch.CASE:
+        return parallel_dispatch.PREREQUISITES
     if case_id in registry_dispatch.CASES:
         return registry_dispatch.PREREQUISITES
     if case_id == subclass_registry.CASE:
@@ -143,6 +173,42 @@ def _replacement_evidence(case_id, result):
             or result.get("original_candidate_assertions") != frozen):
             return []
         return assigned_receiver.assertions(replacement)
+    if case_id == enum_method.CASE:
+        if (result.get("original_candidate_status") != "failed"
+            or result.get("candidate_failed_assertion") != frozen[0]
+            or result.get("original_candidate_assertions") != []):
+            return []
+        return enum_method.assertions(replacement)
+    if case_id in opaque_callback.CASES:
+        if (result.get("original_candidate_status") != "failed"
+            or result.get("candidate_failed_assertion") != frozen[0]
+            or result.get("original_candidate_assertions") != []):
+            return []
+        return opaque_callback.assertions(replacement)
+    if case_id in runtime_name.CASES:
+        if (result.get("original_candidate_status") != "failed"
+            or result.get("candidate_failed_assertion") != frozen[0]
+            or result.get("original_candidate_assertions") != []):
+            return []
+        return runtime_name.assertions(case_id, replacement)
+    if case_id == signal_dispatch.CASE:
+        if (result.get("original_candidate_status") != "failed"
+            or result.get("candidate_failed_assertion") != frozen[-1]
+            or result.get("original_candidate_assertions") != frozen[:-1]):
+            return []
+        return signal_dispatch.assertions(replacement)
+    if case_id == typed_receiver.CASE:
+        if (result.get("original_candidate_status") != "failed"
+            or result.get("candidate_failed_assertion") != frozen[0]
+            or result.get("original_candidate_assertions") != []):
+            return []
+        return typed_receiver.assertions(replacement)
+    if case_id == parallel_dispatch.CASE:
+        if (result.get("original_candidate_status") != "failed"
+            or result.get("candidate_failed_assertion") != frozen[0]
+            or result.get("original_candidate_assertions") != []):
+            return []
+        return parallel_dispatch.assertions(replacement)
     if case_id in registry_dispatch.CASES:
         if (result.get("original_candidate_status") != "failed"
             or result.get("candidate_failed_assertion") != frozen[-1]
@@ -286,6 +352,18 @@ def sdk_observations(case_id, path, options, original, scan, python):
     path = Path(path).resolve()
     if case_id == assigned_receiver.CASE:
         return assigned_receiver.observe(path, options, original, scan, python)
+    if case_id == enum_method.CASE:
+        return enum_method.observe(path, options, original, scan, python)
+    if case_id in opaque_callback.CASES:
+        return opaque_callback.observe(case_id, path, options, original, scan, python)
+    if case_id in runtime_name.CASES:
+        return runtime_name.observe(case_id, path, options, original, scan, python)
+    if case_id == signal_dispatch.CASE:
+        return signal_dispatch.observe(path, options, original, scan, python)
+    if case_id == typed_receiver.CASE:
+        return typed_receiver.observe(path, options, original, scan, python)
+    if case_id == parallel_dispatch.CASE:
+        return parallel_dispatch.observe(path, options, original, scan, python)
     if case_id in registry_dispatch.CASES:
         return registry_dispatch.observe(case_id, path, options, original, scan, python)
     if case_id == subclass_registry.CASE:

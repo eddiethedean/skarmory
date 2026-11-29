@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 import tomllib
 from types import SimpleNamespace
 
-from phase03_dispatch import CALLBACK_SOURCE, DISPATCH_PROOF, callback_definitions, verify_dispatch
+from phase03_dispatch import CALLBACK_SOURCE, DISPATCH_PROOF, UNRESOLVED_RECEIVER, callback_definitions, verify_dispatch
 from phase03_registry import (
     SDK_PREFIX as REGISTRY_SDK_PREFIX, TYPE_SDK_ABSTENTIONS, TYPE_SDK_CASES, analyzer_definitions,
     type_abstentions, verify_cache_and_workers, verify_sdk_registry, verify_type_evidence,
@@ -204,7 +204,7 @@ def qualification_report(case, path, options, report, scan=None):
     """Prove admission of the exact pinned inputs and project only the required report fields."""
     target = Path(path).resolve()
     key = case["id"]
-    _exact_coverage(target, report, require_complete=key not in TYPE_SDK_ABSTENTIONS)
+    _exact_coverage(target, report, require_complete=key not in TYPE_SDK_ABSTENTIONS and key != UNRESOLVED_RECEIVER)
     if "grep_verify" in options and (
         report["analysis_summary"]["grep_verify"]["enabled"] is not options["grep_verify"]
     ):

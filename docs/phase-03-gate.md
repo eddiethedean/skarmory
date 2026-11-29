@@ -341,6 +341,24 @@ later assignments through its actual `__setattr__` method. The assigned-name
 control preserves the frozen uncertain classification failure and verifies
 the certain call from the concrete argument alongside a dormant control.
 
+The class-prefix control follows the source descriptor's actual getter and
+distinguishes enumerating a method name from invoking it. The enum method
+control preserves the frozen failure for a method left dormant by enum member
+selection. Its paired call checks the concrete method and hexadecimal output.
+
+The missing `eventlib` controls retain incomplete coverage at the original
+registrar call and record the specific source callable as a possible
+argument. A separate source-backed registrar checks actual callback selection
+and its dependency. The receipt keeps those observations separate.
+
+Runtime-name controls retain possible calls to members of the known receiver
+and keep the unresolved-call diagnostic for names outside the bounded model.
+The typed-receiver control checks the field spelling derived from the actual
+class name. The signal control records the original initializer's `TypeError`
+and checks finite signal names and the alias in runnable controls. The paired
+parallel fixture fixes the signal initializer, supplies an explicit import
+order, and observes the native worker threads on the installed SDK.
+
 ### Closure safety audit
 
 The release inventory requires all 26 cases in the pinned Skylos 5.7.0

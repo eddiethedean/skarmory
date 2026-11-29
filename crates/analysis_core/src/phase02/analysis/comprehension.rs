@@ -244,7 +244,20 @@ impl Graph<'_> {
             elements,
             remaining: MAX_COMPREHENSION_STEPS,
         };
-        if matches!(form, ComprehensionForm::Generator) {
+        if iterators
+            .iter()
+            .any(|iterator| !iterator.unpacked_targets.is_empty())
+        {
+            if let Some(first) = iterators.first() {
+                self.comprehension_iterable(&evaluation, &first.iterable);
+            }
+            self.scope_issue(
+                scope,
+                at,
+                "unsupported_construct",
+                "unpacked comprehension targets require bounded source values",
+            );
+        } else if matches!(form, ComprehensionForm::Generator) {
             // Python evaluates the first iterable and creates its iterator
             // while constructing a generator expression. Its body is deferred.
             if let Some(first) = iterators.first() {

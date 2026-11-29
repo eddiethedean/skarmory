@@ -4945,6 +4945,7 @@ impl<'a> Graph<'a> {
                 expression.kind,
                 ExpressionKind::Await(_)
                     | ExpressionKind::FormattedString(_)
+                    | ExpressionKind::IntegerHexFormat { .. }
                     | ExpressionKind::SingleArgumentExpansion { .. }
                     | ExpressionKind::KeywordMappingCall { .. }
                     | ExpressionKind::RepeatedKeywordCall { .. }
@@ -4955,6 +4956,8 @@ impl<'a> Graph<'a> {
                     | ExpressionKind::RegistryProduct(_)
                     | ExpressionKind::BitwiseUnion(_)
                     | ExpressionKind::PercentFormat(_)
+                    | ExpressionKind::SuffixSlice(_)
+                    | ExpressionKind::PrefixSlice(_)
                     | ExpressionKind::Operands(_)
             )
         {
@@ -5027,6 +5030,7 @@ impl<'a> Graph<'a> {
             }
             ExpressionKind::Comprehension { .. } => Value::ComprehensionResult,
             ExpressionKind::FormattedString(_) => Value::Scalar,
+            ExpressionKind::IntegerHexFormat { .. } => Value::Unknown,
             ExpressionKind::Name(name) => {
                 let lazy = matches!(evaluation, ValueEvaluation::Lazy { .. });
                 let binding = self.lexical_binding(
@@ -6041,6 +6045,8 @@ impl<'a> Graph<'a> {
             | ExpressionKind::RegistryProduct(operands)
             | ExpressionKind::BitwiseUnion(operands)
             | ExpressionKind::PercentFormat(operands)
+            | ExpressionKind::SuffixSlice(operands)
+            | ExpressionKind::PrefixSlice(operands)
             | ExpressionKind::Operands(operands) => {
                 if self.has_namespace_reads(scope)
                     && operands
@@ -8569,6 +8575,13 @@ impl<'a> Graph<'a> {
                                     positional: arguments,
                                     keywords,
                                 });
+                                self.record_opaque_callback_argument(function, CallArguments {
+                                    scope,
+                                    before,
+                                    at: expr.at,
+                                    positional: arguments,
+                                    keywords,
+                                });
                             }
                             self.scope_issue(
                                 scope,
@@ -8663,6 +8676,17 @@ impl<'a> Graph<'a> {
                     self.walk(scope, item, before);
                 }
             }
+            ExpressionKind::SuffixSlice(values) | ExpressionKind::PrefixSlice(values) => {
+                for value in values {
+                    self.walk(scope, value, before);
+                }
+                self.scope_issue(
+                    scope,
+                    expr.at,
+                    "unresolved_subscript",
+                    "slice requires a bounded source receiver",
+                );
+            }
             ExpressionKind::FormattedString(values) => {
                 for value in values {
                     self.walk(scope, value, before);
@@ -8679,6 +8703,15 @@ impl<'a> Graph<'a> {
                         "formatted strings are outside this compatibility profile",
                     );
                 }
+            }
+            ExpressionKind::IntegerHexFormat { value, .. } => {
+                self.walk(scope, value, before);
+                self.scope_issue(
+                    scope,
+                    expr.at,
+                    "unresolved_formatting",
+                    "hexadecimal format requires an exact integer",
+                );
             }
             ExpressionKind::Comprehension {
                 form,
@@ -9881,6 +9914,8 @@ impl<'a> Graph<'a> {
             | ExpressionKind::RegistryProduct(values)
             | ExpressionKind::BitwiseUnion(values)
             | ExpressionKind::PercentFormat(values)
+            | ExpressionKind::SuffixSlice(values)
+            | ExpressionKind::PrefixSlice(values)
             | ExpressionKind::Operands(values)
             | ExpressionKind::Sequence { items: values, .. } => {
                 for reference in values {
@@ -13685,6 +13720,10 @@ impl<'a> Graph<'a> {
                         | closed_type_registry::OWNER
                         | closed_type_registry::TARGET
                         | closed_type_registry::REFLECTED_MEMBER
+                        | closed_type_registry::INSPECTED_MEMBER
+                        | closed_type_registry::DIRECTORY_MEMBER
+                        | closed_type_registry::SUBCLASS_DECLARATION
+                        | source_provider_calls::OPAQUE_CALLBACK_ARGUMENT
                         | local_namespaces::GLOBAL_NAMESPACE_REFERENCE
                         | "subclass_discovery"
                         | "code_reference"
@@ -15057,6 +15096,7 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
             }
             ExpressionKind::Member(value, _)
             | ExpressionKind::Not(value)
+            | ExpressionKind::IntegerHexFormat { value, .. }
             | ExpressionKind::IdentityDefaultLambda(value)
             | ExpressionKind::DeferredLambda(value)
             | ExpressionKind::Await(value) => expressions.push(value),
@@ -15105,6 +15145,8 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
             | ExpressionKind::RegistryProduct(values)
             | ExpressionKind::BitwiseUnion(values)
             | ExpressionKind::PercentFormat(values)
+            | ExpressionKind::SuffixSlice(values)
+            | ExpressionKind::PrefixSlice(values)
             | ExpressionKind::Operands(values) => expressions.extend(values),
             ExpressionKind::Comprehension {
                 iterators,

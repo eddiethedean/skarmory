@@ -592,6 +592,10 @@ pub enum ExpressionKind {
     },
     Text(String),
     FormattedString(Vec<Expression>),
+    IntegerHexFormat {
+        value: Box<Expression>,
+        width: usize,
+    },
     Bool(bool),
     None,
     Scalar(Option<i64>),
@@ -651,6 +655,8 @@ pub enum ExpressionKind {
     RegistryProduct(Vec<Expression>),
     BitwiseUnion(Vec<Expression>),
     PercentFormat(Vec<Expression>),
+    SuffixSlice(Vec<Expression>),
+    PrefixSlice(Vec<Expression>),
     Operands(Vec<Expression>),
     RegistryDeferredLambda,
     LiteralTextSet(Vec<String>),
@@ -727,6 +733,7 @@ pub enum ComprehensionForm {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ComprehensionIterator {
     pub target: Location,
+    pub unpacked_targets: Vec<Location>,
     pub iterable: Expression,
     pub filters: Vec<Expression>,
 }
@@ -2652,6 +2659,15 @@ impl Lowering<'_> {
                 });
             }
             Expr::Subscript(node) => vec![descend(&node.value)?, descend(&node.slice)?],
+            Expr::BinOp(node) if self.4 && node.op == ruff_python_ast::Operator::BitOr => {
+                return Ok(Expression {
+                    at: self.0.locate(expression.start()),
+                    kind: ExpressionKind::BitwiseUnion(vec![
+                        descend(&node.left)?,
+                        descend(&node.right)?,
+                    ]),
+                });
+            }
             Expr::BinOp(node) if node.op == ruff_python_ast::Operator::BitOr => {
                 vec![descend(&node.left)?, descend(&node.right)?]
             }
@@ -2769,10 +2785,21 @@ impl Lowering<'_> {
                 let mut expressions = Vec::new();
                 for part in node.value.elements() {
                     if let InterpolatedStringElement::Interpolation(part) = part {
-                        if !part.conversion.is_none() || part.format_spec.is_some() || part.debug_text.is_some() {
+                        if !part.conversion.is_none() || part.debug_text.is_some() {
                             return Err(self.0.unsupported(part, "formatted string has an unbounded conversion or format specification"));
                         }
-                        expressions.push(lower(&part.expression)?);
+                        let value = lower(&part.expression)?;
+                        if let Some(spec) = &part.format_spec {
+                            let Some(width) = hex_format_width(spec).filter(|_| self.4) else {
+                                return Err(self.0.unsupported(part, "formatted string has an unbounded conversion or format specification"));
+                            };
+                            expressions.push(Expression {
+                                at: value.at,
+                                kind: ExpressionKind::IntegerHexFormat { value: Box::new(value), width },
+                            });
+                        } else {
+                            expressions.push(value);
+                        }
                     }
                 }
                 ExpressionKind::FormattedString(expressions)
@@ -2931,6 +2958,22 @@ impl Lowering<'_> {
                 ComprehensionForm::Dictionary,
                 next,
             )?,
+            Expr::Subscript(node)
+                if self.4
+                    && let Expr::Slice(slice) = node.slice.as_ref()
+                    && slice.upper.is_none() && slice.step.is_none()
+                    && let Some(lower_bound) = slice.lower.as_deref() =>
+            {
+                ExpressionKind::SuffixSlice(vec![lower(&node.value)?, lower(lower_bound)?])
+            }
+            Expr::Subscript(node)
+                if self.4
+                    && let Expr::Slice(slice) = node.slice.as_ref()
+                    && slice.lower.is_none() && slice.step.is_none()
+                    && let Some(upper_bound) = slice.upper.as_deref() =>
+            {
+                ExpressionKind::PrefixSlice(vec![lower(&node.value)?, lower(upper_bound)?])
+            }
             Expr::Subscript(node) => ExpressionKind::Subscript {
                 value: Box::new(lower(&node.value)?),
                 index: Box::new(lower(&node.slice)?),
@@ -3036,11 +3079,22 @@ impl Lowering<'_> {
         for (index, generator) in generators.iter().enumerate() {
             let depth = depth + index;
             self.check(generator, depth)?;
-            let Expr::Name(target) = &generator.target else {
-                return Err(self.0.unsupported(
-                    generator,
-                    "comprehension iterator target is not a simple name",
-                ));
+            let binding_names = match &generator.target {
+                Expr::Name(target) => vec![target],
+                Expr::Tuple(targets) if self.4 && (2..=8).contains(&targets.elts.len()) => targets
+                    .elts
+                    .iter()
+                    .map(|target| target.as_name_expr())
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| {
+                        self.0
+                            .unsupported(generator, "comprehension unpacking requires simple names")
+                    })?,
+                _ => {
+                    return Err(self
+                        .0
+                        .unsupported(generator, "comprehension iterator target is not bounded"));
+                }
             };
             if generator.is_async {
                 return Err(self.0.unsupported(
@@ -3048,10 +3102,16 @@ impl Lowering<'_> {
                     "asynchronous comprehension is outside the compatibility subset",
                 ));
             }
-            let target = *local_targets
-                .entry(target.id.to_string())
-                .or_insert_with(|| self.0.locate(target.start()));
-            targets.push(target);
+            targets.push(
+                binding_names
+                    .into_iter()
+                    .map(|target| {
+                        *local_targets
+                            .entry(target.id.to_string())
+                            .or_insert_with(|| self.0.locate(target.start()))
+                    })
+                    .collect::<Vec<_>>(),
+            );
         }
         let mut child = Self(
             self.0,
@@ -3068,12 +3128,17 @@ impl Lowering<'_> {
             .iter()
             .zip(targets)
             .enumerate()
-            .map(|(index, (generator, target))| {
+            .map(|(index, (generator, mut targets))| {
                 let depth = depth + index;
                 // Only the first iterable is evaluated in the enclosing scope.
                 let enclosing = if index == 0 { self } else { &child };
+                let target = targets[0];
+                if targets.len() == 1 {
+                    targets.clear();
+                }
                 Ok(ComprehensionIterator {
                     target,
+                    unpacked_targets: targets,
                     iterable: enclosing.expression(&generator.iter, depth)?,
                     filters: child.expressions(&generator.ifs, depth)?,
                 })
@@ -3102,6 +3167,18 @@ fn discarded_comprehension_iterable(expression: &Expr) -> Option<&Expr> {
         _ => return None,
     };
     (!generator.is_async && (!must_be_empty || elements.is_empty())).then_some(&generator.iter)
+}
+
+fn hex_format_width(spec: &ruff_python_ast::InterpolatedStringFormatSpec) -> Option<usize> {
+    let [InterpolatedStringElement::Literal(format)] = &*spec.elements else {
+        return None;
+    };
+    let digits = format.value.strip_prefix('0')?.strip_suffix('x')?;
+    if digits.is_empty() || digits.len() > 2 || !digits.bytes().all(|digit| digit.is_ascii_digit())
+    {
+        return None;
+    }
+    digits.parse().ok().filter(|width| (1..=32).contains(width))
 }
 
 fn terminating_literal_loop(node: &ruff_python_ast::StmtFor) -> Option<(&Expr, &[Stmt])> {

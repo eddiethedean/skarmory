@@ -2,6 +2,8 @@
 
 use super::*;
 
+pub(super) const OPAQUE_CALLBACK_ARGUMENT: &str = "opaque_callback_argument";
+
 pub(super) const LITERAL_TEXT_CALL: &str = "source_provider_literal_text_call";
 pub(super) const SHUTDOWN_REGISTRATION: &str = "atexit_provider_registration";
 const SHUTDOWN_DISPATCH: &str = "atexit_provider_call";
@@ -574,6 +576,52 @@ impl<'a> Graph<'a> {
         self.source_provider_opaque_arguments.extend(targets);
         if before != self.source_provider_opaque_arguments.len() {
             self.source_provider_invalidated = None;
+        }
+    }
+
+    pub(super) fn record_opaque_callback_argument(
+        &mut self,
+        function: &Expression,
+        call: CallArguments<'_>,
+    ) {
+        let ExpressionKind::Name(name) = &function.kind else {
+            return;
+        };
+        let LexicalBinding::Found(binding) =
+            self.lexical_binding(call.scope, name, call.before, true)
+        else {
+            return;
+        };
+        let Binding::Import(import) = self.symbols[binding].binding else {
+            return;
+        };
+        if import.level != 0
+            || import.member.is_none()
+            || self.modules.contains_key(import.module.as_str())
+        {
+            return;
+        }
+        for argument in call
+            .positional
+            .iter()
+            .chain(call.keywords.iter().map(|(_, value)| value))
+        {
+            if matches!(
+                argument.kind,
+                ExpressionKind::Name(_) | ExpressionKind::Member(..)
+            ) && let Value::Callable(actual) =
+                self.probe_identity(call.scope, argument, call.before)
+                && !actual.verified
+                && matches!(self.symbols[actual.target].binding,
+                    Binding::Definition(definition, _) if definition.kind == DefinitionKind::Function)
+            {
+                self.edge(
+                    call.scope,
+                    actual.target,
+                    OPAQUE_CALLBACK_ARGUMENT,
+                    "possible",
+                );
+            }
         }
     }
 
