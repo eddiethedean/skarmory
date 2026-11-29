@@ -370,6 +370,25 @@ impl<'a> Python<'a> {
                 | Stmt::DiscardedComprehension(value) => {
                     self.expression(value, &bindings);
                 }
+                Stmt::DeferredRecordMutationLoop {
+                    names,
+                    receiver,
+                    mapping,
+                    setter,
+                } => {
+                    for operand in [receiver, mapping, setter] {
+                        self.expression(operand, &bindings);
+                    }
+                    for name in names {
+                        bindings.insert(name.text.as_str(), None);
+                    }
+                    self.usage.reasons.push(Reason::new(
+                        "unresolved_dependency_configuration",
+                        self.path,
+                        Some(statement.at.line),
+                        "a record mutation loop can change dependency resolution",
+                    ));
+                }
             }
         }
         for statement in body {

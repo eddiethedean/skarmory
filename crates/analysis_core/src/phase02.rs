@@ -1059,7 +1059,7 @@ fn scan_selected(
         FactCache::for_project(
             directory,
             if project_wildcards {
-                "phase03-module-v58/ruff-0.0.12/py311/utf8-universal"
+                "phase03-module-v59/ruff-0.0.12/py311/utf8-universal"
             } else {
                 "phase02-module-v39/ruff-0.0.12/py311/utf8-universal"
             },
@@ -1291,6 +1291,7 @@ fn scan_selected(
         source_only_grep: resolve_dynamic_calls && !grep_verify && dependency_sources_complete,
         unresolved_project_wildcards: !wildcard_issues.is_empty(),
         wildcard_guards: Some(&wildcard_resolution.guards),
+        wildcard_modules: Some(&wildcard_resolution.modules),
         #[cfg(test)]
         fastapi_call_event_limit: None,
     };

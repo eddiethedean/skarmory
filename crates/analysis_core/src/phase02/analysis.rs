@@ -82,6 +82,7 @@ mod traitlets;
 mod typing_generics;
 mod wagtail;
 mod weakref_proxy;
+mod wildcard_registry;
 
 pub(super) use django_templates::TemplateProject;
 pub(super) use gin::GinProject;
@@ -112,6 +113,7 @@ enum Value {
     Module(usize),
     InitializedStdlibOs,
     CommandNamespace(ScopeId),
+    ModuleNamespace(ScopeId),
     CommandNamespaceGet(ScopeId),
     FrameworkCode(SymbolId),
     Provider(String),
@@ -713,6 +715,7 @@ pub(super) struct FrameworkInputs<'a> {
     pub(super) external_classes: Option<&'a external_classes::ExternalClassIndex>,
     pub(super) unresolved_project_wildcards: bool,
     pub(super) wildcard_guards: Option<&'a super::wildcards::Guards>,
+    pub(super) wildcard_modules: Option<&'a BTreeSet<String>>,
     #[cfg(test)]
     pub(super) fastapi_call_event_limit: Option<usize>,
 }
@@ -731,6 +734,7 @@ pub(super) fn analyze_with_verification(
         discovery: framework.discovery,
         external_classes: framework.external_classes,
         wildcard_guards: framework.wildcard_guards,
+        wildcard_modules: framework.wildcard_modules,
         modules: BTreeMap::new(),
         nested_packages: if phase03 {
             NestedPackages::index(files)
@@ -748,6 +752,9 @@ pub(super) fn analyze_with_verification(
                 .any(|file| file.facts.explicit_lazy_table_access),
         by_location: BTreeMap::new(),
         read: BTreeSet::new(),
+        expression_reader: None,
+        wildcard_read: None,
+        wildcard_reads: BTreeSet::new(),
         namespace_exports: BTreeMap::new(),
         source_registry_writers: BTreeMap::new(),
         callback_registries: callback_registries::Model::default(),
@@ -1043,6 +1050,10 @@ struct Graph<'a> {
     discovery: Option<&'a crate::preview_source::Project>,
     external_classes: Option<&'a external_classes::ExternalClassIndex>,
     wildcard_guards: Option<&'a super::wildcards::Guards>,
+    wildcard_modules: Option<&'a BTreeSet<String>>,
+    expression_reader: Option<ScopeId>,
+    wildcard_read: Option<SymbolId>,
+    wildcard_reads: BTreeSet<(ScopeId, SymbolId, bool)>,
     modules: BTreeMap<&'a str, usize>,
     nested_packages: NestedPackages<'a>,
     scopes: Vec<Scope<'a>>,
@@ -1381,6 +1392,11 @@ impl<'a> Graph<'a> {
                 StatementKind::CallbackRegistryLoop { target, .. } => {
                     self.bind(scope, target, Binding::Variable(None, statement.at));
                 }
+                StatementKind::DeferredRecordMutationLoop { names, .. } => {
+                    for target in names {
+                        self.bind(scope, target, Binding::Variable(None, statement.at));
+                    }
+                }
                 StatementKind::With { items, body } => {
                     for (expression, name) in items {
                         if let Some(name) = name {
@@ -1503,6 +1519,11 @@ impl<'a> Graph<'a> {
             .and_then(|()| self.wildcard_guards?.get(&self.files[scope].path))?
             .get(&position(at))
             .copied()
+    }
+
+    fn is_wildcard_module(&self, file: ScopeId) -> bool {
+        self.wildcard_modules
+            .is_some_and(|modules| modules.contains(&self.files[file].module))
     }
 
     fn module_guard(&self, scope: ScopeId, at: Location) -> Option<bool> {
@@ -2389,7 +2410,9 @@ impl<'a> Graph<'a> {
             if let Some(write) =
                 self.module_member_write(module, member, (source_scope, import.local.at))
             {
-                if matches!(write, mutations::MemberWriteValue::Ambiguous) {
+                if matches!(write, mutations::MemberWriteValue::Ambiguous)
+                    && self.wildcard_scalar_writes(module, member).is_none()
+                {
                     self.scope_issue(
                         scope, import.local.at, "unresolved_attribute_write",
                         "import may depend on a module member write with unresolved ordering or value",
@@ -2701,7 +2724,7 @@ impl<'a> Graph<'a> {
             );
             return Value::Unknown;
         }
-        self.read.insert(id);
+        self.mark_binding_read(id);
         if self.binding_depends_on_branch(id, before) {
             if let Some(value) = self.finite_conditional_value(id, before, depth + 1) {
                 return value;
@@ -2729,7 +2752,7 @@ impl<'a> Graph<'a> {
         }
         let mut values = Vec::new();
         for candidate in bindings.selected {
-            self.read.insert(candidate);
+            self.mark_binding_read(candidate);
             let value = self.binding_value(candidate, depth + 1);
             if value.contains_unknown() {
                 return None;
@@ -2953,14 +2976,22 @@ impl<'a> Graph<'a> {
                     let before = self
                         .import_member_position(scope, &module, import)
                         .unwrap_or(END);
-                    self.module_member_at(
+                    let wildcard =
+                        import.wildcard_member && self.modules.contains_key(module.as_str());
+                    let previous = self.wildcard_read;
+                    if wildcard {
+                        self.wildcard_read = Some(id);
+                    }
+                    let value = self.module_member_at(
                         &module,
                         member,
                         before,
                         (scope, import.local.at),
                         ModuleMemberAccess::FromImport,
                         depth + 1,
-                    )
+                    );
+                    self.wildcard_read = previous;
+                    value
                 } else {
                     let visible_module = self.visible_import_module(file, import, &module);
                     if let Some(replacement) =
@@ -2972,6 +3003,53 @@ impl<'a> Graph<'a> {
                         || Value::Provider(visible_module.into_owned()),
                         |file| Value::Module(*file),
                     )
+                }
+            }
+        }
+    }
+
+    fn mark_binding_read(&mut self, id: SymbolId) {
+        let Some(alias) = self.wildcard_read else {
+            self.read.insert(id);
+            return;
+        };
+        let symbol = &self.symbols[id];
+        if matches!(symbol.binding, Binding::Import(import) if import.wildcard_member) {
+            return;
+        }
+        if let Some(reader) = self.expression_reader
+            && !self.probing_identity
+        {
+            let alias = &self.symbols[alias];
+            // An already imported copy of the same module has independent
+            // identity. It does not require the provider's import binding.
+            if let Binding::Import(target) = symbol.binding
+                && target.member.is_none()
+                && let Some(previous) = self.local(alias.scope, &alias.name.text, alias.name.at)
+                && let Binding::Import(earlier) = self.symbols[previous].binding
+                && !earlier.wildcard_member
+                && earlier.member.is_none()
+                && !target.exposes_top_level
+                && !earlier.exposes_top_level
+                && !self.binding_depends_on_branch(previous, alias.name.at)
+                && self.import_module(self.scopes[alias.scope].file, earlier)
+                    == self.import_module(self.scopes[symbol.scope].file, target)
+            {
+                self.wildcard_reads.insert((reader, previous, false));
+            } else {
+                self.wildcard_reads.insert((reader, id, true));
+            }
+        }
+    }
+
+    fn retain_wildcard_reads(&mut self, reach: &mut Reachability) {
+        for &(reader, id, provider) in &self.wildcard_reads {
+            if reach.scopes.contains(&reader) {
+                self.read.insert(id);
+                if provider && matches!(self.symbols[id].binding, Binding::Import(_)) {
+                    reach
+                        .evidence
+                        .insert((id, "wildcard_binding_read", "possible"));
                 }
             }
         }
@@ -3098,21 +3176,23 @@ impl<'a> Graph<'a> {
         {
             return replacement;
         }
-        if let Some(write) = self.module_member_write(module, member, access) {
-            return match write {
-                mutations::MemberWriteValue::Replacement(value) => value,
-                mutations::MemberWriteValue::Deleted => Value::MissingFrameworkMember,
-                mutations::MemberWriteValue::Ambiguous => {
+        let possible_writes = match self.module_member_write(module, member, access) {
+            Some(mutations::MemberWriteValue::Replacement(value)) => return value,
+            Some(mutations::MemberWriteValue::Deleted) => return Value::MissingFrameworkMember,
+            Some(mutations::MemberWriteValue::Ambiguous) => {
+                let Some(writes) = self.wildcard_scalar_writes(module, member) else {
                     self.scope_issue(
                         scope,
                         at,
                         "unresolved_attribute_write",
                         "module lookup may depend on a write with unresolved ordering or value",
                     );
-                    Value::Unknown
-                }
-            };
-        }
+                    return Value::Unknown;
+                };
+                Some(writes)
+            }
+            None => None,
+        };
         if let Some(&file) = self.modules.get(module) {
             return match self.selected_module_member(file, member, before, access, mode) {
                 ModuleMember::Binding(id, import) => {
@@ -3135,7 +3215,22 @@ impl<'a> Graph<'a> {
                             format!("module {module:?} deleted {member:?}"),
                         );
                     }
-                    self.binding(id, before, depth + 1)
+                    let original = self.binding(id, before, depth + 1);
+                    if let Some(mut values) = possible_writes {
+                        if !mutations::is_wildcard_scalar(&original) {
+                            self.scope_issue(
+                                scope,
+                                at,
+                                "unresolved_attribute_write",
+                                "the original module binding is outside the bounded scalar writes",
+                            );
+                            return Value::Unknown;
+                        }
+                        values.push(original);
+                        Value::alternatives(values)
+                    } else {
+                        original
+                    }
                 }
                 ModuleMember::Submodule(file, import) => {
                     self.read.extend(import);
@@ -3703,6 +3798,9 @@ impl<'a> Graph<'a> {
         receiver: Option<&Expression>,
     ) -> Value {
         match base {
+            Value::Module(file) if name == "__dict__" && self.is_wildcard_module(file) => {
+                Value::ModuleNamespace(file)
+            }
             Value::Alternatives(values) => Value::alternatives(
                 values
                     .into_iter()
@@ -4385,6 +4483,12 @@ impl<'a> Graph<'a> {
         match access.and_then(|site| self.class_member_write(id, name, site)) {
             Some(mutations::MemberWriteValue::Replacement(value)) => return Some(value),
             Some(mutations::MemberWriteValue::Ambiguous) => {
+                if let Some(method) = self.wildcard_static_method(id, name)
+                    && let Some(mut alternatives) = self.wildcard_static_replacements(id, name)
+                {
+                    alternatives.push(Value::Callable(Invocation::ordinary(method)));
+                    return Some(Value::alternatives(alternatives));
+                }
                 if let Some((scope, at)) = access {
                     self.scope_issue(
                         scope,
@@ -5001,7 +5105,7 @@ impl<'a> Graph<'a> {
                     return Value::Unknown;
                 }
                 if ((self.resolve_dynamic_calls || lazy) && name == "getattr"
-                    || self.phase03 && matches!(name.as_str(), "setattr" | "delattr")
+                    || self.phase03 && matches!(name.as_str(), "setattr" | "delattr" | "input")
                     || matches!(
                         name.as_str(),
                         "print"
@@ -5079,6 +5183,24 @@ impl<'a> Graph<'a> {
                 && let Value::Text(value) = call.value =>
             {
                 Value::Text(value)
+            }
+            ExpressionKind::Call {
+                function,
+                arguments,
+                keywords,
+            } if let Some((_, value)) = self.wildcard_dictionary_get(
+                function,
+                CallArguments {
+                    scope,
+                    before,
+                    at: expression.at,
+                    positional: arguments,
+                    keywords,
+                },
+                depth,
+            ) =>
+            {
+                value
             }
             ExpressionKind::Call {
                 function,
@@ -5210,6 +5332,19 @@ impl<'a> Graph<'a> {
                         if let Some(callback) = self.returned_local_callable(invocation) {
                             return callback;
                         }
+                        if let Some(result) = self.wildcard_factory_result(
+                            invocation,
+                            CallArguments {
+                                scope,
+                                before,
+                                at: expression.at,
+                                positional: arguments,
+                                keywords,
+                            },
+                            depth + 1,
+                        ) {
+                            return result;
+                        }
                         if !invocation.verified
                             && !invocation.implicit_descriptor_receiver
                             && matches!(invocation.receiver, Receiver::Ordinary)
@@ -5315,6 +5450,14 @@ impl<'a> Graph<'a> {
                         && keywords.is_empty() =>
                 {
                     Value::CommandNamespace(scope)
+                }
+                Value::Provider(name)
+                    if name == "builtins.globals"
+                        && arguments.is_empty()
+                        && keywords.is_empty()
+                        && self.is_wildcard_module(self.scopes[scope].file) =>
+                {
+                    Value::ModuleNamespace(self.scopes[scope].file)
                 }
                 Value::Provider(name)
                     if name == "builtins.vars"
@@ -6772,6 +6915,18 @@ impl<'a> Graph<'a> {
         before: Location,
         as_callee: bool,
     ) {
+        let previous = self.expression_reader.replace(scope);
+        self.walk_expression_with_reader(scope, expr, before, as_callee);
+        self.expression_reader = previous;
+    }
+
+    fn walk_expression_with_reader(
+        &mut self,
+        scope: ScopeId,
+        expr: &Expression,
+        before: Location,
+        as_callee: bool,
+    ) {
         match &expr.kind {
             ExpressionKind::SingleArgumentExpansion {
                 function,
@@ -6894,6 +7049,44 @@ impl<'a> Graph<'a> {
                 arguments,
                 keywords,
             } => {
+                if self.modeled_framework_write(scope, before)
+                    && keywords.is_empty()
+                    && let [
+                        receiver,
+                        Expression {
+                            kind: ExpressionKind::Text(member),
+                            ..
+                        },
+                        _,
+                    ] = arguments.as_slice()
+                    && matches!(self.probe_identity(scope, function, before), Value::Provider(name) if name == "builtins.setattr")
+                    && let Value::Callable(class) = self.probe_identity(scope, receiver, before)
+                    && self.wildcard_static_method(class.target, member).is_some()
+                {
+                    for value in arguments {
+                        self.walk(scope, value, before);
+                    }
+                    return;
+                }
+                if let Some((binding, _)) = self.wildcard_dictionary_get(
+                    function,
+                    CallArguments {
+                        scope,
+                        before,
+                        at: expr.at,
+                        positional: arguments,
+                        keywords,
+                    },
+                    0,
+                ) && let ExpressionKind::Member(receiver, _) = &function.kind
+                {
+                    self.walk(scope, receiver, before);
+                    self.read.insert(binding);
+                    for argument in arguments {
+                        self.walk(scope, argument, before);
+                    }
+                    return;
+                }
                 if self.phase03 && self.walk_weakref_proxy_call(scope, expr, before) {
                     return;
                 }
@@ -7062,6 +7255,9 @@ impl<'a> Graph<'a> {
                 }
                 match callee {
                     Value::Provider(name)
+                        if self.phase03 && name == "builtins.input"
+                            && arguments.is_empty() && keywords.is_empty() => {}
+                    Value::Provider(name)
                         if self.empty_flask_context_pop(&name, arguments, keywords) => {}
                     Value::Provider(name)
                         if self.bounded_time_read(&name, CallArguments {
@@ -7195,6 +7391,10 @@ impl<'a> Graph<'a> {
                                     },
                                     "possible",
                                 );
+                            } else if matches!(value, Value::NullaryConstantFunction)
+                                && arguments.is_empty() && keywords.is_empty()
+                            {
+                                resolved = true;
                             } else {
                                 unresolved = true;
                             }
@@ -7224,7 +7424,7 @@ impl<'a> Graph<'a> {
                     }
                     Value::Provider(name)
                         if matches!(name.as_str(), "builtins.globals" | "builtins.vars")
-                            && matches!(self.identity(scope, expr, before, 0), Value::CommandNamespace(_)) => {}
+                            && matches!(self.identity(scope, expr, before, 0), Value::CommandNamespace(_) | Value::ModuleNamespace(_)) => {}
                     Value::CommandNamespaceGet(_)
                         if !matches!(self.identity(scope, expr, before, 0), Value::Unknown) => {}
                     Value::Provider(name)
@@ -8019,6 +8219,13 @@ impl<'a> Graph<'a> {
                             && let Some(receiver) = arguments.first()
                         {
                             self.record_unmodeled_class_write(scope, receiver, before);
+                            if !self.modeled_framework_write(scope, before)
+                                && matches!(self.probe_identity(scope, receiver, before),
+                                    Value::Module(file) if self.is_wildcard_module(file))
+                            {
+                                self.scope_issue(scope, expr.at, "unresolved_attribute_write",
+                                    "a write to the selected wildcard namespace could not be resolved");
+                            }
                             if self.bounded_declaration_provider_write(scope, receiver, before) {
                                 self.scope_issue(
                                     scope,
@@ -10003,6 +10210,9 @@ impl<'a> Graph<'a> {
                 }
                 StatementKind::Return(value) => {
                     if let Some(value) = value {
+                        if self.walk_deleted_wildcard_method_return(scope, value, at) {
+                            return true;
+                        }
                         self.walk(scope, value, at);
                         let result = self.identity(scope, value, at, 0);
                         if self.phase03 {
@@ -10068,6 +10278,22 @@ impl<'a> Graph<'a> {
                             "comprehensions are outside the compatibility subset",
                         );
                     }
+                }
+                StatementKind::DeferredRecordMutationLoop {
+                    receiver,
+                    mapping,
+                    setter,
+                    ..
+                } => {
+                    for operand in [receiver, mapping, setter] {
+                        self.walk(scope, operand, at);
+                    }
+                    self.scope_issue(
+                        scope,
+                        at,
+                        "unresolved_attribute_write",
+                        "a record mutation loop has no bounded receiver and field set",
+                    );
                 }
                 StatementKind::LiteralReceiverLoop {
                     target,
@@ -12592,6 +12818,30 @@ impl<'a> Graph<'a> {
                     value: Value::Module(file),
                 });
             }
+            if self.files[file].is_package && all.is_none() && self.bounded_wildcard_package(file) {
+                // The selected initializer defines a local API. Wildcard
+                // providers can also import dormant helper functions, whose
+                // presence alone does not establish any call to their bodies.
+                for &target in self.scopes[file]
+                    .names
+                    .values()
+                    .filter_map(|ids| ids.last())
+                {
+                    let symbol = &self.symbols[target];
+                    if !symbol.name.text.starts_with('_')
+                        && matches!(symbol.binding, Binding::Definition(definition, _)
+                            if matches!(definition.kind, DefinitionKind::Function | DefinitionKind::Coroutine)
+                                && closures::passive_definition(definition) && !definition.is_generator)
+                    {
+                        package_surfaces.push(Export {
+                            scope: file,
+                            at: symbol.name.at,
+                            kind: "public_export",
+                            value: Value::Callable(Invocation::ordinary(target)),
+                        });
+                    }
+                }
+            }
             if let Some(all) = all {
                 let value = self.binding(all, END, 0);
                 if let Value::Sequence(export_names) = value {
@@ -13688,6 +13938,7 @@ impl<'a> Graph<'a> {
             self.report_django_middleware_calls(&reach);
             self.report_log_record_calls(&reach);
             self.retain_literal_global_reads(&mut reach);
+            self.retain_wildcard_reads(&mut reach);
             self.check_literal_stdlib_wrapper_calls(&reach);
             self.report_stdlib_logging_calls(&reach);
             self.retain_source_class_fields(&mut reach);
@@ -14356,6 +14607,15 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
                 assigned.insert(target.text.as_str());
                 expressions.extend([registry, call]);
             }
+            StatementKind::DeferredRecordMutationLoop {
+                names,
+                receiver,
+                mapping,
+                setter,
+            } => {
+                assigned.extend(names.iter().map(|name| name.text.as_str()));
+                expressions.extend([receiver, mapping, setter]);
+            }
             StatementKind::ModuleSubclassLoop {
                 target,
                 module,
@@ -14552,6 +14812,7 @@ fn suite_binds_name(body: &[Statement], name: &str) -> bool {
         }
         StatementKind::Assign { names, .. }
         | StatementKind::AssignUnpack { names, .. }
+        | StatementKind::DeferredRecordMutationLoop { names, .. }
         | StatementKind::GuardedLazyUnpack { names, .. } => {
             names.iter().any(|target| target.text == name)
         }

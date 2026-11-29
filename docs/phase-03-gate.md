@@ -217,6 +217,22 @@ gate builds the Skylos accelerator from the pinned Rust lock in an isolated
 environment, checks the installed extension against its wheel, and binds the
 reference wheel and the installed Skarmory wheel to the parity receipt.
 
+### Wildcard provider qualification
+
+The [wildcard provider batch](https://github.com/eddiethedean/skarmory/issues/185)
+replays original Python assertions with their grep settings and generated
+source trees. Its SDK adapter verifies complete coverage and uses native
+binding identity for assertions that capture provider-read evidence. The
+deterministic benchmark cases use the pinned scorer and its original labels
+and budgets.
+
+The native engine ports check the no-star path and the exact provider import
+reachable from each retained caller. Those private assertions test binding
+evidence independently of public scan coverage. Their receipts record native
+issues for cases that supply an unbound receiver or a deferred generator.
+The dynamic `python-exec-namespace` corpus case remains outside release
+credit while its arbitrary-code inputs leave coverage incomplete.
+
 ### Closure safety audit
 
 The release inventory requires all 26 cases in the pinned Skylos 5.7.0

@@ -6,7 +6,9 @@ use serde_json::Value;
 fn scan(files: &[(&str, &str)]) -> (i32, Value) {
     let root = tempfile::tempdir().unwrap();
     for (path, source) in files {
-        fs::write(root.path().join(path), source).unwrap();
+        let path = root.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, source).unwrap();
     }
     let output = Command::new(env!("CARGO_BIN_EXE_skarmory"))
         .current_dir(root.path())
@@ -144,4 +146,72 @@ fn flat_wildcards_require_a_project_import_provider() {
     assert_eq!(code, 0, "{report}");
     assert_eq!(report["coverage"]["status"], "complete", "{report}");
     assert!(findings(&report, "unused_variables").is_empty(), "{report}");
+}
+
+#[test]
+fn wildcard_reads_follow_a_guarded_relative_reexport_to_the_original_import() {
+    let (code, report) = scan(&[
+        ("config.py", "VALUE = 1\n"),
+        ("unrelated.py", "import config\n"),
+        ("package/__init__.py", ""),
+        ("package/leaf.py", "import config\n"),
+        (
+            "package/provider.py",
+            "ACTIVE = True\nif ACTIVE:\n    from .leaf import *\nelse:\n    from .missing import *\n",
+        ),
+        (
+            "package/consumer.py",
+            "from .provider import *\ndef run():\n    return config.VALUE\n",
+        ),
+        ("app.py", "from package.consumer import run\nprint(run())\n"),
+    ]);
+    assert_eq!(code, 0, "{report}");
+    let imports = report["unused_imports"].as_array().unwrap();
+    assert_eq!(imports.len(), 1, "{report}");
+    assert_eq!(imports[0]["file"], "unrelated.py", "{report}");
+    let symbols = report["dead_code_evidence"]["symbols"].as_array().unwrap();
+    assert!(
+        symbols.iter().any(|row| {
+            row["qualified_name"] == "package.leaf.config"
+                && row["file"] == "package/leaf.py"
+                && row["line"] == 1
+                && row["evidence"].as_array().unwrap().iter().any(|event| {
+                    event["kind"] == "wildcard_binding_read" && event["certainty"] == "possible"
+                })
+        }),
+        "{report}"
+    );
+}
+
+#[test]
+fn wildcard_reads_keep_unresolved_provider_exports_incomplete() {
+    for provider in [
+        "import config\n__all__ = input()\n",
+        "import config\nif input():\n    __all__ = ['config']\n",
+        "import config\nfrom consumer import *\n",
+    ] {
+        assert_incomplete(
+            &[
+                ("config.py", "VALUE = 1\n"),
+                ("provider.py", provider),
+                (
+                    "consumer.py",
+                    "from provider import *\nprint(config.VALUE)\n",
+                ),
+            ],
+            "unsupported_construct",
+            "consumer.py",
+        );
+    }
+    assert_incomplete(
+        &[
+            ("provider.py", "VALUE = 1\n"),
+            (
+                "consumer.py",
+                "import provider\nsetattr(provider, '__all__', ())\nfrom provider import *\n",
+            ),
+        ],
+        "unresolved_attribute_write",
+        "consumer.py",
+    );
 }

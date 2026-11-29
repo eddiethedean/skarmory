@@ -81,6 +81,12 @@ from phase03_qualification_controls import (
     verify_reference_accelerator,
 )
 from phase03_qualification_sdk import SDK_SOURCE_ADMISSION, patch_sdk_analysis, qualification_report, validate_sdk_scope
+from phase03_wildcards import (
+    FROZEN_CAPTURE as WILDCARD_CAPTURE,
+    FROZEN_OPTIONS as WILDCARD_OPTIONS,
+    SDK_PROOF as WILDCARD_PROOF,
+    SOURCE as WILDCARD_SOURCE,
+)
 
 PORT = "tests/conformance/run_phase03_seed.py"
 WORKER_TIMEOUT_SECONDS = 180
@@ -344,6 +350,10 @@ def port_cases(args):
             raise ValueError(f"{key}: package-identity control requires the native CLI")
         if SDK_SOURCE_ADMISSION in prerequisites:
             validate_sdk_scope(case)
+        if (WILDCARD_PROOF in prerequisites) != (case.get("source") == WILDCARD_SOURCE and layer == "sdk"):
+            raise ValueError(f"{key}: unexpected wildcard SDK proof")
+        if WILDCARD_PROOF in prerequisites and not {WILDCARD_OPTIONS, SDK_SOURCE_ADMISSION} <= prerequisites:
+            raise ValueError(f"{key}: wildcard replay requires the pinned options and exact source scope")
         if (SDK_CLI_PARITY in case["prerequisites"]) != (key == SDK_CLI_PARITY_CASE):
             raise ValueError("missing native CLI adapter for a mapped SDK parity case")
         runtime_proof = provider_prerequisite(key)
@@ -936,6 +946,10 @@ def pytest_worker(args):
                 if SDK_SOURCE_ADMISSION in case["prerequisites"]:
                     projected = qualification_report(case, path, options, report, scan)
                     qualification.add(SDK_SOURCE_ADMISSION)
+                    if case["source"] == WILDCARD_SOURCE:
+                        qualification.update((WILDCARD_OPTIONS, WILDCARD_PROOF))
+                        if WILDCARD_CAPTURE in case["prerequisites"]:
+                            qualification.add(WILDCARD_CAPTURE)
                     return projected
                 if "native-framework-evidence" in case["prerequisites"]:
                     self.framework_evidence.add(key)

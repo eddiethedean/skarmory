@@ -203,6 +203,12 @@ pub enum StatementKind {
         registry: Expression,
         call: Expression,
     },
+    DeferredRecordMutationLoop {
+        names: Vec<Name>,
+        receiver: Expression,
+        mapping: Expression,
+        setter: Expression,
+    },
     ModuleSubclassLoop {
         target: Name,
         module: Expression,
@@ -2157,6 +2163,22 @@ impl Lowering<'_> {
                         call: body.expression(call, next)?,
                     }
                 }
+                Stmt::For(node)
+                    if self.4
+                        && matches!(self.1, SyntaxScope::Function | SyntaxScope::AsyncFunction)
+                        && let Some((targets, receiver, mapping, setter)) =
+                            record_mutation_loop(node) =>
+                {
+                    StatementKind::DeferredRecordMutationLoop {
+                        names: targets
+                            .iter()
+                            .map(|target| self.target(target))
+                            .collect::<Result<_, _>>()?,
+                        receiver: expression(receiver)?,
+                        mapping: expression(mapping)?,
+                        setter: expression(setter)?,
+                    }
+                }
                 Stmt::For(node) => {
                     let Some((last, registration)) = literal_route_loop(node) else {
                         return Err(self
@@ -2915,6 +2937,49 @@ fn module_subclass_loop(node: &ruff_python_ast::StmtFor) -> Option<ModuleSubclas
             base,
             result: &append_method.value,
         })
+}
+
+fn record_mutation_loop(node: &ruff_python_ast::StmtFor) -> Option<(&[Expr], &Expr, &Expr, &Expr)> {
+    let Expr::Tuple(targets) = node.target.as_ref() else {
+        return None;
+    };
+    let [Expr::Name(name), Expr::Name(value)] = targets.elts.as_slice() else {
+        return None;
+    };
+    let Expr::Call(iteration) = node.iter.as_ref() else {
+        return None;
+    };
+    let Expr::Attribute(items) = iteration.func.as_ref() else {
+        return None;
+    };
+    let [Stmt::Expr(statement)] = node.body.as_ref() else {
+        return None;
+    };
+    let Expr::Call(write) = statement.value.as_ref() else {
+        return None;
+    };
+    let [receiver @ Expr::Name(_), Expr::Name(key), Expr::Name(item)] =
+        write.arguments.args.as_ref()
+    else {
+        return None;
+    };
+    (!node.is_async
+        && node.orelse.is_empty()
+        && items.attr.as_str() == "items"
+        && matches!(items.value.as_ref(), Expr::Name(_))
+        && iteration.arguments.args.is_empty()
+        && iteration.arguments.keywords.is_empty()
+        && write.arguments.keywords.is_empty()
+        && matches!(write.func.as_ref(), Expr::Name(setter) if setter.id.as_str() == "setattr")
+        && key.id == name.id
+        && item.id == value.id
+        && key.id != item.id)
+        .then_some((
+            targets.elts.as_slice(),
+            receiver,
+            items.value.as_ref(),
+            write.func.as_ref(),
+        ))
 }
 
 fn literal_route_loop(node: &ruff_python_ast::StmtFor) -> Option<(&Expr, &Expr)> {

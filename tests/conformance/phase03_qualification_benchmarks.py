@@ -13,10 +13,11 @@ CORPUS_CASES = frozenset(
     f"{CORPUS_SOURCE}::{name}"
     for name in ("python-public-api-exports", "python-pyproject-entrypoint", "python-type-checking-imports")
 )
+_DEFAULT_CONFIDENCE_CASES = {"python-module-variable-same-name", "wildcard-provider-binding"}
 BENCHMARK_CASES = frozenset(
     f"{BENCHMARK_SOURCE}::{name}"
     for name in ("annotation-metadata-import-scope", "celery-task-entrypoints", "fastapi-route-used",
-                 "package-entrypoints")
+                 "package-entrypoints", *_DEFAULT_CONFIDENCE_CASES)
 )
 MANIFEST_CASES = CORPUS_CASES | BENCHMARK_CASES
 
@@ -180,6 +181,9 @@ def run_manifest_cases(args, cases, scan_candidate):
         manifest = args.upstream / source
         module = corpus_ci if case_id in CORPUS_CASES else dead_code
         corpus = module is corpus_ci
+        expected_options = CORPUS_OPTIONS if corpus else BENCHMARK_OPTIONS
+        if name in _DEFAULT_CONFIDENCE_CASES:
+            expected_options = {**expected_options, "conf": 60}
         [original] = [entry for entry in module.load_manifest(manifest)["cases"] if entry["id"] == name]
         expected_files, fixture_hashes = _fixture_tree(args.upstream, manifest, original, case["fixtures"])
         paths = tuple(sorted(path for path in expected_files if path.endswith(".py")))
@@ -197,7 +201,7 @@ def run_manifest_cases(args, cases, scan_candidate):
             calls += 1
             if _fixture_files(Path(path)) != expected_files:
                 raise ValueError("staged benchmark files differ from the pinned fixture tree")
-            native_options = _sdk_options(options, CORPUS_OPTIONS if corpus else BENCHMARK_OPTIONS)
+            native_options = _sdk_options(options, expected_options)
             if args.mode == "candidate":
                 raw = scan_candidate(args.sdk_python, path, native_options)
                 _verify_native_scan(json.loads(raw), paths, native_options)
@@ -231,7 +235,7 @@ def run_manifest_cases(args, cases, scan_candidate):
         checks = {
             "installed-sdk": args.mode == "candidate",
             "tracked fixture tree available": calls == 1,
-            "confidence=0": calls == 1,
+            f"confidence={expected_options['conf']}": calls == 1,
             "grep-verification": calls == 1,
             "present and absent corpus categories, exact location ranges for object labels": corpus and passed,
             "simple kind/file/symbol match, strict_labels=false, original max_seconds when specified": (

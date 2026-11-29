@@ -1020,6 +1020,36 @@ impl<'a> Graph<'a> {
                     self.index_command_global(file, at, name, value, conditional);
                 }
                 StatementKind::WriteModuleEntry {
+                    mapping,
+                    module: name,
+                    value: Some(value),
+                } if !name.starts_with("__")
+                    && let Value::ModuleNamespace(owner) =
+                        self.probe_identity(file, mapping, at)
+                    && self
+                        .local(owner, name, if owner == file { at } else { END })
+                        .is_some() =>
+                {
+                    let value = self.probe_identity(file, value, at);
+                    if owner == file {
+                        self.index_module_global_value(file, at, name, value, conditional);
+                    } else {
+                        let value = if conditional || value.contains_unknown() {
+                            MemberWriteValue::Ambiguous
+                        } else {
+                            self.mutations.modeled.insert((file, position(at)));
+                            MemberWriteValue::Replacement(value)
+                        };
+                        self.mutations
+                            .members
+                            .entry(ReceiverKey::Module(self.files[owner].module.clone()))
+                            .or_default()
+                            .entry(name.clone())
+                            .or_default()
+                            .push(Write { file, at, value });
+                    }
+                }
+                StatementKind::WriteModuleEntry {
                     mapping:
                         Expression {
                             kind: ExpressionKind::Member(class, table),
@@ -1094,6 +1124,8 @@ impl<'a> Graph<'a> {
                         }
                     }
                 }
+                StatementKind::Evaluate(expression)
+                    if !conditional && self.index_wildcard_patch_call(file, at, expression) => {}
                 StatementKind::Evaluate(expression)
                     if track_framework_escapes
                         && (self.index_flask_login_mock_start(
@@ -1413,6 +1445,10 @@ impl<'a> Graph<'a> {
         let Some(receiver) = self.mutation_receiver(&receiver) else {
             return;
         };
+        let wildcard_static = match &receiver {
+            ReceiverKey::Class(class) => self.wildcard_static_method(*class, member).is_some(),
+            _ => false,
+        };
         let changes_lazy_lookup = matches!(&receiver, ReceiverKey::Module(module)
             if tracked_provider_member(module, member)
                 || matches!(member, "__getattr__" | "_LAZY")
@@ -1495,13 +1531,16 @@ impl<'a> Graph<'a> {
         {
             MemberWriteValue::Ambiguous
         } else if let Some(value) = value {
-            let value = if matches!(value.kind, ExpressionKind::IdentityLambda)
+            let value = if wildcard_static && wildcard_literal_lambda(value) {
+                Value::NullaryConstantFunction
+            } else if matches!(value.kind, ExpressionKind::IdentityLambda)
                 && matches!(
                     receiver,
                     ReceiverKey::FlaskApplication(_)
                         | ReceiverKey::FlaskLoginManager(_)
                         | ReceiverKey::Fastapi(_)
-                ) {
+                )
+            {
                 // A direct write to an instance stores the function without
                 // descriptor binding to the instance on later reads.
                 Value::IdentityFunction
@@ -1532,6 +1571,85 @@ impl<'a> Graph<'a> {
             .entry(member.into())
             .or_default()
             .push(Write { file, at, value });
+    }
+
+    fn index_wildcard_patch_call(
+        &mut self,
+        file: ScopeId,
+        at: Location,
+        expression: &Expression,
+    ) -> bool {
+        if self.wildcard_modules.is_none_or(BTreeSet::is_empty) {
+            return false;
+        }
+        let ExpressionKind::Call {
+            function,
+            arguments,
+            keywords,
+        } = &expression.kind
+        else {
+            return false;
+        };
+        if !arguments.is_empty()
+            || !keywords.is_empty()
+            || !matches!(function.kind, ExpressionKind::Name(_))
+        {
+            return false;
+        }
+        let Value::Callable(invocation) = self.probe_identity(file, function, at) else {
+            return false;
+        };
+        let symbol = &self.symbols[invocation.target];
+        let Binding::Definition(definition, scope) = symbol.binding else {
+            return false;
+        };
+        if symbol.scope != file
+            || !field_dispatch::plain_method(definition, 0)
+            || !self.source_provider_definition_precedes(invocation.target, (file, at))
+        {
+            return false;
+        }
+        let Some((
+            Statement {
+                at: write_at,
+                kind:
+                    StatementKind::WriteAttribute {
+                        receiver,
+                        member,
+                        value: Some(value),
+                    },
+            },
+            imports,
+        )) = body_without_docstring(definition).split_last()
+        else {
+            return false;
+        };
+        if !imports
+            .iter()
+            .all(|statement| matches!(statement.kind, StatementKind::Import(_)))
+            || !wildcard_literal_lambda(value)
+        {
+            return false;
+        }
+        let Value::Callable(class) = self.probe_identity(scope, receiver, *write_at) else {
+            return false;
+        };
+        if self.wildcard_static_method(class.target, member).is_none() {
+            return false;
+        }
+        self.mutations.modeled.insert((scope, position(*write_at)));
+        self.mutations
+            .members
+            .entry(ReceiverKey::Class(class.target))
+            .or_default()
+            .entry(member.clone())
+            .or_default()
+            .push(Write {
+                file,
+                at,
+                value: MemberWriteValue::Replacement(Value::NullaryConstantFunction),
+            });
+        true
     }
 
     fn index_flask_login_code(
@@ -2618,6 +2736,9 @@ impl<'a> Graph<'a> {
     fn modeled_mutation_member(&mut self, receiver: &ReceiverKey, member: &str) -> bool {
         match receiver {
             ReceiverKey::Class(class) => {
+                if self.wildcard_static_method(*class, member).is_some() {
+                    return true;
+                }
                 if self.fastapi_direct_subclass_scope(*class, 0).is_some() {
                     return fastapi::is_supported_app_method(member)
                         || matches!(
@@ -2690,6 +2811,12 @@ impl<'a> Graph<'a> {
             }
             ReceiverKey::Module(module) => {
                 if let Some(&file) = self.modules.get(module.as_str()) {
+                    if self.is_wildcard_module(file)
+                        && !member.starts_with("__")
+                        && self.local(file, member, END).is_some()
+                    {
+                        return true;
+                    }
                     return self
                         .local(file, member, END)
                         .and_then(|binding| self.probe_callable_binding(binding))
@@ -2882,6 +3009,15 @@ impl<'a> Graph<'a> {
         self.source_receiver_may_change(SourceReceiver::Class(class), access, None)
     }
 
+    pub(super) fn source_class_member_may_change(
+        &self,
+        class: SymbolId,
+        member: &str,
+        access: (ScopeId, Location),
+    ) -> bool {
+        self.source_receiver_may_change(SourceReceiver::Class(class), access, Some(member))
+    }
+
     pub(super) fn source_class_lineage_may_change(
         &mut self,
         class: SymbolId,
@@ -2988,6 +3124,35 @@ impl<'a> Graph<'a> {
         self.member_write(&ReceiverKey::Class(class), name, access)
     }
 
+    pub(super) fn wildcard_static_replacements(
+        &self,
+        class: SymbolId,
+        member: &str,
+    ) -> Option<Vec<Value>> {
+        let receiver = ReceiverKey::Class(class);
+        if self
+            .mutations
+            .deferred_member_writes
+            .get(&receiver)
+            .is_some_and(|names| names.contains(member))
+        {
+            return None;
+        }
+        let writes = self.mutations.members.get(&receiver)?.get(member)?;
+        if writes.len() >= MAX_BINDING_CHAIN {
+            return None;
+        }
+        writes
+            .iter()
+            .map(|write| match &write.value {
+                MemberWriteValue::Replacement(value @ Value::NullaryConstantFunction) => {
+                    Some(value.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     pub(super) fn module_member_write(
         &self,
         module: &str,
@@ -2995,6 +3160,39 @@ impl<'a> Graph<'a> {
         access: (ScopeId, Location),
     ) -> Option<MemberWriteValue> {
         self.member_write(&ReceiverKey::Module(module.into()), name, access)
+    }
+
+    pub(super) fn wildcard_scalar_writes(&self, module: &str, name: &str) -> Option<Vec<Value>> {
+        let file = *self.modules.get(module)?;
+        if !self.is_wildcard_module(file)
+            || name.starts_with("__")
+            || self.local(file, name, END).is_none()
+            || self.mutations.modules.contains_key(module)
+        {
+            return None;
+        }
+        let receiver = ReceiverKey::Module(module.into());
+        if self
+            .mutations
+            .deferred_member_writes
+            .get(&receiver)
+            .is_some_and(|names| names.contains(name))
+        {
+            return None;
+        }
+        let writes = self.mutations.members.get(&receiver)?.get(name)?;
+        if writes.len() >= MAX_BINDING_CHAIN {
+            return None;
+        }
+        writes
+            .iter()
+            .map(|write| match &write.value {
+                MemberWriteValue::Replacement(value) if is_wildcard_scalar(value) => {
+                    Some(value.clone())
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     pub(super) fn typer_callback_member(&self, site: Object, access: (ScopeId, Location)) -> Value {
@@ -3303,6 +3501,19 @@ impl<'a> Graph<'a> {
 
 fn is_truth_hook(member: &str) -> bool {
     matches!(member, "__bool__" | "__len__")
+}
+
+fn wildcard_literal_lambda(expr: &Expression) -> bool {
+    matches!(expr.kind, ExpressionKind::NullaryConstantLambda)
+        || matches!(&expr.kind, ExpressionKind::DeferredLambda(body)
+            if matches!(body.kind, ExpressionKind::Scalar(_) | ExpressionKind::Text(_) | ExpressionKind::Bool(_)))
+}
+
+pub(super) fn is_wildcard_scalar(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Bool(_) | Value::Integer(_) | Value::Text(_) | Value::None | Value::Scalar
+    )
 }
 
 fn mock_start(expression: &Expression) -> Option<(&Expression, &[Expression])> {

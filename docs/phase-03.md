@@ -153,6 +153,21 @@ statement at its original location. A decorated definition uses the line of
 its `def`, `async def`, or `class` header, where an inline Skylos ignore also
 applies. The check respects configured rule ignores.
 
+### Project wildcard imports
+
+The Python resolver follows selected source providers through direct,
+relative, and chained imports. It expands a proven public namespace or
+literal `__all__` and selects supported static guards in execution order.
+Reads from reachable consumers can retain the exact original import through a
+chain of re-exports. The report records that evidence as
+`wildcard_binding_read`. Closed package initializers can expose their own
+public functions, with each function's calls analyzed independently.
+
+Ambiguous source identity, cyclic provider initialization, opaque exports, and
+unresolved writes keep coverage incomplete. Dynamic execution of arbitrary
+input through `exec` or `eval` remains unscored in the
+`python-exec-namespace` corpus case.
+
 ### Unused Python dependencies
 
 Enable Python `SKY-U005` with `skarmory --profile skylos-0.3 --quality .`,

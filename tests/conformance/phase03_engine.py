@@ -15,6 +15,8 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from phase03_wildcards import SOURCE as WILDCARD_SOURCE
+
 SOURCE = "test/test_cleanup_execution.py"
 CASE = f"{SOURCE}::test_source_removed_after_rescan_preserves_the_incomplete_receipt"
 ASSERTIONS = [f"{SOURCE}:{line}" for line in range(387, 392)]
@@ -159,9 +161,33 @@ ENTRYPOINT_FUNCTION = "test_configured_class_entrypoint_matches_path_and_base"
 ENTRYPOINT_CASE = f"{ENTRYPOINT_SOURCE}::{ENTRYPOINT_SUITE}::{ENTRYPOINT_FUNCTION}"
 ENTRYPOINT_TEST = "phase02::analysis::tests::pinned_configured_class_entrypoint"
 ENTRYPOINT_ASSERTIONS = [f"{ENTRYPOINT_SOURCE}:{line}" for line in (3553, 3554, 3555)]
+WILDCARD_NO_STAR = "test_no_star_project_does_not_construct_a_wildcard_index"
+WILDCARD_INDEX_CASE = f"{WILDCARD_SOURCE}::{WILDCARD_NO_STAR}"
+WILDCARD_INDEX_TEST = "phase02::wildcards::tests::pinned_no_star_elides_index"
+WILDCARD_INDEX_ASSERTIONS = [f"{WILDCARD_SOURCE}:35"]
+WILDCARD_INDEX_PREREQUISITES = ["native-wildcard-index-admission"]
+WILDCARD_FACTORY_FUNCTION = "test_unindexed_static_factory_follows_exact_retained_caller"
+WILDCARD_FACTORY_TEST = "phase02::wildcards::tests::pinned_retained_caller_proves_provider_binding"
+WILDCARD_FACTORY_ASSERTIONS = [f"{WILDCARD_SOURCE}:91"]
+WILDCARD_FACTORY_PREREQUISITES = ["native-wildcard-retained-caller"]
+_WILDCARD_FACTORY_PARAMETERS = (
+    ("return Factory.create_store()", "", False, True),
+    ("return Factory.create_store()", "", True, False),
+    ("if False:\n        return Factory.create_store()", "", False, False),
+    ("return None\n    Factory.create_store()", "", False, False),
+    ("return Factory.create_store()", "Factory", False, False),
+    ("Factory=other\n    return Factory.create_store()", "", False, False),
+    ("return False and Factory.create_store()", "", False, False),
+    ("return (Factory.create_store() for _ in [])", "", False, False),
+)
+WILDCARD_FACTORY_CASES = {
+    f"{WILDCARD_SOURCE}::{WILDCARD_FACTORY_FUNCTION}["
+    f"{body.encode('unicode_escape').decode('ascii')}-{arguments}-{dead}-{live}]": (body, arguments, dead, live)
+    for body, arguments, dead, live in _WILDCARD_FACTORY_PARAMETERS
+}
 TRACED_ENGINE_CASES = {
     *INCLUDE_CASES, *TRUTH_CASES, *EXTERNAL_CASES, *LAZY_CASES, *DEPRECATION_CASES,
-    BUDGET_CASE, CLICK_CASE, ENTRYPOINT_CASE,
+    BUDGET_CASE, CLICK_CASE, ENTRYPOINT_CASE, WILDCARD_INDEX_CASE, *WILDCARD_FACTORY_CASES,
 }
 ENGINE_CASES = {CASE, IMPORT_ROOT_CASE, *TRACED_ENGINE_CASES, *EXCEPTION_CONTROLS}
 ROOT = Path(__file__).resolve().parents[2]
@@ -851,6 +877,120 @@ def replay_configured_entrypoint(source, fixture, argv, env, trace):
     return outcome, fixtures, {"entrypoint_suppression": suppression, "assertion_error": failure}
 
 
+def replay_wildcard_index(source, fixture, argv, env, trace):
+    import pytest
+    from skylos.deadcode import wildcard_provider_imports
+
+    outcome = None
+
+    def native_reads(definitions, report):
+        nonlocal outcome
+        if outcome is not None or definitions or not report.complete:
+            raise ValueError("The pinned wildcard fixture changed its index admission contract")
+        parsed = report.index.modules
+        if set(parsed) != {Path("loads.py")}:
+            raise ValueError("The pinned no-star index fixture changed its module")
+        (fixture / "loads.py").write_text(ast.unparse(parsed[Path("loads.py")].tree) + "\n", encoding="utf-8")
+        (fixture / "provider.py").write_text("VALUE = 1\n", encoding="utf-8")
+        outcome = subprocess.run(
+            argv, env={**env, "SKARMORY_PHASE03_WILDCARD_FIXTURE": str(fixture)},
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        if not passed_exact_test(outcome, WILDCARD_INDEX_TEST):
+            raise ValueError("The native wildcard index admission test failed")
+        return set()
+
+    previous_trace = sys.gettrace()
+    failure = None
+    try:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            monkeypatch.setattr(wildcard_provider_imports, "wildcard_provider_import_reads", native_reads)
+            sys.settrace(trace)
+            source[WILDCARD_NO_STAR](monkeypatch)
+    except (AssertionError, ValueError, OSError) as error:
+        failure = str(error)
+    finally:
+        sys.settrace(previous_trace)
+    if outcome is None:
+        raise ValueError(f"The pinned wildcard fixture did not call the native port: {failure}")
+    hashes = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(fixture.iterdir())}
+    return outcome, hashes, {"assertion_error": failure}
+
+
+def replay_wildcard_factory(key, source, fixture, argv, env, trace):
+    from skylos.deadcode import wildcard_provider_imports
+
+    original = source[WILDCARD_FACTORY_FUNCTION]
+    [parameters] = original.pytestmark
+    if parameters.name != "parametrize" or tuple(parameters.args[1]) != _WILDCARD_FACTORY_PARAMETERS:
+        raise ValueError("The frozen wildcard caller variants changed")
+    body, arguments, dead, live = WILDCARD_FACTORY_CASES[key]
+    outcome = None
+    proof = None
+    hashes = {}
+
+    def native_reads(definitions, report):
+        nonlocal outcome, proof
+        if outcome is not None or not report.complete or set(definitions) != {
+            "provider.config", "consumer.Factory.create_store",
+        }:
+            raise ValueError("The pinned factory fixture changed its binding contract")
+        caller = sys._getframe(1).f_locals
+        modules = report.index.modules
+        if set(modules) != {Path("consumer.py"), Path("provider.py")} or (
+            ast.dump(ast.parse(caller["source"])) != ast.dump(modules[Path("consumer.py")].tree)
+        ):
+            raise ValueError("The pinned factory fixture changed its original consumer source")
+        provider = definitions["provider.config"]
+        if (provider.filename, provider.line, provider.type) != (Path("provider.py"), 1, "import"):
+            raise ValueError("The pinned factory fixture changed the expected provider import")
+        retained = report.proven_reachable_keys == {"consumer.run"} and not report.unreachable_keys
+        if retained == dead:
+            raise ValueError("The pinned factory fixture changed its caller reachability")
+        files = {
+            "provider.py": ast.unparse(modules[Path("provider.py")].tree) + "\n",
+            "consumer.py": caller["source"],
+            "config.py": "VALUE = 'json'\n",
+            "app.py": ("from consumer import run\nrun(" + ("0" if arguments else "") + ")\n") if retained else "",
+        }
+        for name, text in files.items():
+            content = text.encode("utf-8")
+            (fixture / name).write_bytes(content)
+            hashes[name] = hashlib.sha256(content).hexdigest()
+        outcome = subprocess.run(
+            argv, env={**env, "SKARMORY_PHASE03_WILDCARD_FIXTURE": str(fixture)},
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        if not passed_exact_test(outcome, WILDCARD_FACTORY_TEST):
+            raise ValueError("The native wildcard caller test failed")
+        proof = json.loads((fixture / "native-wildcard.json").read_text(encoding="utf-8"))
+        if proof["caller_reached"] is not retained:
+            raise ValueError("The native caller reachability differs from the frozen index")
+        issues = proof["issues"]
+        permitted_issue = None
+        if arguments or body.startswith("Factory=other"):
+            permitted_issue = "unresolved_call"
+        elif body == "return (Factory.create_store() for _ in [])":
+            permitted_issue = "unresolved_generator_execution"
+        if any(row["kind"] != permitted_issue or row["path"] != "consumer.py" for row in issues):
+            raise ValueError(f"The native caller fixture has unexpected analysis issues: {issues}")
+        return {row[0] for row in proof["provider_reads"]}
+
+    previous_trace = sys.gettrace()
+    failure = None
+    try:
+        with patch.object(wildcard_provider_imports, "wildcard_provider_import_reads", native_reads):
+            sys.settrace(trace)
+            original(body, arguments, dead, live)
+    except (AssertionError, ValueError, OSError) as error:
+        failure = str(error)
+    finally:
+        sys.settrace(previous_trace)
+    if outcome is None:
+        raise ValueError(f"The pinned factory fixture did not call the native port: {failure}")
+    return outcome, hashes, {"assertion_error": failure, "wildcard_binding": proof}
+
+
 def engine_case(args, key, case, env, trace=None):
     if key == IMPORT_ROOT_CASE:
         source_file = IMPORT_ROOT_SOURCE
@@ -892,6 +1032,14 @@ def engine_case(args, key, case, env, trace=None):
         source_file, assertions, prerequisites, test = (
             ENTRYPOINT_SOURCE, ENTRYPOINT_ASSERTIONS, [], ENTRYPOINT_TEST,
         )
+    elif key == WILDCARD_INDEX_CASE:
+        source_file, assertions, prerequisites, test = (
+            WILDCARD_SOURCE, WILDCARD_INDEX_ASSERTIONS, WILDCARD_INDEX_PREREQUISITES, WILDCARD_INDEX_TEST,
+        )
+    elif key in WILDCARD_FACTORY_CASES:
+        source_file, assertions, prerequisites, test = (
+            WILDCARD_SOURCE, WILDCARD_FACTORY_ASSERTIONS, WILDCARD_FACTORY_PREREQUISITES, WILDCARD_FACTORY_TEST,
+        )
     elif key in EXCEPTION_CONTROLS:
         source_file, _, test, assertions, prerequisites = EXCEPTION_CONTROLS[key]
     else:
@@ -926,6 +1074,10 @@ def engine_case(args, key, case, env, trace=None):
             outcome, fixtures, details = replay_deprecation_facts(key, source, fixture, argv, env, trace)
         elif key == ENTRYPOINT_CASE:
             outcome, fixtures, details = replay_configured_entrypoint(source, fixture, argv, env, trace)
+        elif key == WILDCARD_INDEX_CASE:
+            outcome, fixtures, details = replay_wildcard_index(source, fixture, argv, env, trace)
+        elif key in WILDCARD_FACTORY_CASES:
+            outcome, fixtures, details = replay_wildcard_factory(key, source, fixture, argv, env, trace)
         elif key in EXCEPTION_CONTROLS:
             outcome, fixtures, details = replay_exception_control(
                 key, source, fixture, argv, env, "reviewed_replacement" in case,

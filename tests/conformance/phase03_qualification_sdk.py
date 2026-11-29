@@ -10,6 +10,8 @@ from tempfile import TemporaryDirectory
 import tomllib
 from types import SimpleNamespace
 
+from phase03_wildcards import SOURCE as WILDCARD_SOURCE, patch_wildcard_capture, wildcard_report
+
 SDK_SOURCE_ADMISSION = "installed-sdk-qualification-source-admission"
 _RUST_SOURCE = "test/test_dead_code_confidence.py"
 _RUST_TEST = "test_rust_dead_code_is_experimental_and_hidden_by_default"
@@ -92,8 +94,13 @@ def patch_sdk_analysis(patch, item, analyze):
     original_class = reference.Skylos
     public_signature = inspect.signature(original)
     method_signature = inspect.signature(original_class.analyze)
+    wildcard = item.nodeid.startswith(f"{WILDCARD_SOURCE}::")
+    if wildcard:
+        patch_wildcard_capture(patch)
 
     def analyze_function(*args, **kwargs):
+        if wildcard and public_signature.bind(*args, **kwargs).arguments.get("enable_dependency_hallucinations") is not False:
+            raise ValueError("The pinned wildcard case must explicitly disable dependency hallucinations")
         path, options = _candidate_inputs(public_signature, *args, **kwargs)
         return analyze(path, **options)
 
@@ -200,6 +207,13 @@ def qualification_report(case, path, options, report, scan=None):
         raise ValueError("The mixed fixture must keep Rust controls on disk and scan only app.py")
     if key == _IGNORE_CASE:
         _verify_rule_scope(target, options, report, scan)
+    if case["source"] == WILDCARD_SOURCE:
+        capture = key.partition("::")[2].split("[", 1)[0] in {
+            "test_known_provider_namespace_mutation_adds_no_credit",
+            "test_replaced_static_factory_body_adds_no_wildcard_credit",
+            "test_wildcard_binding_order_and_mutations",
+        }
+        report = wildcard_report(target, options, report, scan, _exact_coverage, capture=capture)
     if key.startswith(_PRAGMA_CASE) and not any(
         row["full_name"] == "app.Active.unused_method" and row["reason"] == "inline ignore comment"
         for row in report["suppressed"]
