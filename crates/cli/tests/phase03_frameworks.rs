@@ -16064,3 +16064,274 @@ fn module_binding_timing_rejects_a_deferred_external_write() {
         assert_eq!(cached, report);
     }
 }
+
+#[test]
+fn callback_metadata_initializer_dispatches_the_inherited_store_hook() {
+    let project = tempfile::tempdir().unwrap();
+    let path = project.path().join("app.py");
+    let source = r#"def setter_sink():
+    print("setter reached")
+
+class Record:
+    def __init__(self):
+        selected = getattr(self, "render_summary")
+        self.caption = selected.__doc__
+
+class Entry(Record):
+    render_summary = staticmethod(lambda: None)
+    def __setattr__(self, name, value):
+        setter_sink()
+
+Entry()
+"#;
+    fs::write(&path, source).unwrap();
+    let report = scan(project.path());
+    assert_eq!(
+        evidence_certainties(&report, "app.Entry.__setattr__", "attribute_store_hook"),
+        ["certain"]
+    );
+    assert!(!findings(&report, "unused_functions").contains(&"app.setter_sink"));
+
+    fs::write(
+        &path,
+        source
+            .replace("selected = getattr", "self = getattr")
+            .replace("selected.__doc__", "self.__doc__"),
+    )
+    .unwrap();
+    let report = scan_with_exit(project.path(), None, None, 2);
+    assert!(
+        evidence_certainties(&report, "app.Entry.__setattr__", "attribute_store_hook").is_empty()
+    );
+}
+
+#[test]
+fn twisted_sites_use_ordered_resource_registrations_by_decoded_path() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::write(
+        project.path().join("app.py"),
+        r#"from twisted.web.resource import Resource
+from twisted.web.server import Site
+
+class Obsolete(Resource):
+    def render_GET(self, request):
+        return b"obsolete"
+
+class Selected(Resource):
+    def render_GET(self, request):
+        return b"selected"
+
+class Separate(Resource):
+    def render_GET(self, request):
+        return b"separate"
+
+class Dormant(Resource):
+    def render_GET(self, request):
+        return b"dormant"
+
+root = Resource()
+root.putChild(b"p\x61ge", Obsolete())
+
+def mount():
+    root.putChild(b"pa" b"ge", Selected())
+    root.putChild(b"other", Separate())
+
+def dormant():
+    root.putChild(b"page", Dormant())
+
+mount()
+server = Site(root)
+"#,
+    )
+    .unwrap();
+    let report = scan(project.path());
+    assert_eq!(
+        findings(&report, "unused_functions"),
+        ["app.Obsolete.render_GET", "app.dormant"]
+    );
+    assert!(findings(&report, "unused_classes").contains(&"app.Dormant"));
+    assert!(
+        evidence_certainties(&report, "app.Dormant.render_GET", "twisted_http_dispatch").is_empty()
+    );
+    for name in ["app.Selected.render_GET", "app.Separate.render_GET"] {
+        assert_eq!(
+            evidence_certainties(&report, name, "twisted_http_dispatch"),
+            ["possible"]
+        );
+    }
+    for _ in 0..2 {
+        let mut cached = scan_with_settings(project.path(), None, Some(cache.path()));
+        cached.as_object_mut().unwrap().remove("cache");
+        assert_eq!(cached, report);
+    }
+}
+
+#[test]
+fn asyncio_task_callbacks_need_a_loop_turn_after_attachment() {
+    let project = tempfile::tempdir().unwrap();
+    let path = project.path().join("app.py");
+    let prefix = r#"import asyncio
+
+def reached():
+    print("callback body")
+
+async def perform():
+    raise ValueError("expected")
+
+loop = asyncio.new_event_loop()
+task = loop.create_task(perform())
+
+def finished(done):
+    reached()
+"#;
+    let run = "try:\n    loop.run_until_complete(task)\nexcept ValueError:\n    pass\n";
+    let attach = "task.add_done_callback(finished)\n";
+    let close = "loop.close()\n";
+    for (body, expected) in [
+        (format!("{run}{attach}{close}"), false),
+        (format!("{attach}{run}{close}"), true),
+        (format!("{run}{attach}{run}{close}"), true),
+    ] {
+        fs::write(&path, format!("{prefix}{body}")).unwrap();
+        let report = scan(project.path());
+        assert_eq!(
+            !findings(&report, "unused_functions").contains(&"app.reached"),
+            expected,
+            "{report}"
+        );
+        assert_eq!(
+            evidence_certainties(&report, "app.finished", "future_callback_dispatch"),
+            if expected { vec!["certain"] } else { vec![] }
+        );
+    }
+    fs::write(
+        &path,
+        prefix.replace(
+            "task = loop.create_task(perform())",
+            "loop.close()\ntask = loop.create_task(perform())",
+        ),
+    )
+    .unwrap();
+    scan_with_exit(project.path(), None, None, 2);
+}
+
+#[test]
+fn failed_future_result_does_not_continue_the_callback() {
+    let project = tempfile::tempdir().unwrap();
+    let path = project.path().join("app.py");
+    for (completion, expected) in [
+        ("set_exception(ValueError('failed'))", false),
+        ("set_result(1)", true),
+    ] {
+        fs::write(
+            &path,
+            format!(
+                r#"from concurrent.futures import Future
+
+def after_result():
+    print("after result")
+
+def on_done(done):
+    done.result()
+    after_result()
+
+job = Future()
+job.add_done_callback(on_done)
+job.{completion}
+"#
+            ),
+        )
+        .unwrap();
+        let report = scan(project.path());
+        assert_eq!(
+            evidence_certainties(&report, "app.on_done", "future_callback_dispatch"),
+            ["certain"]
+        );
+        assert_eq!(
+            !findings(&report, "unused_functions").contains(&"app.after_result"),
+            expected
+        );
+    }
+}
+
+#[test]
+fn ctypes_fields_mask_source_methods_before_member_dispatch() {
+    let project = tempfile::tempdir().unwrap();
+    let path = project.path().join("app.py");
+    for (base, method) in [
+        ("Structure", "    def member(self):\n        helper()\n"),
+        ("Base", ""),
+    ] {
+        fs::write(
+            &path,
+            format!(
+                r#"from ctypes import Structure, c_int
+
+def helper():
+    print("unreachable")
+
+class Base(Structure):
+    def member(self):
+        helper()
+
+class Record({base}):
+    _fields_ = [("member", c_int)]
+{method}
+Record().member()
+"#
+            ),
+        )
+        .unwrap();
+        let report = scan_with_exit(project.path(), None, None, 2);
+        for name in ["app.Base.member", "app.Record.member", "app.helper"] {
+            assert!(
+                evidence_certainties(&report, name, "direct_call").is_empty(),
+                "{report}"
+            );
+        }
+    }
+}
+
+#[test]
+fn assigned_property_only_opens_its_source_getter_when_read_on_an_instance() {
+    let project = tempfile::tempdir().unwrap();
+    let path = project.path().join("app.py");
+    for declaration in ["property(getter)", "make_property(\"FIELD\")"] {
+        let source = format!(
+            r#"def helper():
+    print("getter body")
+
+def getter(self):
+    return helper()
+
+def make_property(name):
+    name = name.lower()
+    def get_field(self):
+        return helper()
+    return property(get_field)
+
+class Owner:
+    field = {declaration}
+
+print(Owner.field)
+"#
+        );
+        fs::write(&path, &source).unwrap();
+        let report = scan(project.path());
+        assert!(findings(&report, "unused_functions").contains(&"app.helper"));
+
+        fs::write(&path, format!("{source}\nprint(Owner().field)\n")).unwrap();
+        let report = scan(project.path());
+        assert!(!findings(&report, "unused_functions").contains(&"app.helper"));
+        let selected = if declaration == "property(getter)" {
+            "app.getter"
+        } else {
+            "app.make_property.get_field"
+        };
+        assert_eq!(
+            evidence_certainties(&report, selected, "property_getter_call"),
+            ["certain"]
+        );
+    }
+}

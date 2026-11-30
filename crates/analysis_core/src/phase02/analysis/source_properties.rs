@@ -144,7 +144,7 @@ impl<'a> Graph<'a> {
             && class.decorators.is_empty()
             && !class.has_class_keywords()
             && !self.binding_depends_on_branch(binding, END)
-            && self.property_initializer(body, value, at)
+            && self.property_initializer(body, value, at).is_some()
     }
 
     pub(super) fn declare_property_method(
@@ -265,8 +265,9 @@ impl<'a> Graph<'a> {
             {
                 continue;
             }
-            if self.property_initializer(scope, value, at) {
+            if let Some(getter) = self.property_initializer(scope, value, at) {
                 self.declaration_contracts.insert(id, "property_descriptor");
+                self.assigned_property_getters.insert(id, getter);
             }
         }
     }
@@ -276,46 +277,50 @@ impl<'a> Graph<'a> {
         scope: ScopeId,
         value: &'a Expression,
         at: Location,
-    ) -> bool {
+    ) -> Option<Option<Invocation>> {
         let ExpressionKind::Call {
             function,
             arguments,
             keywords,
         } = &value.kind
         else {
-            return false;
+            return None;
         };
         if !keywords.is_empty() {
-            return false;
+            return None;
         }
         match self.probe_identity(scope, function, at) {
             Value::Provider(provider) if provider == "builtins.property" => {
-                self.literal_property_arguments(scope, at, arguments)
+                self.property_getter(scope, at, arguments)
             }
             Value::Callable(call)
                 if !call.verified && matches!(call.receiver, Receiver::Ordinary) =>
             {
                 if self.source_function_may_change(call.target, (scope, at)) {
-                    return false;
+                    return None;
                 }
                 let Binding::Definition(factory, body) = self.symbols[call.target].binding else {
-                    return false;
+                    return None;
                 };
-                (factory.required_positional_parameter_count..=factory.positional_parameter_count)
+                if !(factory.required_positional_parameter_count
+                    ..=factory.positional_parameter_count)
                     .contains(&arguments.len())
-                    && self.returns_property(
-                        factory,
-                        body,
-                        Some(CallArguments {
-                            scope,
-                            before: at,
-                            at: value.at,
-                            positional: arguments,
-                            keywords,
-                        }),
-                    )
+                {
+                    return None;
+                }
+                self.returned_property(
+                    factory,
+                    body,
+                    Some(CallArguments {
+                        scope,
+                        before: at,
+                        at: value.at,
+                        positional: arguments,
+                        keywords,
+                    }),
+                )
             }
-            _ => false,
+            _ => None,
         }
     }
 
@@ -333,24 +338,22 @@ impl<'a> Graph<'a> {
         let Binding::Definition(factory, body) = self.symbols[binding].binding else {
             return false;
         };
-        self.returns_property(factory, body, None)
+        self.returned_property(factory, body, None).is_some()
     }
 
-    fn returns_property(
+    fn returned_property(
         &mut self,
         factory: &'a Definition,
         body: ScopeId,
         call: Option<CallArguments<'_>>,
-    ) -> bool {
-        let Some((result, preceding)) = body_without_docstring(factory).split_last() else {
-            return false;
-        };
+    ) -> Option<Option<Invocation>> {
+        let (result, preceding) = body_without_docstring(factory).split_last()?;
         if factory.kind != DefinitionKind::Function
             || factory.is_generator
             || !factory.decorators.is_empty()
             || !factory.simple_positional_parameters
         {
-            return false;
+            return None;
         }
         for entry in preceding {
             match &entry.kind {
@@ -391,7 +394,7 @@ impl<'a> Graph<'a> {
                         self.probe_identity(call.scope, argument, call.before),
                         Value::Text(_)
                     ) => {}
-                _ => return false,
+                _ => return None,
             }
         }
         let StatementKind::Return(Some(Expression {
@@ -404,12 +407,71 @@ impl<'a> Graph<'a> {
             ..
         })) = &result.kind
         else {
-            return false;
+            return None;
         };
-        keywords.is_empty()
-            && matches!(self.probe_identity(body, function, result.at),
+        if !keywords.is_empty()
+            || !matches!(self.probe_identity(body, function, result.at),
                 Value::Provider(provider) if provider == "builtins.property")
-            && self.literal_property_arguments(body, result.at, arguments)
+        {
+            return None;
+        }
+        self.property_getter(body, result.at, arguments)
+    }
+
+    fn property_getter(
+        &mut self,
+        scope: ScopeId,
+        at: Location,
+        arguments: &'a [Expression],
+    ) -> Option<Option<Invocation>> {
+        if !self.literal_property_arguments(scope, at, arguments) {
+            return None;
+        }
+        Some(arguments.first().and_then(|getter| {
+            let Value::Callable(invocation) = self.probe_identity(scope, getter, at) else {
+                return None;
+            };
+            matches!(self.symbols[invocation.target].binding, Binding::Definition(definition, _)
+                if field_dispatch::plain_method(definition, 1))
+            .then_some(invocation)
+        }))
+    }
+
+    pub(super) fn read_assigned_property(
+        &mut self,
+        accessor: SymbolId,
+        class: SymbolId,
+        scope: ScopeId,
+        at: Location,
+    ) {
+        let (lineage, resolved) = self.class_lineage(class);
+        if let Some(getter) = self.assigned_property_getters[&accessor]
+            && resolved
+            && lineage.iter().all(|&body| {
+                self.scopes[body]
+                    .owner
+                    .is_some_and(|owner| !self.source_class_may_change(owner, (scope, at)))
+                    && ["__getattribute__", "__getattr__"]
+                        .iter()
+                        .all(|name| self.local(body, name, END).is_none())
+            })
+            && !self.source_function_may_change(getter.target, (scope, at))
+        {
+            self.invoke(
+                scope,
+                getter.bind_receiver(Receiver::Bound(class)),
+                "property_getter_call",
+                "certain",
+                at,
+            );
+        } else {
+            self.scope_issue(
+                scope,
+                at,
+                "unresolved_descriptor",
+                "assigned property read requires a proven source getter and receiver",
+            );
+        }
     }
 
     fn literal_property_arguments(

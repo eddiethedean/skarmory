@@ -12,6 +12,12 @@ pub(super) struct Future {
     task: Option<(Object, SymbolId)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Completion {
+    Result,
+    Exception,
+}
+
 pub(super) const FUTURE_MODULE: &str = "concurrent.futures";
 pub(super) const FUTURE_CLASS: &str = "concurrent.futures.Future";
 pub(super) const THREAD_POOL: &str = "concurrent.futures.ThreadPoolExecutor";
@@ -306,6 +312,7 @@ impl<'a> Graph<'a> {
         if call.scope != self.scopes[call.scope].file
             || event_loop.0 != call.scope
             || !call.keywords.is_empty()
+            || self.event_loop_closed_before(event_loop, call.before)
             || !self.unchanged_class_provider(ASYNC_TASK, "__init__", (call.scope, call.before))
         {
             return None;
@@ -388,7 +395,7 @@ impl<'a> Graph<'a> {
             return false;
         };
         if event_loop != owner
-            || self.closed_event_loops.contains(&event_loop)
+            || self.event_loop_closed_before(event_loop, before)
             || !self.known_exception_value(
                 CallArguments {
                     scope: body,
@@ -415,7 +422,20 @@ impl<'a> Graph<'a> {
             "certain",
             run.at,
         );
-        self.complete_native_future(scope, future, run.at)
+        self.event_loop_turns
+            .entry(event_loop)
+            .or_default()
+            .push(run.at);
+        if !self.completed_futures.contains_key(&future) {
+            self.complete_native_future(scope, future, Completion::Exception, run.at);
+        }
+        true
+    }
+
+    fn event_loop_closed_before(&self, event_loop: Object, before: Location) -> bool {
+        self.closed_event_loops
+            .get(&event_loop)
+            .is_some_and(|&closed| position(closed) < position(before))
     }
 
     pub(super) fn unchanged_future_provider(
@@ -484,9 +504,9 @@ impl<'a> Graph<'a> {
         let forwarded = self
             .protocol_parameters
             .iter()
-            .any(|(&parameter, &argument)| {
+            .any(|(&parameter, argument)| {
                 self.symbols[parameter].scope == scope
-                    && argument == class_protocols::Argument::Future(future)
+                    && *argument == class_protocols::Argument::Future(future)
             });
         if (scope != self.scopes[scope].file
             && !self.default_executor_consumer(scope)
@@ -506,7 +526,18 @@ impl<'a> Graph<'a> {
         self.edge(scope, target, ATTACHMENT, "certain");
         self.declaration_contracts.insert(target, ATTACHMENT);
         let argument = self.by_location[&(body, parameter.at.line, parameter.at.column)];
-        self.future_callback_parameters.insert(argument, future);
+        self.future_callback_parameters
+            .entry(argument)
+            .and_modify(|current| {
+                if *current != Some(future) {
+                    *current = None;
+                }
+            })
+            .or_insert(Some(future));
+        if future.task.is_some() {
+            self.asyncio_callbacks.push((scope, at, target, future));
+            return true;
+        }
         self.future_callbacks
             .entry(future)
             .or_default()
@@ -519,10 +550,112 @@ impl<'a> Graph<'a> {
                 "possible",
                 at,
             );
-        } else if self.completed_futures.contains(&future) {
+        } else if self.completed_futures.contains_key(&future) {
             self.invoke(scope, Invocation::ordinary(target), DISPATCH, "certain", at);
         }
         true
+    }
+
+    pub(super) fn resolve_asyncio_callbacks(&mut self) {
+        for (scope, at, target, future) in std::mem::take(&mut self.asyncio_callbacks) {
+            let Some(&(_, completed_at)) = self.completed_futures.get(&future) else {
+                continue;
+            };
+            let (event_loop, _) = future
+                .task
+                .expect("an asyncio callback is attached to a task");
+            let Some(paths) = self.module_execution_paths(scope, at, 0) else {
+                self.scope_issue(
+                    scope,
+                    at,
+                    "unresolved_callback",
+                    "asyncio callback dispatch requires a bounded event loop turn",
+                );
+                continue;
+            };
+            let dispatched = paths
+                .iter()
+                .filter(|path| {
+                    self.event_loop_turns[&event_loop].iter().any(|&turn| {
+                        path[0] < position(turn) && position(completed_at) <= position(turn)
+                    })
+                })
+                .count();
+            if dispatched != 0 {
+                let certainty = if dispatched == paths.len() {
+                    "certain"
+                } else {
+                    "possible"
+                };
+                self.invoke(scope, Invocation::ordinary(target), DISPATCH, certainty, at);
+            }
+        }
+    }
+
+    pub(super) fn future_result_raises(
+        &mut self,
+        scope: ScopeId,
+        expression: &Expression,
+        before: Location,
+    ) -> bool {
+        let ExpressionKind::Call {
+            function,
+            arguments,
+            keywords,
+        } = &expression.kind
+        else {
+            return false;
+        };
+        let ExpressionKind::Member(receiver, member) = &function.kind else {
+            return false;
+        };
+        if member != "result" || !arguments.is_empty() || !keywords.is_empty() {
+            return false;
+        }
+        let Some(parameter) = self.parameter_binding(scope, receiver, before) else {
+            return false;
+        };
+        let Some(&Some(future)) = self.future_callback_parameters.get(&parameter) else {
+            return false;
+        };
+        if !matches!(self.probe_identity(scope, function, before), Value::FutureMethod(receiver, _)
+            if receiver == future)
+            || !self
+                .completed_futures
+                .get(&future)
+                .is_some_and(|&(completion, _)| completion == Completion::Exception)
+        {
+            return false;
+        }
+
+        self.future_exception_continuations
+            .insert(parameter, (future, expression.at));
+        true
+    }
+
+    pub(super) fn report_future_exception_continuations(&mut self, reach: &Reachability) {
+        for (&parameter, &(future, at)) in &self.future_exception_continuations {
+            let scope = self.symbols[parameter].scope;
+            if !reach.scopes.contains(&scope) {
+                continue;
+            }
+            let owner = self.scopes[scope]
+                .owner
+                .expect("a callback parameter belongs to its definition");
+            if self.future_callback_parameters.get(&parameter) != Some(&Some(future))
+                || reach
+                    .evidence
+                    .range((owner, "", "")..)
+                    .take_while(|&&(target, _, _)| owner == target)
+                    .any(|&(_, kind, _)| !matches!(kind, ATTACHMENT | DISPATCH))
+            {
+                self.issues.push(Issue::new(
+                    "ambiguous_future_completion",
+                    &self.files[self.scopes[scope].file].path,
+                    "this callback may receive an argument outside the proven failed future dispatch",
+                ).at(at));
+            }
+        }
     }
 
     pub(super) fn native_future_call(
@@ -571,27 +704,34 @@ impl<'a> Graph<'a> {
                     );
                     return true;
                 }
-                self.complete_native_future(call.scope, future, call.at)
+                let completion = if member == "set_exception" {
+                    Completion::Exception
+                } else {
+                    Completion::Result
+                };
+                self.complete_native_future(call.scope, future, completion, call.at)
             }
             ("result" | "exception" | "cancelled", []) => self.scopes[call.scope].owner.is_some_and(|owner| {
                 matches!(self.symbols[owner].binding, Binding::Definition(definition, _)
                     if matches!(definition.parameters.as_slice(), [parameter]
-                        if self.future_callback_parameters.get(&self.by_location[&(call.scope, parameter.at.line, parameter.at.column)]) == Some(&future)))
+                        if self.future_callback_parameters.get(&self.by_location[&(call.scope, parameter.at.line, parameter.at.column)]) == Some(&Some(future))))
                     && self.declaration_contracts.get(&owner) == Some(&ATTACHMENT)
             }),
             _ => false,
         }
     }
 
-    fn complete_native_future(&mut self, scope: ScopeId, future: Future, at: Location) -> bool {
-        if !self.completed_futures.insert(future) {
-            self.scope_issue(
-                scope,
-                at,
-                "future_already_completed",
-                "the future is already completed",
-            );
-        } else {
+    fn complete_native_future(
+        &mut self,
+        scope: ScopeId,
+        future: Future,
+        completion: Completion,
+        at: Location,
+    ) -> bool {
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            self.completed_futures.entry(future)
+        {
+            entry.insert((completion, at));
             let callbacks = self
                 .future_callbacks
                 .get(&future)
@@ -600,6 +740,13 @@ impl<'a> Graph<'a> {
             for target in callbacks {
                 self.invoke(scope, Invocation::ordinary(target), DISPATCH, "certain", at);
             }
+        } else {
+            self.scope_issue(
+                scope,
+                at,
+                "future_already_completed",
+                "the future is already completed",
+            );
         }
         true
     }

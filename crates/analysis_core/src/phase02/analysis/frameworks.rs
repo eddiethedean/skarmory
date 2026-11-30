@@ -686,6 +686,9 @@ impl Graph<'_> {
         let Binding::Definition(_, body) = self.symbols[id].binding else {
             return false;
         };
+        // The ctypes metaclass installs field descriptors ahead of Python
+        // members with matching names, including inherited methods.
+        let (lineage, _) = self.class_lineage(id);
         body_without_docstring(class).iter().all(|statement| {
             let StatementKind::Assign { names, value, .. } = &statement.kind else {
                 return matches!(
@@ -716,12 +719,48 @@ impl Graph<'_> {
                     return false;
                 };
                 matches!(items.as_slice(), [name, ctype]
-                    if matches!(name.kind, ExpressionKind::Text(_))
+                    if matches!(&name.kind, ExpressionKind::Text(name)
+                        if !name.starts_with("__") && lineage.iter().all(|&scope|
+                            self.local(scope, name, END).is_none()))
                         && matches!(self.probe_identity(body, ctype, statement.at),
                             Value::Provider(provider) if matches!(provider.as_str(),
                                 "ctypes.c_int" | "ctypes.c_uint32" | "ctypes.c_char")))
             })
         })
+    }
+
+    pub(super) fn ctypes_field_masks_member(
+        &mut self,
+        class: SymbolId,
+        body: ScopeId,
+        member: &str,
+    ) -> bool {
+        let Some(fields) = self.local_raw(body, "_fields_", END) else {
+            return false;
+        };
+        let Binding::Variable(
+            Some(Expression {
+                kind: ExpressionKind::Sequence { items, list: true },
+                ..
+            }),
+            _,
+        ) = self.symbols[fields].binding
+        else {
+            return false;
+        };
+        if !items.iter().any(|field| {
+            matches!(&field.kind,
+            ExpressionKind::Sequence { items, list: false }
+                if matches!(items.first(), Some(Expression {
+                    kind: ExpressionKind::Text(name), ..
+                }) if name == member))
+        }) {
+            return false;
+        }
+        let symbol = &self.symbols[class];
+        self.unchanged_ctypes(symbol.scope, symbol.name.at)
+            && self.framework_class_role(class, &mut BTreeSet::new(), 0)
+                == Some(FrameworkClassRole::StdlibCtypesStructure)
     }
 
     pub(super) fn bounded_ctypes_array(&mut self, scope: ScopeId, class: &Definition) -> bool {
@@ -2253,6 +2292,7 @@ impl Graph<'_> {
                 values,
                 forwarded: BTreeMap::new(),
                 list_arguments: BTreeSet::new(),
+                unittest_methods: BTreeMap::new(),
                 fresh_provider: None,
                 fresh_scalar_receiver: None,
                 verified: false,

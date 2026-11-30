@@ -648,3 +648,50 @@ fn competing_initializers_do_not_prove_the_local_unittest_replacement() {
         "patch.replacement_helper"
     ));
 }
+
+#[test]
+fn short_description_uses_the_constructed_method_without_calling_it() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let app = root.join("app.py");
+    let source = r#"from unittest import TestCase
+
+def dormant_body():
+    return 1
+
+class Parent(TestCase):
+    runTest = staticmethod(lambda: None)
+
+    def selected(self):
+        """Selected description."""
+        return dormant_body()
+
+class Record(Parent):
+    pass
+
+trial = Record(methodName="selected")
+alias = trial
+print(alias.shortDescription())
+"#;
+    fs::write(&app, source).unwrap();
+    let report = scan(root, None);
+    assert!(certain_evidence(
+        &report,
+        "app.Parent.selected",
+        "callback_metadata_read"
+    ));
+    assert!(unused(&report, "unused_variables", "app.Parent.runTest"));
+    assert!(unused(&report, "unused_functions", "app.dormant_body"));
+
+    fs::write(
+        &app,
+        source.replace("methodName=\"selected\"", "methodName=input()"),
+    )
+    .unwrap();
+    let report = scan_with_status(root, None, 2);
+    assert!(!certain_evidence(
+        &report,
+        "app.Parent.runTest",
+        "callback_metadata_read"
+    ));
+}

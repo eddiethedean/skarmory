@@ -166,7 +166,8 @@ enum Value {
     FutureMethod(futures::Future, String),
     EventLoop(Object),
     EventLoopMethod(Object, String),
-    UnittestDescription(Option<SymbolId>),
+    AssignedProperty(SymbolId, Option<SymbolId>),
+    UnittestDescription(Option<(SymbolId, String)>),
     TwistedResource(Object),
     TwistedPutChild(Object),
     Process(Box<Value>),
@@ -539,6 +540,7 @@ struct DirectArguments {
     values: BTreeMap<String, Value>,
     forwarded: BTreeMap<String, SymbolId>,
     list_arguments: BTreeSet<String>,
+    unittest_methods: BTreeMap<String, String>,
     fresh_provider: Option<source_provider_calls::FreshProviderArgument>,
     fresh_scalar_receiver: Option<SymbolId>,
     verified: bool,
@@ -892,10 +894,14 @@ pub(super) fn analyze_with_verification(
         future_callbacks: BTreeMap::new(),
         default_executor: None,
         future_callback_parameters: BTreeMap::new(),
+        future_exception_continuations: BTreeMap::new(),
         future_decorated: BTreeSet::new(),
-        completed_futures: BTreeSet::new(),
-        twisted_children: BTreeMap::new(),
-        closed_event_loops: BTreeSet::new(),
+        assigned_property_getters: BTreeMap::new(),
+        completed_futures: BTreeMap::new(),
+        asyncio_callbacks: Vec::new(),
+        event_loop_turns: BTreeMap::new(),
+        twisted_events: Vec::new(),
+        closed_event_loops: BTreeMap::new(),
         deferred_metadata_reads: Vec::new(),
         deferred_text_formatting: Vec::new(),
         subclass_stores: field_dispatch::SubclassStores::default(),
@@ -1035,6 +1041,8 @@ pub(super) fn analyze_with_verification(
     if phase03 {
         graph.check_literal_loop_lifetimes();
         graph.resolve_protocol_metadata();
+        graph.resolve_twisted_registrations();
+        graph.resolve_asyncio_callbacks();
         graph.resolve_fresh_field_invocations();
         graph.resolve_source_property_invocations();
         graph.collect_logging_configs();
@@ -1229,11 +1237,15 @@ struct Graph<'a> {
     class_global_symbols: BTreeSet<SymbolId>,
     future_callbacks: BTreeMap<futures::Future, Vec<SymbolId>>,
     default_executor: Option<futures::DefaultExecutor<'a>>,
-    future_callback_parameters: BTreeMap<SymbolId, futures::Future>,
+    future_callback_parameters: BTreeMap<SymbolId, Option<futures::Future>>,
+    future_exception_continuations: BTreeMap<SymbolId, (futures::Future, Location)>,
     future_decorated: BTreeSet<SymbolId>,
-    completed_futures: BTreeSet<futures::Future>,
-    twisted_children: BTreeMap<Object, BTreeSet<SymbolId>>,
-    closed_event_loops: BTreeSet<Object>,
+    assigned_property_getters: BTreeMap<SymbolId, Option<Invocation>>,
+    completed_futures: BTreeMap<futures::Future, (futures::Completion, Location)>,
+    asyncio_callbacks: Vec<(ScopeId, Location, SymbolId, futures::Future)>,
+    event_loop_turns: BTreeMap<Object, Vec<Location>>,
+    twisted_events: Vec<class_protocols::TwistedEvent>,
+    closed_event_loops: BTreeMap<Object, Location>,
     deferred_metadata_reads: Vec<ParameterCall>,
     deferred_text_formatting: Vec<ParameterCall>,
     subclass_stores: field_dispatch::SubclassStores,
@@ -3108,7 +3120,7 @@ impl<'a> Graph<'a> {
                 {
                     return Value::None;
                 }
-                if let Some(&future) = self.future_callback_parameters.get(&id) {
+                if let Some(&Some(future)) = self.future_callback_parameters.get(&id) {
                     return Value::Future(future);
                 }
                 if let Some(&class) = self.instance_receivers.get(&id) {
@@ -4001,7 +4013,7 @@ impl<'a> Graph<'a> {
                     self.depend_on_protocol_argument(parameter, argument);
                     Value::Future(future)
                 }
-                Some(argument @ class_protocols::Argument::Instance(class))
+                Some(argument @ class_protocols::Argument::Instance(class, _))
                     if !name.starts_with('_')
                         && self.list_initialized_class(class, access).is_some() =>
                 {
@@ -4107,10 +4119,28 @@ impl<'a> Graph<'a> {
                             Value::Unknown
                         }
                     });
-                if matches!(member, Value::UnittestDescription(_)) {
-                    return Value::UnittestDescription(
+                if let Value::AssignedProperty(attribute, _) = member {
+                    return Value::AssignedProperty(
+                        attribute,
                         matches!(base, Value::Instance(_)).then_some(class),
                     );
+                }
+                if matches!(member, Value::UnittestDescription(_)) {
+                    return Value::UnittestDescription(if matches!(base, Value::Instance(_)) {
+                        receiver.and_then(|receiver| {
+                            let method =
+                                self.unittest_method_name(access.0, receiver, access.1, 0)?;
+                            if let Some(parameter) =
+                                self.parameter_binding(access.0, receiver, access.1)
+                                && let Some(argument) = self.protocol_argument(parameter)
+                            {
+                                self.depend_on_protocol_argument(parameter, argument);
+                            }
+                            Some((class, method))
+                        })
+                    } else {
+                        None
+                    });
                 }
                 if matches!(base, Value::Instance(_)) && matches!(member, Value::EmptyListFunction)
                 {
@@ -4551,6 +4581,10 @@ impl<'a> Graph<'a> {
         depth: usize,
         access: Option<(ScopeId, Location)>,
     ) -> Option<Value> {
+        if self.phase03 && self.ctypes_field_masks_member(class, class_scope, name) {
+            // The source member is hidden by a ctypes field descriptor.
+            return Some(Value::Unknown);
+        }
         let class_name = self.symbols[class].name.text.trim_start_matches('_');
         if !self.phase03 || class_name.is_empty() {
             let attribute = self.local(class_scope, name, END)?;
@@ -4581,6 +4615,9 @@ impl<'a> Graph<'a> {
                 );
             }
             return Some(Value::Unknown);
+        }
+        if self.assigned_property_getters.contains_key(&attribute) {
+            return Some(Value::AssignedProperty(attribute, None));
         }
         Some(self.binding(attribute, END, depth + 1))
     }
@@ -5932,11 +5969,7 @@ impl<'a> Graph<'a> {
                         && self.unchanged_class_provider(&name, "__init__", (scope, before))
                         && self.unchanged_class_provider(&name, "__new__", (scope, before)) =>
                 {
-                    Value::TwistedResource((
-                        self.scopes[scope].file,
-                        expression.at.line,
-                        expression.at.column,
-                    ))
+                    Value::TwistedResource((scope, expression.at.line, expression.at.column))
                 }
                 Value::Provider(name) if self.phase03 && name == "atexit.register" => {
                     // register returns the same callable it receives.
@@ -7888,8 +7921,8 @@ impl<'a> Graph<'a> {
                                 scope, before, at: expr.at, positional: arguments, keywords,
                             }) => {}
                     Value::ConstantFunction => {}
-                    Value::UnittestDescription(Some(class)) if arguments.is_empty() && keywords.is_empty()
-                        && self.retain_unittest_description(class, scope, expr.at) => {}
+                    Value::UnittestDescription(Some((class, method))) if arguments.is_empty() && keywords.is_empty()
+                        && self.retain_unittest_description(class, &method, scope, expr.at) => {}
                     Value::NullaryConstantFunction | Value::EmptyListFunction
                         if arguments.is_empty() && keywords.is_empty() => {}
                     Value::DeferredLambda => {
@@ -8189,7 +8222,7 @@ impl<'a> Graph<'a> {
                     Value::EventLoopMethod(owner, name) if name == "close" && arguments.is_empty() && keywords.is_empty()
                         && self.branch_depth == 0 && scope == self.scopes[scope].file && owner.0 == scope =>
                     {
-                        self.closed_event_loops.insert(owner);
+                        self.closed_event_loops.entry(owner).or_insert(expr.at);
                     }
                     Value::Provider(name) if name == class_protocols::RESOURCE
                         && matches!(self.identity(scope, expr, before, 0), Value::TwistedResource(_)) => {}
@@ -9107,6 +9140,9 @@ impl<'a> Graph<'a> {
                 if let Value::CeleryBackend(object) = value {
                     self.record_celery_backend_read(object, scope, expr.at);
                 }
+                if let Value::AssignedProperty(attribute, Some(class)) = value {
+                    self.read_assigned_property(attribute, class, scope, expr.at);
+                }
                 self.read_pydantic_computed_field(scope, &value, expr.at);
                 self.record_class_reference(scope, &value);
                 if let Value::FrameworkCode(code) = value {
@@ -9601,6 +9637,7 @@ impl<'a> Graph<'a> {
                     .is_some_and(|owner| self.conditional.contains_key(&owner));
             let mut forwarded = BTreeMap::new();
             let mut list_arguments = BTreeSet::new();
+            let mut unittest_methods = BTreeMap::new();
             let Binding::Definition(definition, _) = self.symbols[callee].binding else {
                 unreachable!("only definitions with bounded signatures have argument values");
             };
@@ -9633,6 +9670,13 @@ impl<'a> Graph<'a> {
                     }
                     if self.exact_list_expression(caller, argument, before, 0) {
                         list_arguments.insert(parameter.clone());
+                    }
+                    if let Some(Value::Instance(class)) = values.get(parameter)
+                        && self.framework_class_role(*class, &mut BTreeSet::new(), 0)
+                            == Some(FrameworkClassRole::Unittest)
+                        && let Some(method) = self.unittest_method_name(caller, argument, before, 0)
+                    {
+                        unittest_methods.insert(parameter.clone(), method);
                     }
                 }
             }
@@ -9684,6 +9728,7 @@ impl<'a> Graph<'a> {
                     values,
                     forwarded,
                     list_arguments,
+                    unittest_methods,
                     fresh_provider,
                     fresh_scalar_receiver,
                     verified: invocation.verified,
@@ -9896,6 +9941,7 @@ impl<'a> Graph<'a> {
                     values,
                     forwarded: BTreeMap::new(),
                     list_arguments: BTreeSet::new(),
+                    unittest_methods: BTreeMap::new(),
                     fresh_provider: None,
                     fresh_scalar_receiver: None,
                     verified: false,
@@ -10767,6 +10813,9 @@ impl<'a> Graph<'a> {
                                 && self.unobserved_generator_field(scope, statement, value))
                         {
                             self.walk(scope, value, at);
+                            if self.future_result_raises(scope, value, at) {
+                                return true;
+                            }
                         }
                         self.record_evaluated_module_boolean(scope, names, value, at);
                         if annotation.is_none() {
@@ -11103,6 +11152,9 @@ impl<'a> Graph<'a> {
                             || self.walk_source_instance_replacement(scope, statement))
                     {
                         self.walk(scope, value, at);
+                        if self.future_result_raises(scope, value, at) {
+                            return true;
+                        }
                     }
                 }
                 StatementKind::DiscardedComprehension(iterable) => {
@@ -14856,6 +14908,7 @@ impl<'a> Graph<'a> {
         self.report_fastapi_coverage(&reach);
         let fastapi_route_contracts = self.report_fastapi_signatures(&reach);
         if self.phase03 {
+            self.report_future_exception_continuations(&reach);
             self.report_django_startup_coverage(&reach);
             self.retain_django_ready_signal_imports(&mut reach);
             self.report_django_global_signals(&reach);

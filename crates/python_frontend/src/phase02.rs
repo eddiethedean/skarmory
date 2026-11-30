@@ -117,13 +117,19 @@ pub struct ModuleFacts {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct RegistrySyntax {
-    pub bytes: BTreeSet<[usize; 2]>,
+    pub bytes: BTreeSet<([usize; 2], Vec<u8>)>,
     pub source_dispatch: bool,
     pub format_fragments: Vec<([usize; 2], Vec<String>)>,
     pub literal_table_annotations: BTreeSet<[usize; 2]>,
 }
 
 impl RegistrySyntax {
+    pub fn bytes_at(&self, at: Location) -> Option<&[u8]> {
+        let position = [at.line, at.column];
+        let (found, value) = self.bytes.range((position, Vec::new())..).next()?;
+        (*found == position).then_some(value.as_slice())
+    }
+
     fn is_empty(&self) -> bool {
         self.bytes.is_empty()
             && !self.source_dispatch
@@ -898,8 +904,13 @@ impl<'ast> Visitor<'ast> for RegistrySyntaxVisitor<'_> {
             [at.line, at.column]
         };
         match expression {
-            Expr::BytesLiteral(_) if usize::from(expression.range().len()) <= 8_192 => {
-                self.1.bytes.insert(position());
+            Expr::BytesLiteral(literal) if usize::from(expression.range().len()) <= 8_192 => {
+                let value = literal
+                    .value
+                    .iter()
+                    .flat_map(|part| part.value.iter().copied())
+                    .collect();
+                self.1.bytes.insert((position(), value));
             }
             Expr::Name(name)
                 if matches!(

@@ -3694,9 +3694,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                 Some(Datum::Text(text.into()))
             }
             ExpressionKind::Scalar(Some(value)) => Some(Datum::Int(*value)),
-            ExpressionKind::Scalar(None) if facts.bytes.contains(&position(expr.at)) => {
-                Some(Datum::Bytes)
-            }
+            ExpressionKind::Scalar(None) if facts.bytes_at(expr.at).is_some() => Some(Datum::Bytes),
             ExpressionKind::Bool(value) => Some(Datum::Bool(*value)),
             ExpressionKind::None => Some(Datum::None),
             ExpressionKind::ConstantLambda | ExpressionKind::NullaryConstantLambda => {
