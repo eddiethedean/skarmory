@@ -531,6 +531,58 @@ del ActiveCase.testRemoved
 }
 
 #[test]
+fn inherited_short_description_reads_the_concrete_instances_callback() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let app = root.join("app.py");
+    let classes = "\
+from unittest import TestCase
+
+class Parent(TestCase):
+    runTest = staticmethod(lambda: None)
+
+class Child(Parent):
+    runTest = staticmethod(lambda: None)
+";
+    fs::write(
+        &app,
+        format!("{classes}\nprint(Child().shortDescription())\n"),
+    )
+    .unwrap();
+    let report = scan(root, None);
+    assert!(certain_evidence(
+        &report,
+        "app.Child.runTest",
+        "callback_metadata_read"
+    ));
+    assert!(!certain_evidence(
+        &report,
+        "app.Parent.runTest",
+        "callback_metadata_read"
+    ));
+    assert!(unused(&report, "unused_variables", "app.Parent.runTest"));
+    for _ in 0..2 {
+        let mut cached = scan(root, Some(cache.path()));
+        cached.as_object_mut().unwrap().remove("cache");
+        assert_eq!(cached, report);
+    }
+
+    fs::write(&app, format!("{classes}\nChild.shortDescription()\n")).unwrap();
+    let unbound = scan_with_status(root, Some(cache.path()), 2);
+    assert!(!certain_evidence(
+        &unbound,
+        "app.Child.runTest",
+        "callback_metadata_read"
+    ));
+    assert!(!certain_evidence(
+        &unbound,
+        "app.Parent.runTest",
+        "callback_metadata_read"
+    ));
+}
+
+#[test]
 fn unrelated_attributes_and_dynamic_assertion_operands_stay_incomplete() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();

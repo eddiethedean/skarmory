@@ -226,11 +226,15 @@ impl<'a> Graph<'a> {
         if !["__init__", "__new__", "shortDescription"]
             .into_iter()
             .all(|member| self.unchanged_class_provider(provider, member, (scope, at)))
+            || ["shortDescription", "_testMethodName", "runTest"]
+                .into_iter()
+                .any(|member| self.source_instance_member_may_change(class, member, (scope, at)))
             || lineage.iter().any(|&body| {
                 self.scopes[body]
                     .owner
                     .is_none_or(|owner| self.source_class_may_change(owner, (scope, at)))
                     || [
+                        "shortDescription",
                         "__init__",
                         "__new__",
                         "_testMethodName",

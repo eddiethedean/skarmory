@@ -166,7 +166,7 @@ enum Value {
     FutureMethod(futures::Future, String),
     EventLoop(Object),
     EventLoopMethod(Object, String),
-    UnittestDescription(SymbolId),
+    UnittestDescription(Option<SymbolId>),
     TwistedResource(Object),
     TwistedPutChild(Object),
     Process(Box<Value>),
@@ -4107,6 +4107,11 @@ impl<'a> Graph<'a> {
                             Value::Unknown
                         }
                     });
+                if matches!(member, Value::UnittestDescription(_)) {
+                    return Value::UnittestDescription(
+                        matches!(base, Value::Instance(_)).then_some(class),
+                    );
+                }
                 if matches!(base, Value::Instance(_)) && matches!(member, Value::EmptyListFunction)
                 {
                     return Value::Unknown;
@@ -4849,7 +4854,7 @@ impl<'a> Graph<'a> {
                                 access.unwrap_or((decl_scope, definition.name.at)),
                             ) =>
                         {
-                            Some(Value::UnittestDescription(id))
+                            Some(Value::UnittestDescription(None))
                         }
                         (Some(FrameworkClassRole::Unittest), "__new__" | "__init__")
                             if self.unchanged_class_provider(
@@ -7883,7 +7888,7 @@ impl<'a> Graph<'a> {
                                 scope, before, at: expr.at, positional: arguments, keywords,
                             }) => {}
                     Value::ConstantFunction => {}
-                    Value::UnittestDescription(class) if arguments.is_empty() && keywords.is_empty()
+                    Value::UnittestDescription(Some(class)) if arguments.is_empty() && keywords.is_empty()
                         && self.retain_unittest_description(class, scope, expr.at) => {}
                     Value::NullaryConstantFunction | Value::EmptyListFunction
                         if arguments.is_empty() && keywords.is_empty() => {}
