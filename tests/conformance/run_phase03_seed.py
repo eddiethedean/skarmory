@@ -786,7 +786,6 @@ def pytest_worker(args):
             self.lines = {}
             self.failed_assertions = {}
             self.diagnostic_failures = {}
-            self.diagnostic_controls = {}
             self.scans = set()
             self.dependency_declarations = set()
             self.grep_scans = set()
@@ -882,12 +881,6 @@ def pytest_worker(args):
                         lambda project, settings: json.loads(scan_candidate(args.sdk_python, project, settings)),
                         args.sdk_python,
                     )
-                elif args.diagnostics and key == property_provider.CASE:
-                    self.diagnostic_controls[key] = property_provider.observe(
-                        Path(path).resolve(), options, report, scan, args.sdk_python,
-                    )
-                    if property_provider.assertions(self.diagnostic_controls[key]) != property_provider.ASSERTIONS:
-                        pytest.fail("the original missing provider or source-backed control did not match")
                 elif review:
                     def scan_scope(scope):
                         return json.loads(scan_candidate(args.sdk_python, scope, options))
@@ -1011,7 +1004,7 @@ def pytest_worker(args):
                 if SDK_SOURCE_ADMISSION in case["prerequisites"]:
                     projected = qualification_report(
                         case, path, options, report, scan,
-                        allow_incomplete=key in self.diagnostic_controls,
+                        allow_incomplete=key == property_provider.CASE and key in self.replacements,
                     )
                     qualification.add(SDK_SOURCE_ADMISSION)
                     if DISPATCH_PROOF in case["prerequisites"]:
@@ -1322,8 +1315,6 @@ def pytest_worker(args):
             report[key]["completed_combined_assertion"] = CLICK_OMITTED
         if key in capture.diagnostic_failures:
             report[key]["diagnostic_failure"] = capture.diagnostic_failures[key]
-        if key in capture.diagnostic_controls:
-            report[key]["diagnostic_control"] = capture.diagnostic_controls[key]
         if key in capture.benchmark_scans:
             report[key]["benchmark_scans"] = capture.benchmark_scans[key]
         if key in capture.registry_traces:
@@ -1349,7 +1340,6 @@ def pytest_worker(args):
 
 
 def write_receipt(args):
-    import phase03_property_provider_review as property_provider
     from check_dead_code_gate import sha256, validate_revision
 
     inventory, digest, variant, cases = port_cases(args)
@@ -1459,16 +1449,6 @@ def write_receipt(args):
                 errors.append(f"{case_id}: missing or non-executed diagnostic result")
             if "diagnostic_failure" in candidate:
                 result["candidate_failure"] = candidate["diagnostic_failure"]
-            if case_id == property_provider.CASE:
-                control = candidate.get("diagnostic_control")
-                if (
-                    not control or property_provider.assertions(control) != property_provider.ASSERTIONS
-                    or candidate.get("failed_assertion") != property_provider.FROZEN[1]
-                    or candidate["status"] != "failed"
-                    or any(value != "passed" for value in result["prerequisites"].values())
-                ):
-                    errors.append(f"{case_id}: the pinned failure and property provider diagnostic must both run")
-                result["diagnostic_control"] = control
         if "benchmark_scans" in candidate:
             result["benchmark_scans"] = candidate["benchmark_scans"]
         for field in ("registry_proof", "registry_trace", "dispatch", "class_protocol"):

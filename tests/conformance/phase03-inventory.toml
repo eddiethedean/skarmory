@@ -46620,9 +46620,8 @@ prerequisites = ["installed-sdk", "installed-sdk-qualification-source-admission"
 variants = ["linux-x86_64-cp311-python-sdk"]
 milestone = "0.3"
 languages = ["python"]
-port = ""
-diagnostic_port = "tests/conformance/run_phase03_seed.py"
-blocker = "The frozen fixture supplies no source for foreign.property. The original no-errors assertion conflicts with incomplete native coverage. The source-backed control requires review under issue #41 before it can receive release credit."
+port = "tests/conformance/run_phase03_seed.py"
+reviewed_replacement = { reason = "The frozen fixture supplies no source for foreign.property. Preserve the original failed assertion and incomplete coverage, and verify the ordinary field with a source-backed provider.", approval = "approved for Phase 0.3 issue #41", tracking_issue = "https://github.com/eddiethedean/skarmory/issues/41", assertions = ["missing-provider-preserves-incomplete-coverage-without-descriptor-evidence", "source-provider-leaves-the-ordinary-field-reportable", "candidate-reports-agree-across-cache-and-worker-settings"] }
 audit_cohort = "framework-and-binding"
 audit_workstream = "42"
 audit_reference = ["darwin-arm64-cp311:passed"]

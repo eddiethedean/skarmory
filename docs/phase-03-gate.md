@@ -397,12 +397,13 @@ replays the original assertions with uncached, cold single-worker, and warm
 multi-worker reports.
 
 The frozen missing-provider fixture expects a complete scan after importing
-`foreign.property` without supplying that module. Its diagnostic replay
+`foreign.property` without supplying that module. Its reviewed replacement
 keeps the failed original assertion and confirms that CPython raises
 `ModuleNotFoundError`. A source-backed control keeps the original app bytes,
 supplies the provider, and confirms that the ordinary class field is
-reportable. The diagnostic carries no release credit pending replacement
-review under #41.
+reportable. The #41 replacement requires both isolated CPython outcomes,
+the native coverage and field evidence, and matching cache and worker
+results.
 
 ### Closure safety audit
 

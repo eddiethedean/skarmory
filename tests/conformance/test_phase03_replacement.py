@@ -6,6 +6,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from check_dead_code_gate import verify_preview_result
 import phase03_mixed_registry as mixed_registry
+import phase03_property_provider_review as property_provider
 from phase03_replacement import (
     FASTAPI_ASSERTIONS,
     FASTAPI_CASE,
@@ -19,6 +20,53 @@ from phase03_replacement import (
 
 
 class ReviewedReplacementTests(unittest.TestCase):
+    def test_property_provider_requires_frozen_failure_and_runtime_controls(self):
+        case_id = property_provider.CASE
+        _, _, frozen, replacement = contract(case_id)
+        prerequisites = original_prerequisites(case_id)
+        case = {
+            "id": case_id, "assertions": frozen, "prerequisites": prerequisites,
+            "reviewed_replacement": {"assertions": replacement},
+        }
+        result = {
+            "reference_status": "passed", "reference_assertions": frozen,
+            "status": "passed", "assertions": replacement,
+            "prerequisites": dict.fromkeys(prerequisites, "passed"),
+            "original_candidate_status": "failed", "original_candidate_assertions": frozen[:1],
+            "candidate_failed_assertion": frozen[1],
+            "replacement_evidence": {
+                "fixture_sha256": property_provider.FIXTURE,
+                "runtime_original": ["ModuleNotFoundError", "foreign"],
+                "runtime_control": ["int", 7],
+                "cache_equivalence": [[True, True], [True, True]],
+                "original": {
+                    "paths": ["app.py"], "definitions": [["app.py", 3, 5, None]],
+                    "coverage": {
+                        "status": "incomplete", "selected_files": 1, "extracted_files": 1,
+                        "issues": [{"kind": "unresolved_call", "path": "app.py", "line": 3}],
+                    },
+                },
+                "control": {
+                    "paths": ["app.py", "foreign.py"], "definitions": [["app.py", 3, 5, None]],
+                    "unused": [property_provider.FIELD],
+                    "coverage": {
+                        "status": "complete", "selected_files": 2, "extracted_files": 2, "issues": [],
+                    },
+                },
+            },
+        }
+        self.assertEqual(verify_preview_result(result, case), [])
+        self.assertTrue(verify_preview_result({**result, "candidate_failed_assertion": frozen[2]}, case))
+        for field, value in (
+            ("runtime_original", ["ModuleNotFoundError", "other"]),
+            ("runtime_control", ["property", None]),
+            ("cache_equivalence", [[True, True], [True, False]]),
+        ):
+            with self.subTest(field=field):
+                tampered = copy.deepcopy(result)
+                tampered["replacement_evidence"][field] = value
+                self.assertTrue(verify_preview_result(tampered, case))
+
     def test_mixed_framework_replacement_preserves_unscored_original_and_paired_results(self):
         registry = mixed_registry
         case_id = registry.FRAMEWORK

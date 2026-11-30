@@ -11,6 +11,7 @@ import phase03_open_receiver_review as open_receiver
 import phase03_assigned_receiver_review as assigned_receiver
 import phase03_enum_method_review as enum_method
 import phase03_opaque_callback_review as opaque_callback
+import phase03_property_provider_review as property_provider
 import phase03_parallel_dispatch_review as parallel_dispatch
 import phase03_parameter_contract_review as parameter_contract
 import phase03_runtime_name_review as runtime_name
@@ -80,6 +81,8 @@ def contract(case_id):
         return "sdk", enum_method.SOURCE, enum_method.FROZEN, enum_method.ASSERTIONS
     if case_id in opaque_callback.CASES:
         return "sdk", opaque_callback.SOURCE, opaque_callback.FROZEN, opaque_callback.ASSERTIONS
+    if case_id == property_provider.CASE:
+        return "sdk", property_provider.SOURCE, property_provider.FROZEN, property_provider.ASSERTIONS
     if case_id in runtime_name.CASES:
         return runtime_name.contract(case_id)
     if case_id in open_receiver.CASES:
@@ -122,6 +125,8 @@ def original_prerequisites(case_id):
         return enum_method.PREREQUISITES
     if case_id in opaque_callback.CASES:
         return opaque_callback.prerequisites(case_id)
+    if case_id == property_provider.CASE:
+        return property_provider.PREREQUISITES
     if case_id in runtime_name.CASES:
         return runtime_name.PREREQUISITES
     if case_id in open_receiver.CASES:
@@ -195,6 +200,12 @@ def _replacement_evidence(case_id, result):
             return []
         return fastapi_assertions(replacement, result.get("native_test"))
     _, _, frozen, _ = details
+    if case_id == property_provider.CASE:
+        if (result.get("original_candidate_status") != "failed"
+            or result.get("candidate_failed_assertion") != frozen[1]
+            or result.get("original_candidate_assertions") != frozen[:1]):
+            return []
+        return property_provider.assertions(replacement)
     if case_id == assigned_receiver.CASE:
         if (result.get("original_candidate_status") != "failed"
             or result.get("candidate_failed_assertion") != frozen[-1]
@@ -396,6 +407,8 @@ def sdk_observations(case_id, path, options, original, scan, python):
         return enum_method.observe(path, options, original, scan, python)
     if case_id in opaque_callback.CASES:
         return opaque_callback.observe(case_id, path, options, original, scan, python)
+    if case_id == property_provider.CASE:
+        return property_provider.observe(path, options, original, scan, python)
     if case_id in runtime_name.CASES:
         return runtime_name.observe(case_id, path, options, original, scan, python)
     if case_id in open_receiver.CASES:
