@@ -221,12 +221,13 @@ def verify_class_binding_evidence(case, report):
         if len(expected) != int(expected_name is not None) or attached != expected or dispatched != expected:
             raise ValueError("Native Future evidence attached or dispatched a different callback")
     elif case["source"] == _TYPING_SOURCE:
-        if not any(row["name"] == "app.Repo" and row.get("declaration") == "typing_protocol"
-                   for row in definitions) or any(
-            row["name"].rsplit(".", 1)[-1] in {"STALE", "forgotten"}
+        protocol_replaced = "typing.Protocol = Parent" in case["id"]
+        native_classes = {row["name"] for row in definitions if row.get("declaration") == "typing_protocol"}
+        if native_classes != (set() if protocol_replaced else {"app.Repo"}) or any(
+            row["name"].rsplit(".", 1)[-1] in {"STALE", "forgotten", "stale"}
             and row.get("declaration") == "typing_protocol_field" for row in definitions
         ):
-            raise ValueError("A non-attribute binding gained a native typing protocol field contract")
+            raise ValueError("A replaced provider or unrelated binding gained a native typing protocol contract")
     elif case["source"] == _PROPERTY_SOURCE and "test_source_owned_base_class_hooks" in case["id"]:
         metaclass = "class Meta(type)" in case["id"]
         name = "app.Meta.__new__" if metaclass else "app.Base.__init_subclass__"
@@ -332,11 +333,15 @@ def _verify_rule_scope(target, options, report, scan):
             raise ValueError("The pinned SKY-UC001 ignore changed unrelated dead-code findings")
 
 
-def qualification_report(case, path, options, report, scan=None):
+def qualification_report(case, path, options, report, scan=None, *, allow_incomplete=False):
     """Prove admission of the exact pinned inputs and project only the required report fields."""
     target = Path(path).resolve()
     key = case["id"]
-    _exact_coverage(target, report, require_complete=key not in TYPE_SDK_ABSTENTIONS and key != UNRESOLVED_RECEIVER)
+    _exact_coverage(
+        target, report,
+        require_complete=not allow_incomplete and key not in TYPE_SDK_ABSTENTIONS
+        and key != UNRESOLVED_RECEIVER,
+    )
     if "grep_verify" in options and (
         report["analysis_summary"]["grep_verify"]["enabled"] is not options["grep_verify"]
     ):

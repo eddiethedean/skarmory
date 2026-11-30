@@ -23,6 +23,12 @@ MIXED_REGISTRY_CASES = frozenset(
     f"{TYPE_REGISTRY_SOURCE}::{name}"
     for name in ("extreme-grounding-framework-dead-code", "static-blind-plugin-dispatch-dead-code")
 )
+PROTOCOL_FIELD_CASES = frozenset(
+    f"{TYPE_REGISTRY_SOURCE}::corpus-protocol-fields-{name}"
+    for name in ("alias", "local", "native", "source")
+)
+BASE_PROTOCOL_CORPUS = f"{CORPUS_SOURCE}::python-base-class-protocol-members"
+CLASS_PROTOCOL_PROOF = "native-class-protocol-evidence-and-cache"
 FINITE_REGISTRY_PROOF = "native-finite-registry-targets-and-cache"
 FINITE_REGISTRY_CASES = {
     f"{BENCHMARK_SOURCE}::decorator-factory-registry": {
@@ -36,7 +42,7 @@ FINITE_REGISTRY_CASES = {
 CORPUS_CASES = frozenset(
     f"{CORPUS_SOURCE}::{name}"
     for name in ("python-public-api-exports", "python-pyproject-entrypoint", "python-type-checking-imports", "python-dotted-path-registry")
-)
+) | {BASE_PROTOCOL_CORPUS}
 DISPATCH_BENCHMARKS = {
     "finite-globals-dispatch": {("app.scale_a", "app.transform")},
     "finite-inherited-method-registry": {("app.Formatter.render_a", "app.Formatter.render"), ("app.Formatter.render_b", "app.Formatter.render")},
@@ -63,7 +69,7 @@ BENCHMARK_CASES = frozenset(
                  "package-entrypoints", "dynamic-registry-used", "local-registration-decorator-entrypoints", "decorator-factory-registry",
                  *_DEFAULT_CONFIDENCE_CASES, "string-named-backend-dispatch")
 )
-MANIFEST_CASES = CORPUS_CASES | BENCHMARK_CASES | TYPE_REGISTRY_CASES | MIXED_REGISTRY_CASES
+MANIFEST_CASES = CORPUS_CASES | BENCHMARK_CASES | TYPE_REGISTRY_CASES | MIXED_REGISTRY_CASES | PROTOCOL_FIELD_CASES
 
 CORPUS_ABSENT = "test/test_corpus_ci.py::test_manifest_runner_reports_absent_violation"
 CORPUS_SCOPE = (
@@ -242,6 +248,65 @@ def _finite_registry_evidence(case_id, report):
     return result
 
 
+def _class_protocol_evidence(case_id, report):
+    metadata = "callback_metadata_read"
+    future = "future_callback_dispatch"
+    expected = {
+        "corpus-protocol-fields-alias": {
+            metadata: {("adapter.py", 7, "adapter.Observer.attach.invoke_record"),
+                       ("adapter.py", 11, "adapter.Observer.attach.Entry.runTest")},
+            future: {("adapter.py", 14, "adapter.Observer.attach.complete")},
+        },
+        "corpus-protocol-fields-local": {
+            metadata: set(),
+            future: {("adapter.py", 10, "adapter.attach.complete")},
+        },
+        "corpus-protocol-fields-native": {
+            metadata: {("adapter.py", 15, "adapter.attach.Entry.runTest")},
+            future: {("adapter.py", 24, "adapter.attach.complete")},
+            "asyncio_event_loop_task": {("adapter.py", 31, "adapter.perform")},
+        },
+        "corpus-protocol-fields-source": {
+            metadata: {("adapter.py", 12, "adapter.publish.Entry.render_summary")},
+            future: set(),
+        },
+        "python-base-class-protocol-members": {
+            "twisted_http_dispatch": {
+                ("cmdpkg/site.py", 6, "cmdpkg.site.Status.render_GET"),
+                ("cmdpkg/site.py", 14, "cmdpkg.site.Action.render_POST"),
+            },
+            "framework_class_attribute_declaration": {
+                ("cmdpkg/build.py", 5, "cmdpkg.build.build_cmdclass.cmd_report.description"),
+                ("cmdpkg/build.py", 6, "cmdpkg.build.build_cmdclass.cmd_report.user_options"),
+                ("cmdpkg/build.py", 7, "cmdpkg.build.build_cmdclass.cmd_report.boolean_options"),
+                ("cmdpkg/build.py", 10, "cmdpkg.build.build_cmdclass.cmd_report.initialize_options"),
+                ("cmdpkg/build.py", 13, "cmdpkg.build.build_cmdclass.cmd_report.finalize_options"),
+                ("cmdpkg/build.py", 16, "cmdpkg.build.build_cmdclass.cmd_report.run"),
+                ("cmdpkg/toplevel.py", 5, "cmdpkg.toplevel.cmd_clean.user_options"),
+                ("cmdpkg/toplevel.py", 6, "cmdpkg.toplevel.cmd_clean.negative_opt"),
+                ("cmdpkg/toplevel.py", 9, "cmdpkg.toplevel.cmd_clean.initialize_options"),
+                ("cmdpkg/toplevel.py", 12, "cmdpkg.toplevel.cmd_clean.finalize_options"),
+                ("cmdpkg/toplevel.py", 15, "cmdpkg.toplevel.cmd_clean.run"),
+                ("cmdpkg/settings.py", 7, "cmdpkg.settings.Settings.Config"),
+            },
+        },
+    }[case_id]
+    report_rows = report["dead_code_evidence"]["symbols"]
+    observed = {
+        kind: {(row["file"], row["line"], row["qualified_name"]) for row in report_rows
+               if any(event["kind"] == kind for event in row["evidence"])}
+        for kind in expected
+    }
+    if observed != expected:
+        raise ValueError(f"{case_id}: unexpected native class protocol evidence {observed}")
+    if future in expected:
+        attached = {(row["file"], row["line"], row["name"]) for row in report["definitions"].values()
+                    if row.get("declaration") == "future_callback_attachment"}
+        if attached != expected[future]:
+            raise ValueError(f"{case_id}: native attachment does not match the registered callback")
+    return {kind: sorted(rows) for kind, rows in observed.items()}
+
+
 def run_manifest_cases(args, cases, scan_candidate):
     """Run only the exact selected manifest cases and preserve scorer results."""
     from skylos.benchmarks import corpus_ci, dead_code
@@ -275,6 +340,7 @@ def run_manifest_cases(args, cases, scan_candidate):
         registry = None
         dispatch = None
         parameter_contracts = None
+        class_protocol = None
         original_native = None
         scan_options = None
         replacement = (case_id in MIXED_REGISTRY_CASES or case_id == unnamed_receiver.BENCHMARK) and "reviewed_replacement" in case
@@ -285,7 +351,7 @@ def run_manifest_cases(args, cases, scan_candidate):
             return mixed_registry.unscored_original(case_id, outcome)
 
         def analyze(path, **options):
-            nonlocal calls, registry, dispatch, parameter_contracts, original_native, scan_options
+            nonlocal calls, registry, dispatch, parameter_contracts, class_protocol, original_native, scan_options
             calls += 1
             if _fixture_files(Path(path)) != expected_files:
                 raise ValueError("staged benchmark files differ from the pinned fixture tree")
@@ -316,6 +382,11 @@ def run_manifest_cases(args, cases, scan_candidate):
                     dispatch = sorted(targets)
                 if name == PARAMETER_BENCHMARK:
                     parameter_contracts = verify_parameter_contracts(report)
+                    verify_cache_and_workers(path, native_options, report, lambda project, settings: json.loads(
+                        scan_candidate(args.sdk_python, project, settings)
+                    ))
+                if case_id in PROTOCOL_FIELD_CASES or case_id == BASE_PROTOCOL_CORPUS:
+                    class_protocol = _class_protocol_evidence(name, report)
                     verify_cache_and_workers(path, native_options, report, lambda project, settings: json.loads(
                         scan_candidate(args.sdk_python, project, settings)
                     ))
@@ -355,6 +426,7 @@ def run_manifest_cases(args, cases, scan_candidate):
             FINITE_REGISTRY_PROOF: registry is not None,
             DISPATCH_PROOF: dispatch is not None,
             PARAMETER_PROOF: parameter_contracts is not None,
+            CLASS_PROTOCOL_PROOF: class_protocol is not None,
             "present and absent corpus categories, exact location ranges for object labels": corpus and passed,
             "simple kind/file/symbol match, strict_labels=false, original max_seconds when specified": (
                 not corpus and (passed or replacement and unscored_original(outcome))
@@ -377,6 +449,8 @@ def run_manifest_cases(args, cases, scan_candidate):
             result["dispatch"] = dispatch
         if parameter_contracts is not None:
             result["parameter_contracts"] = parameter_contracts
+        if class_protocol is not None:
+            result["class_protocol"] = class_protocol
         if replacement and args.mode == "candidate":
             def scan(project, settings):
                 return json.loads(scan_candidate(args.sdk_python, project, settings))

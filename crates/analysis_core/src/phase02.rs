@@ -140,6 +140,7 @@ struct Finding {
     line: usize,
     column: usize,
     method_owner: Option<[usize; 2]>,
+    function_local_class: bool,
     declaration_whitelist: Option<&'static str>,
     confidence: u8,
     deprecated_api: bool,
@@ -289,6 +290,8 @@ struct Diagnostic {
     #[serde(skip)]
     method_owner: Option<[usize; 2]>,
     #[serde(skip)]
+    function_local_class: bool,
+    #[serde(skip)]
     identity_name: String,
     dead_code_evidence: Vec<DecisionEvidence>,
     #[serde(skip)]
@@ -348,6 +351,7 @@ impl Diagnostic {
             report_scope: None,
             identity_name: finding.identity_name,
             method_owner: finding.method_owner,
+            function_local_class: finding.function_local_class,
             dead_code_evidence: vec![DecisionEvidence {
                 kind: finding.reason,
                 role: "supports_dead",
@@ -390,6 +394,7 @@ impl Categories {
         let class_locations: BTreeMap<_, _> = self
             .unused_classes
             .iter()
+            .filter(|class| !class.function_local_class)
             .map(|class| {
                 (
                     (class.file.as_str(), [class.line, class.column]),
@@ -1073,7 +1078,7 @@ fn scan_selected(
         FactCache::for_project(
             directory,
             if project_wildcards {
-                "phase03-module-v77/ruff-0.0.12/py311/utf8-universal"
+                "phase03-module-v78/ruff-0.0.12/py311/utf8-universal"
             } else {
                 "phase02-module-v39/ruff-0.0.12/py311/utf8-universal"
             },

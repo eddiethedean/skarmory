@@ -384,6 +384,26 @@ original network-server fixture registers an instance without dispatching
 it, and the original sink lacks the `flush` method that CPython calls at
 shutdown. Their original coverage and scorer outcomes remain in the receipts.
 
+### Descriptor, class, and protocol qualification
+
+Issue #188 assigns 147 variants. The mapped cases exercise property factory
+binding and mutation, constructor and class-creation hooks, typing and ctypes
+declarations, and callback attachment and dispatch. The four protocol-field
+benchmarks check the exact metadata owners and distinguish a registered
+callback from one reached through a Future completion. The base-class corpus
+checks Twisted resource registration, setuptools and distutils command
+options, and Pydantic's nested configuration class. The installed SDK
+replays the original assertions with uncached, cold single-worker, and warm
+multi-worker reports.
+
+The frozen missing-provider fixture expects a complete scan after importing
+`foreign.property` without supplying that module. Its diagnostic replay
+keeps the failed original assertion and confirms that CPython raises
+`ModuleNotFoundError`. A source-backed control keeps the original app bytes,
+supplies the provider, and confirms that the ordinary class field is
+reportable. The diagnostic carries no release credit pending replacement
+review under #41.
+
 ### Closure safety audit
 
 The release inventory requires all 26 cases in the pinned Skylos 5.7.0

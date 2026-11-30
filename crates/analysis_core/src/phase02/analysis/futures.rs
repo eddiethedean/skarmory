@@ -9,11 +9,15 @@ pub(super) const DISPATCH: &str = "future_callback_dispatch";
 pub(super) struct Future {
     pub(super) site: Object,
     completed_by_executor: bool,
+    task: Option<(Object, SymbolId)>,
 }
 
 pub(super) const FUTURE_MODULE: &str = "concurrent.futures";
 pub(super) const FUTURE_CLASS: &str = "concurrent.futures.Future";
 pub(super) const THREAD_POOL: &str = "concurrent.futures.ThreadPoolExecutor";
+pub(super) const EVENT_LOOP: &str = "asyncio.base_events.BaseEventLoop";
+pub(super) const ASYNC_FUTURE: &str = "asyncio.futures.Future";
+pub(super) const ASYNC_TASK: &str = "asyncio.tasks.Task";
 
 pub(super) struct DefaultExecutor<'a> {
     pub(super) default_parameter: SymbolId,
@@ -252,7 +256,166 @@ impl<'a> Graph<'a> {
         Value::Future(Future {
             site: (self.scopes[scope].file, at.line, at.column),
             completed_by_executor: submitted,
+            task: None,
         })
+    }
+
+    pub(super) fn new_event_loop(
+        &self,
+        scope: ScopeId,
+        before: Location,
+        at: Location,
+    ) -> Option<Value> {
+        (self.full_phase03_sources
+            && self.terminal_proofs
+            && scope == self.scopes[scope].file
+            && self.native_class_provider_available("asyncio")
+            && self
+                .imported_module_write("asyncio", (scope, before))
+                .is_none()
+            && ["asyncio", "asyncio.events"].into_iter().all(|module| {
+                self.module_member_write(module, "new_event_loop", (scope, before))
+                    .is_none()
+            }))
+        .then_some(Value::EventLoop((scope, at.line, at.column)))
+    }
+
+    pub(super) fn event_loop_method(
+        &self,
+        site: Object,
+        method: &str,
+        access: (ScopeId, Location),
+    ) -> Value {
+        if matches!(method, "create_task" | "run_until_complete" | "close")
+            && self.unchanged_class_provider(EVENT_LOOP, method, access)
+        {
+            Value::EventLoopMethod(site, method.into())
+        } else {
+            Value::Unknown
+        }
+    }
+
+    pub(super) fn event_loop_task(
+        &mut self,
+        event_loop: Object,
+        call: CallArguments<'_>,
+    ) -> Option<Future> {
+        let [coroutine] = call.positional else {
+            return None;
+        };
+        if call.scope != self.scopes[call.scope].file
+            || event_loop.0 != call.scope
+            || !call.keywords.is_empty()
+            || !self.unchanged_class_provider(ASYNC_TASK, "__init__", (call.scope, call.before))
+        {
+            return None;
+        }
+        let Value::Coroutine(invocation) = self.probe_identity(call.scope, coroutine, call.before)
+        else {
+            return None;
+        };
+        let Binding::Definition(definition, _) = self.symbols[invocation.target].binding else {
+            return None;
+        };
+        if invocation.verified
+            || !definition.parameters.is_empty()
+            || !definition.decorators.is_empty()
+            || !matches!(&coroutine.kind, ExpressionKind::Call { arguments, keywords, .. }
+                if arguments.is_empty() && keywords.is_empty())
+        {
+            return None;
+        }
+        Some(Future {
+            site: (call.scope, call.at.line, call.at.column),
+            completed_by_executor: false,
+            task: Some((event_loop, invocation.target)),
+        })
+    }
+
+    pub(super) fn guarded_event_loop_run(
+        &mut self,
+        scope: ScopeId,
+        run: &Expression,
+        handler: &Expression,
+        before: Location,
+    ) -> bool {
+        let ExpressionKind::Call {
+            function,
+            arguments,
+            keywords,
+        } = &run.kind
+        else {
+            return false;
+        };
+        let [argument] = arguments.as_slice() else {
+            return false;
+        };
+        let Value::EventLoopMethod(event_loop, method) =
+            self.probe_identity(scope, function, before)
+        else {
+            return false;
+        };
+        if method != "run_until_complete"
+            || !keywords.is_empty()
+            || scope != self.scopes[scope].file
+            || self.branch_depth != 0
+        {
+            return false;
+        }
+        let Value::Future(future) = self.probe_identity(scope, argument, before) else {
+            return false;
+        };
+        let Some((owner, coroutine)) = future.task else {
+            return false;
+        };
+        let Binding::Definition(definition, body) = self.symbols[coroutine].binding else {
+            return false;
+        };
+        let [
+            Statement {
+                kind: StatementKind::Raise(Some(exception)),
+                at: raised,
+            },
+        ] = body_without_docstring(definition)
+        else {
+            return false;
+        };
+        let ExpressionKind::Call {
+            function: exception_type,
+            ..
+        } = &exception.kind
+        else {
+            return false;
+        };
+        if event_loop != owner
+            || self.closed_event_loops.contains(&event_loop)
+            || !self.known_exception_value(
+                CallArguments {
+                    scope: body,
+                    before: *raised,
+                    at: exception.at,
+                    positional: &[],
+                    keywords: &[],
+                },
+                exception,
+            )
+            || !matches!(self.probe_identity(scope, handler, before), Value::Provider(caught)
+                if matches!(self.probe_identity(body, exception_type, *raised),
+                    Value::Provider(raised) if raised == caught))
+        {
+            return false;
+        }
+        self.walk_expression(scope, function, before, true);
+        self.walk(scope, argument, before);
+        self.walk(scope, handler, before);
+        self.invoke(
+            scope,
+            Invocation::ordinary(coroutine),
+            "asyncio_event_loop_task",
+            "certain",
+            run.at,
+        );
+        self.complete_native_future(scope, future, run.at)
     }
 
     pub(super) fn unchanged_future_provider(
@@ -276,7 +439,15 @@ impl<'a> Graph<'a> {
         member: &str,
         access: (ScopeId, Location),
     ) -> Value {
-        if !matches!(member, "add_done_callback" | "set_result" | "result") {
+        if !matches!(
+            member,
+            "add_done_callback"
+                | "set_result"
+                | "set_exception"
+                | "result"
+                | "exception"
+                | "cancelled"
+        ) {
             return Value::Unknown;
         }
         match self.future_instance_write(future.site, member, access) {
@@ -284,10 +455,14 @@ impl<'a> Graph<'a> {
             Some(_) => return Value::Unknown,
             None => {}
         }
-        if self
-            .module_member_write(FUTURE_CLASS, member, access)
-            .is_some()
-        {
+        if if future.task.is_some() {
+            [ASYNC_FUTURE, ASYNC_TASK]
+                .into_iter()
+                .any(|provider| self.module_member_write(provider, member, access).is_some())
+        } else {
+            self.module_member_write(FUTURE_CLASS, member, access)
+                .is_some()
+        } {
             return Value::Unknown;
         }
         Value::FutureMethod(future, member.into())
@@ -306,7 +481,16 @@ impl<'a> Graph<'a> {
         let [parameter] = definition.parameters.as_slice() else {
             return false;
         };
-        if (scope != self.scopes[scope].file && !self.default_executor_consumer(scope))
+        let forwarded = self
+            .protocol_parameters
+            .iter()
+            .any(|(&parameter, &argument)| {
+                self.symbols[parameter].scope == scope
+                    && argument == class_protocols::Argument::Future(future)
+            });
+        if (scope != self.scopes[scope].file
+            && !self.default_executor_consumer(scope)
+            && !forwarded)
             || future.site.0 != self.scopes[scope].file
             || self.branch_depth != 0
             || definition.kind != DefinitionKind::Function
@@ -321,10 +505,8 @@ impl<'a> Graph<'a> {
         }
         self.edge(scope, target, ATTACHMENT, "certain");
         self.declaration_contracts.insert(target, ATTACHMENT);
-        if definition.decorators.len() == 1 {
-            let argument = self.by_location[&(body, parameter.at.line, parameter.at.column)];
-            self.future_callback_parameters.insert(argument, future);
-        }
+        let argument = self.by_location[&(body, parameter.at.line, parameter.at.column)];
+        self.future_callback_parameters.insert(argument, future);
         self.future_callbacks
             .entry(future)
             .or_default()
@@ -360,10 +542,11 @@ impl<'a> Graph<'a> {
                             if definition.decorators.is_empty())
                         && self.future_callback(call.scope, future, invocation.target, call.at))
             }
-            ("set_result", [_])
+            ("set_result" | "set_exception", [value])
                 if call.scope == self.scopes[call.scope].file
-                    && future.site.0 == call.scope
+                    && future.site.0 == call.scope && future.task.is_none()
                     && self.branch_depth == 0
+                    && (member == "set_result" || self.known_exception_value(call, value))
                     && self.scopes[call.scope].body.iter().any(|statement| {
                         position(statement.at) == position(call.before)
                             && matches!(&statement.kind, StatementKind::Evaluate(_))
@@ -388,40 +571,54 @@ impl<'a> Graph<'a> {
                     );
                     return true;
                 }
-                if !self.completed_futures.insert(future) {
-                    self.scope_issue(
-                        call.scope,
-                        call.at,
-                        "future_already_completed",
-                        "setting the result raises because the future is already completed",
-                    );
-                    return true;
-                }
-                let callbacks: Vec<_> = self
-                    .future_callbacks
-                    .get(&future)
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .collect();
-                for target in callbacks {
-                    self.invoke(
-                        call.scope,
-                        Invocation::ordinary(target),
-                        DISPATCH,
-                        "certain",
-                        call.at,
-                    );
-                }
-                true
+                self.complete_native_future(call.scope, future, call.at)
             }
-            ("result", []) => self.scopes[call.scope].owner.is_some_and(|owner| {
+            ("result" | "exception" | "cancelled", []) => self.scopes[call.scope].owner.is_some_and(|owner| {
                 matches!(self.symbols[owner].binding, Binding::Definition(definition, _)
-                    if definition.decorators.len() == 1)
+                    if matches!(definition.parameters.as_slice(), [parameter]
+                        if self.future_callback_parameters.get(&self.by_location[&(call.scope, parameter.at.line, parameter.at.column)]) == Some(&future)))
                     && self.declaration_contracts.get(&owner) == Some(&ATTACHMENT)
             }),
             _ => false,
         }
+    }
+
+    fn complete_native_future(&mut self, scope: ScopeId, future: Future, at: Location) -> bool {
+        if !self.completed_futures.insert(future) {
+            self.scope_issue(
+                scope,
+                at,
+                "future_already_completed",
+                "the future is already completed",
+            );
+        } else {
+            let callbacks = self
+                .future_callbacks
+                .get(&future)
+                .cloned()
+                .unwrap_or_default();
+            for target in callbacks {
+                self.invoke(scope, Invocation::ordinary(target), DISPATCH, "certain", at);
+            }
+        }
+        true
+    }
+
+    fn known_exception_value(&mut self, call: CallArguments<'_>, value: &Expression) -> bool {
+        let ExpressionKind::Call {
+            function,
+            arguments,
+            keywords,
+        } = &value.kind
+        else {
+            return false;
+        };
+        keywords.is_empty()
+            && arguments.iter().all(closures::inert_default)
+            && matches!(self.probe_identity(call.scope, function, call.before), Value::Provider(provider)
+                if provider.strip_prefix("builtins.").is_some_and(|class|
+                    matches!(class, "ValueError" | "TypeError" | "RuntimeError" | "Exception")
+                    && self.module_member_write("builtins", class, (call.scope, call.before)).is_none()))
     }
 }
 

@@ -14097,6 +14097,55 @@ fn phase03_reports_the_dead_class_without_duplicate_method_findings() {
 }
 
 #[test]
+fn imported_property_needs_provider_source_before_classifying_the_slot() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::write(
+        project.path().join("app.py"),
+        "from application_factory import property\n\
+         class Model:\n    setting = property(None)\n\
+         print(Model())\n",
+    )
+    .unwrap();
+
+    for cache_path in [None, Some(cache.path())] {
+        let output = scan_with_exit(project.path(), None, cache_path, 2);
+        assert!(
+            output["coverage"]["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| {
+                    row["kind"] == "unresolved_call" && row["path"] == "app.py" && row["line"] == 3
+                })
+        );
+        assert!(
+            !output["definitions"]
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|row| {
+                    row["name"] == "app.Model.setting"
+                        && row["declaration"] == "property_descriptor"
+                })
+        );
+    }
+
+    fs::write(
+        project.path().join("application_factory.py"),
+        "def property(value):\n    return 7\n",
+    )
+    .unwrap();
+    let resolved = scan(project.path());
+    assert!(findings(&resolved, "unused_variables").contains(&"app.Model.setting"));
+    for _ in 0..2 {
+        let mut cached = scan_with_settings(project.path(), None, Some(cache.path()));
+        cached.as_object_mut().unwrap().remove("cache");
+        assert_eq!(cached, resolved);
+    }
+}
+
+#[test]
 fn typer_callback_discovery_requires_the_real_reached_owner() {
     let project = tempfile::tempdir().unwrap();
     fs::write(

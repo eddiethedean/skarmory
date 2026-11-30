@@ -391,6 +391,8 @@ impl Graph<'_> {
                 | FrameworkClassRole::TraitletsConfigurable
                 | FrameworkClassRole::Unittest
                 | FrameworkClassRole::UnittestAsync
+                | FrameworkClassRole::PackagingCommand
+                | FrameworkClassRole::TwistedResource
                 | FrameworkClassRole::DjangoTestCase
                 | FrameworkClassRole::DjangoDatabaseTestCase => (None, &[][..], false),
                 FrameworkClassRole::DjangoAppConfig | FrameworkClassRole::DjangoCommand => {
@@ -451,6 +453,9 @@ impl Graph<'_> {
                 continue;
             };
             self.collect_framework_class_attributes(class, class_scope, role);
+            if role == FrameworkClassRole::PydanticModel {
+                self.collect_pydantic_config_class(class, class_scope);
+            }
             if role == FrameworkClassRole::DjangoModelForm {
                 self.retain_django_model_form_help_texts(class);
             }
@@ -519,6 +524,32 @@ impl Graph<'_> {
     ) {
         let (names, kind): (&[&str], _) = match role {
             FrameworkClassRole::BuiltinDict => (&["get", "keys"], BUILTIN_OVERRIDE_DECLARATION),
+            FrameworkClassRole::PackagingCommand => {
+                let source = &self.symbols[class];
+                let Binding::Definition(definition, _) = source.binding else {
+                    return;
+                };
+                let [base] = definition.bases.as_slice() else {
+                    return;
+                };
+                if !matches!(self.class_base(source.scope, base, definition.name.at, 0),
+                    Value::Provider(name) if framework_class_provider(&name) == Some(role))
+                {
+                    return;
+                }
+                (
+                    &[
+                        "user_options",
+                        "boolean_options",
+                        "negative_opt",
+                        "description",
+                        "initialize_options",
+                        "finalize_options",
+                        "run",
+                    ],
+                    CLASS_ATTRIBUTE_DECLARATION,
+                )
+            }
             FrameworkClassRole::StdlibAstVisitor => {
                 (&["generic_visit"], CLASS_ATTRIBUTE_DECLARATION)
             }
@@ -2221,6 +2252,7 @@ impl Graph<'_> {
                 bound_class: None,
                 values,
                 forwarded: BTreeMap::new(),
+                list_arguments: BTreeSet::new(),
                 fresh_provider: None,
                 fresh_scalar_receiver: None,
                 verified: false,

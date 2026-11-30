@@ -227,13 +227,25 @@ impl<'a> Graph<'a> {
         let ExpressionKind::Member(base, method) = &function.kind else {
             return None;
         };
-        if !call.keywords.is_empty() || !matches!(method.as_str(), "format" | "join" | "split") {
+        if !call.keywords.is_empty()
+            || !matches!(method.as_str(), "format" | "join" | "split" | "lower")
+        {
             return None;
         }
-        let [argument] = call.positional else {
+        let Value::Text(receiver) = self.identity(call.scope, base, call.before, depth + 1) else {
             return None;
         };
-        let Value::Text(receiver) = self.identity(call.scope, base, call.before, depth + 1) else {
+        if method == "lower"
+            && call.positional.is_empty()
+            && receiver.is_ascii()
+            && receiver.len() <= MAX_TEXT_BYTES
+        {
+            return Some(TextCall {
+                value: Value::Text(receiver.to_ascii_lowercase()),
+                enum_projection: None,
+            });
+        }
+        let [argument] = call.positional else {
             return None;
         };
         if method == "join" {
@@ -386,6 +398,17 @@ impl<'a> Graph<'a> {
         call: CallArguments<'_>,
     ) -> bool {
         let Some(result) = self.literal_text_call(function, call, 0) else {
+            if let Some(parameter) = self.text_lower_parameter(function, call)
+                && self.normalizes_property_parameter(call.scope, call.before, parameter)
+            {
+                self.walk_expression(call.scope, function, call.before, true);
+                self.text_parameter_calls.push(ParameterCall {
+                    scope: call.scope,
+                    parameter,
+                    at: call.at,
+                });
+                return true;
+            }
             return false;
         };
         self.walk_expression(call.scope, function, call.before, true);
@@ -394,9 +417,26 @@ impl<'a> Graph<'a> {
             self.read
                 .extend(projection.members.into_iter().map(|(symbol, _)| symbol));
         } else {
-            self.walk(call.scope, &call.positional[0], call.before);
+            for argument in call.positional {
+                self.walk(call.scope, argument, call.before);
+            }
         }
         true
+    }
+
+    pub(super) fn text_lower_parameter(
+        &self,
+        function: &Expression,
+        call: CallArguments<'_>,
+    ) -> Option<SymbolId> {
+        let ExpressionKind::Member(base, method) = &function.kind else {
+            return None;
+        };
+        if method != "lower" || !call.positional.is_empty() || !call.keywords.is_empty() {
+            return None;
+        }
+        self.parameter_binding(call.scope, base, call.before)
+            .filter(|&parameter| self.symbols[parameter].scope == call.scope)
     }
 }
 

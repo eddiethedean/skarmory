@@ -1344,6 +1344,7 @@ expires = "not a date"
             line: 1,
             column: 1,
             method_owner: None,
+            function_local_class: false,
             declaration_whitelist: None,
             confidence: 90,
             deprecated_api: false,

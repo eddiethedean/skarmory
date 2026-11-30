@@ -173,6 +173,10 @@ pub enum StatementKind {
         fallback: Vec<Statement>,
         otherwise: Vec<Statement>,
     },
+    GuardedEventLoopRun {
+        run: Expression,
+        handler: Expression,
+    },
     Assign {
         names: Vec<Name>,
         value: Option<Expression>,
@@ -1475,6 +1479,61 @@ impl Lowering<'_> {
         otherwise: Vec<Statement>,
         depth: usize,
     ) -> Result<Vec<Statement>, FrontendError> {
+        if self.4 {
+            let (prefix, tail) = if let Expr::BoolOp(condition) = test
+                && condition.op == BoolOp::And
+                && otherwise.is_empty()
+                && let [leading @ .., tail] = condition.values.as_slice()
+                && !leading.is_empty()
+            {
+                (leading, tail)
+            } else {
+                (&[][..], test)
+            };
+            if let Expr::Compare(comparison) = tail
+                && let [op @ (CmpOp::Is | CmpOp::IsNot)] = comparison.ops.as_ref()
+                && let Expr::Named(named) = comparison.left.as_ref()
+                && let [right @ Expr::NoneLiteral(_)] = comparison.comparators.as_ref()
+            {
+                let mut statements = Vec::new();
+                let left = self.definition_header_assignment(named, &mut statements, depth)?;
+                let at = left.at;
+                statements.push(Statement {
+                    at,
+                    kind: StatementKind::If {
+                        test: Expression {
+                            at,
+                            kind: ExpressionKind::Compare {
+                                left: Box::new(left),
+                                right: Box::new(self.expression(right, depth)?),
+                                equal: *op == CmpOp::Is,
+                                identity: true,
+                            },
+                        },
+                        body,
+                        otherwise,
+                    },
+                });
+                if prefix.is_empty() {
+                    return Ok(statements);
+                }
+                // The assignment must not execute if a preceding operand is false.
+                return Ok(vec![Statement {
+                    at: start,
+                    kind: StatementKind::If {
+                        test: Expression {
+                            at: start,
+                            kind: ExpressionKind::Boolean {
+                                and: true,
+                                values: self.expressions(prefix, depth)?,
+                            },
+                        },
+                        body: statements,
+                        otherwise: Vec::new(),
+                    },
+                }]);
+            }
+        }
         let (at, prefix, test) = if let Expr::Named(named) = test {
             let name = self.target(&named.target)?;
             let prefix_at = self.0.locate(named.start());
@@ -2537,6 +2596,27 @@ impl Lowering<'_> {
                         module: module.into(),
                         level: 1,
                         optional: true,
+                    }
+                }
+                Stmt::Try(node)
+                    if self.4
+                        && self.1 == SyntaxScope::Module
+                        && !node.is_star
+                        && node.orelse.is_empty()
+                        && node.finalbody.is_empty()
+                        && let [Stmt::Expr(run)] = node.body.as_slice()
+                        && matches!(run.value.as_ref(), Expr::Call(call)
+                            if matches!(call.func.as_ref(), Expr::Attribute(method)
+                                if method.attr.as_str() == "run_until_complete"))
+                        && let [ExceptHandler::ExceptHandler(handler)] =
+                            node.handlers.as_slice()
+                        && handler.name.is_none()
+                        && matches!(handler.body.as_slice(), [Stmt::Pass(_)])
+                        && let Some(handler) = handler.type_.as_deref() =>
+                {
+                    StatementKind::GuardedEventLoopRun {
+                        run: expression(&run.value)?,
+                        handler: expression(handler)?,
                     }
                 }
                 Stmt::Try(node)

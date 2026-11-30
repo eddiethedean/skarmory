@@ -122,6 +122,10 @@ impl<'a> Python<'a> {
                         bindings = merge_bindings(success, fallback);
                     }
                 }
+                Stmt::GuardedEventLoopRun { run, handler } => {
+                    self.expression(run, &bindings);
+                    self.expression(handler, &bindings);
+                }
                 Stmt::Assign {
                     names,
                     value,

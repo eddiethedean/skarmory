@@ -84,6 +84,7 @@ pub(super) struct Mutations {
     source_receiver_writes: BTreeMap<SourceReceiver, Vec<SourceWrite>>,
     framework_escapes: BTreeMap<ReceiverKey, Vec<Write>>,
     modeled: BTreeSet<(ScopeId, [usize; 2])>,
+    ordered_typing_protocol: BTreeMap<ScopeId, Value>,
 }
 
 pub(super) const JSON_ENCODER_PROVIDERS: &[&str] = &[
@@ -105,6 +106,51 @@ fn proof_provider_members() -> impl Iterator<Item = (&'static str, &'static [&'s
         ("abc.ABC", &["__init_subclass__"]),
         ("enum", &["Enum", "EnumMeta", "EnumType"]),
         ("functools", &["cached_property"]),
+        ("asyncio", &["new_event_loop"]),
+        ("asyncio.events", &["new_event_loop"]),
+        ("asyncio.base_events", &["BaseEventLoop"]),
+        ("asyncio.tasks", &["Task"]),
+        ("asyncio.futures", &["Future"]),
+        (
+            futures::EVENT_LOOP,
+            &["create_task", "run_until_complete", "close"],
+        ),
+        (
+            futures::ASYNC_TASK,
+            &["__init__", "add_done_callback", "exception", "cancelled"],
+        ),
+        (
+            futures::ASYNC_FUTURE,
+            &["add_done_callback", "exception", "cancelled"],
+        ),
+        ("unittest", &["TestCase"]),
+        ("unittest.case", &["TestCase"]),
+        (
+            "unittest.TestCase",
+            &["__init__", "__new__", "shortDescription"],
+        ),
+        (
+            "unittest.case.TestCase",
+            &["__init__", "__new__", "shortDescription"],
+        ),
+        ("setuptools", &["Command"]),
+        ("setuptools._distutils.cmd", &["Command"]),
+        ("distutils.core", &["Command"]),
+        ("distutils.cmd", &["Command"]),
+        ("twisted.web.resource", &["Resource"]),
+        ("twisted.web.server", &["Site"]),
+        (
+            class_protocols::RESOURCE,
+            &[
+                "__init__",
+                "__new__",
+                "__init_subclass__",
+                "putChild",
+                "render",
+                "getChildWithDefault",
+            ],
+        ),
+        (class_protocols::SITE, &["__init__"]),
         ("unittest.mock", &["patch", "_patch", "_get_target"]),
         ("unittest.mock._patch", &["start", "__enter__"]),
         (
@@ -127,7 +173,10 @@ fn proof_provider_members() -> impl Iterator<Item = (&'static str, &'static [&'s
                 "__new__",
                 "add_done_callback",
                 "set_result",
+                "set_exception",
                 "result",
+                "exception",
+                "cancelled",
             ],
         ),
         (futures::THREAD_POOL, &["__init__", "__new__", "submit"]),
@@ -182,6 +231,12 @@ fn proof_provider_members() -> impl Iterator<Item = (&'static str, &'static [&'s
                 "setattr",
                 "type",
                 "globals",
+                "dict",
+                "vars",
+                "ValueError",
+                "TypeError",
+                "RuntimeError",
+                "Exception",
             ],
         ),
         ("builtins", deprecation::WARNING_CATEGORIES),
@@ -285,9 +340,179 @@ impl<'a> Graph<'a> {
         for scope in self.files.len()..self.scopes.len() {
             self.index_deferred_proof_writes(scope, self.scopes[scope].body);
         }
+        self.index_ordered_typing_protocol_writes();
         self.index_property_global_setters();
         self.index_parameter_proof_writes();
         self.read = reads;
+    }
+
+    fn index_ordered_typing_protocol_writes(&mut self) {
+        if !self.terminal_proofs
+            || !self.full_phase03_sources
+            || self.files.len() != 1
+            || !self.native_class_provider_available("typing")
+        {
+            return;
+        }
+        let file = 0;
+        let body = self.scopes[file].body;
+        for pair in body.windows(2) {
+            let [write, read] = pair else { unreachable!() };
+            let StatementKind::Evaluate(write_call) = &write.kind else {
+                continue;
+            };
+            let StatementKind::Assign {
+                names,
+                value: Some(read_call),
+                annotation: None,
+            } = &read.kind
+            else {
+                continue;
+            };
+            let [result] = names.as_slice() else { continue };
+            let Some((writer, write_scope)) =
+                self.closed_nullary_module_call(file, write_call, write.at)
+            else {
+                continue;
+            };
+            let Some((reader, read_scope)) =
+                self.closed_nullary_module_call(file, read_call, read.at)
+            else {
+                continue;
+            };
+            let [operation] = body_without_docstring(writer) else {
+                continue;
+            };
+            let StatementKind::WriteAttribute {
+                receiver,
+                member,
+                value: Some(value),
+            } = &operation.kind
+            else {
+                continue;
+            };
+            if member != "Protocol"
+                || !matches!(self.probe_identity(write_scope, receiver, operation.at),
+                    Value::Provider(provider) if provider == "typing")
+            {
+                continue;
+            }
+            let Value::Callable(replacement) =
+                self.probe_identity(write_scope, value, operation.at)
+            else {
+                continue;
+            };
+            let Binding::Definition(class, _) = self.symbols[replacement.target].binding else {
+                continue;
+            };
+            if replacement.verified
+                || class.kind != DefinitionKind::Class
+                || self.symbols[replacement.target].scope != file
+                || !closures::passive_definition(class)
+                || self.source_class_may_change(replacement.target, (file, read.at))
+            {
+                continue;
+            }
+            let [
+                Statement {
+                    kind: StatementKind::Define(nested),
+                    ..
+                },
+                Statement {
+                    kind:
+                        StatementKind::Return(Some(Expression {
+                            kind: ExpressionKind::Name(returned),
+                            ..
+                        })),
+                    ..
+                },
+            ] = body_without_docstring(reader)
+            else {
+                continue;
+            };
+            if nested.kind != DefinitionKind::Class
+                || &nested.name.text != returned
+                || nested.has_class_keywords()
+                || !nested.decorators.is_empty()
+                || !body.iter().all(|statement| {
+                    std::ptr::eq(statement, write)
+                        || std::ptr::eq(statement, read)
+                        || match &statement.kind {
+                            StatementKind::Import(import) => {
+                                import.level == 0
+                                    && import.member.is_none()
+                                    && import.module == "typing"
+                                    && position(statement.at) < position(write.at)
+                            }
+                            StatementKind::Define(definition) => {
+                                closures::passive_definition(definition)
+                                    && position(statement.at) < position(write.at)
+                            }
+                            StatementKind::Assign {
+                                value:
+                                    Some(Expression {
+                                        kind: ExpressionKind::Name(name),
+                                        ..
+                                    }),
+                                annotation: None,
+                                ..
+                            } => name == &result.text && position(statement.at) > position(read.at),
+                            _ => false,
+                        }
+                })
+                || !matches!(nested.bases.as_slice(), [Expression {
+                    kind: ExpressionKind::Member(module, name), ..
+                }] if name == "Protocol" && matches!(self.probe_identity(read_scope, module, nested.name.at),
+                    Value::Provider(provider) if provider == "typing"))
+            {
+                continue;
+            }
+            if self.foreign_module_member_write("typing", "Protocol", file)
+                || self
+                    .mutations
+                    .members
+                    .get(&ReceiverKey::Module("typing".into()))
+                    .is_some_and(|members| members.contains_key("Protocol"))
+            {
+                continue;
+            }
+            self.mutations
+                .ordered_typing_protocol
+                .insert(read_scope, Value::Callable(replacement));
+            self.mutations
+                .modeled
+                .insert((write_scope, position(operation.at)));
+        }
+    }
+
+    fn closed_nullary_module_call(
+        &mut self,
+        file: ScopeId,
+        call: &Expression,
+        at: Location,
+    ) -> Option<(&'a Definition, ScopeId)> {
+        let ExpressionKind::Call {
+            function,
+            arguments,
+            keywords,
+        } = &call.kind
+        else {
+            return None;
+        };
+        let ExpressionKind::Name(name) = &function.kind else {
+            return None;
+        };
+        if !arguments.is_empty() || !keywords.is_empty() {
+            return None;
+        }
+        let target = self.local(file, name, at)?;
+        let Binding::Definition(definition, scope) = self.symbols[target].binding else {
+            return None;
+        };
+        (field_dispatch::plain_method(definition, 0)
+            && !self.binding_depends_on_branch(target, at)
+            && !self.source_function_may_change(target, (file, at)))
+        .then_some((definition, scope))
     }
 
     fn index_deferred_proof_writes(&mut self, scope: ScopeId, body: &'a [Statement]) {
@@ -750,6 +975,21 @@ impl<'a> Graph<'a> {
                 // Deprecation providers passed to helpers are resolved at the call.
                 for module in proof_mutation_providers(member).filter(|module| {
                     !matches!(*module, "warnings" | "typing_extensions")
+                        && !["asyncio", "twisted", "unittest", "setuptools", "distutils"]
+                            .iter()
+                            .any(|root| module.split('.').next() == Some(root))
+                        && !matches!(
+                            (*module, member),
+                            (
+                                "builtins",
+                                "dict"
+                                    | "vars"
+                                    | "Exception"
+                                    | "ValueError"
+                                    | "TypeError"
+                                    | "RuntimeError"
+                            )
+                        )
                         && !deprecation::WARNING_CATEGORIES.contains(&member)
                 }) {
                     self.mutations
@@ -1105,7 +1345,10 @@ impl<'a> Graph<'a> {
                     mapping,
                     module: name,
                     value: Some(value),
-                } if name == "property" && self.property_globals(file, mapping, at) => {
+                } if name == "property"
+                    && (self.property_globals(file, mapping, at)
+                        || self.function_owns_module_globals(file, mapping, at)) =>
+                {
                     let replacement = self.probe_identity(file, value, at);
                     self.index_module_global_value(file, at, name, replacement, conditional);
                 }
@@ -2998,6 +3241,7 @@ impl<'a> Graph<'a> {
         &mut self,
         scope: ScopeId,
         before: Location,
+        implicit_builtin: bool,
     ) -> Option<Value> {
         if let Some((written, value)) = self.mutations.property_global_writers.get(&scope)
             && position(*written) < position(before)
@@ -3018,7 +3262,54 @@ impl<'a> Graph<'a> {
             );
             return Some(Value::Unknown);
         }
-        None
+        if !implicit_builtin {
+            return None;
+        }
+        let file = self.scopes[scope].file;
+        let writes = self.mutations.module_globals.get(&file)?.get("property")?;
+        match self.write_value(writes, Some(file), (scope, before)) {
+            Some(MemberWriteValue::Replacement(value)) => Some(value),
+            Some(MemberWriteValue::Ambiguous)
+                if self.full_phase03_sources
+                    && scope != file
+                    && !self.scopes[file].open_wildcard
+                    && self.local(file, "__builtins__", END).is_none()
+                    && self
+                        .module_member_write("builtins", "property", (scope, before))
+                        .is_none()
+                    && writes.iter().all(|write| {
+                        matches!(
+                            write.value,
+                            MemberWriteValue::Replacement(Value::ConstantFunction)
+                        )
+                    }) =>
+            {
+                Some(Value::alternatives(vec![
+                    Value::Provider("builtins.property".into()),
+                    Value::ConstantFunction,
+                ]))
+            }
+            Some(write) => Some(self.module_global_value(scope, before, write)),
+            None => None,
+        }
+    }
+
+    fn function_owns_module_globals(
+        &mut self,
+        file: ScopeId,
+        mapping: &Expression,
+        at: Location,
+    ) -> bool {
+        let ExpressionKind::Member(receiver, name) = &mapping.kind else {
+            return false;
+        };
+        name == "__globals__"
+            && matches!(self.probe_identity(file, receiver, at), Value::Callable(call)
+                if !call.verified && matches!(call.receiver, Receiver::Ordinary)
+                    && self.symbols[call.target].scope == file
+                    && matches!(self.symbols[call.target].binding,
+                        Binding::Definition(definition, _) if definition.kind == DefinitionKind::Function
+                            && definition.decorators.is_empty()))
     }
 
     fn index_property_global_setters(&mut self) {
@@ -3604,6 +3895,11 @@ impl<'a> Graph<'a> {
         name: &str,
         access: (ScopeId, Location),
     ) -> Option<MemberWriteValue> {
+        if (module, name) == ("typing", "Protocol")
+            && let Some(value) = self.mutations.ordered_typing_protocol.get(&access.0)
+        {
+            return Some(MemberWriteValue::Replacement(value.clone()));
+        }
         self.member_write(&ReceiverKey::Module(module.into()), name, access)
     }
 
