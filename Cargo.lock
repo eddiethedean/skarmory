@@ -1594,6 +1594,7 @@ dependencies = [
  "oxc_span",
  "pep508_rs",
  "rayon",
+ "regex",
  "rusqlite",
  "rustix",
  "serde",

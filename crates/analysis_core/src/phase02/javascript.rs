@@ -411,6 +411,7 @@ pub(super) fn analyze(
                 column: 1,
                 method_owner: None,
                 function_local_class: false,
+                function_local_binding: false,
                 declaration_whitelist: None,
                 confidence: if has_importers { 65 } else { 80 },
                 deprecated_api: false,

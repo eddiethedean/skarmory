@@ -1,4 +1,5 @@
 use super::*;
+use regex::Regex;
 
 type LazyAttachMetadata = (String, Vec<String>, BTreeMap<String, Vec<String>>);
 
@@ -10,35 +11,96 @@ struct DocumentationReferences {
     module_suffixes: BTreeMap<String, ModuleSelection>,
 }
 
-#[derive(Clone, Default, Eq, PartialEq)]
+#[derive(Clone, Default)]
 struct ModuleSelection {
     members: Option<BTreeSet<String>>,
     excluded: BTreeSet<String>,
     show_undocumented: bool,
+    explicit_all_members: bool,
+    filters: Option<Vec<DocumentationFilter>>,
 }
 
+#[derive(Clone)]
+struct DocumentationFilter {
+    include: bool,
+    pattern: Regex,
+}
+
+#[cfg(test)]
 fn documentation_references(source: &str) -> DocumentationReferences {
+    documentation_references_for(source, false)
+}
+
+fn documentation_references_for(source: &str, markdown: bool) -> DocumentationReferences {
     let lines: Vec<_> = source.lines().collect();
     let mut references = DocumentationReferences::default();
     let mut current_module = None::<String>;
-    let mut fence = None::<char>;
+    let mut fence = None::<(char, usize)>;
     let mut code_indent = None::<usize>;
+    let mut comment_indent = None::<usize>;
+    let mut html_comment = false;
+    let mut html_comment_block = false;
+    let mut html_literal = None::<&'static str>;
     let mut index = 0;
     while index < lines.len() {
-        let line = lines[index];
-        let trimmed = line.trim();
-        if let Some(character) = fence {
-            if trimmed.starts_with(character) && trimmed.chars().all(|value| value == character) {
+        if markdown && let Some((character, width)) = fence {
+            if markdown_fence_close(lines[index], character, width) {
                 fence = None;
             }
             index += 1;
             continue;
         }
-        if let Some((character, width, name, argument)) = myst_directive(trimmed) {
+        let markdown_line = markdown.then(|| markdown_quote_content(lines[index]));
+        if markdown_line
+            .as_deref()
+            .is_some_and(|line| !line.trim().is_empty() && indentation(line) >= 4)
+        {
+            index += 1;
+            continue;
+        }
+        let markdown_comment_line = markdown
+            && (html_comment_block
+                || (!html_comment
+                    && markdown_line
+                        .as_deref()
+                        .is_some_and(|line| line.trim_start().starts_with("<!--"))));
+        if markdown_comment_line {
+            html_comment_block = true;
+        }
+        let mut visible = strip_html_comments(lines[index], &mut html_comment);
+        if markdown_comment_line {
+            if !html_comment {
+                html_comment_block = false;
+            }
+            index += 1;
+            continue;
+        }
+        visible = strip_html_literal_sections(&visible, &mut html_literal);
+        let quoted;
+        let line = if markdown {
+            quoted = markdown_quote_content(&visible);
+            quoted.as_str()
+        } else {
+            visible.as_str()
+        };
+        let trimmed = line.trim();
+        if markdown && !trimmed.is_empty() && indentation(line) >= 4 {
+            index += 1;
+            continue;
+        }
+        if let Some(indent) = comment_indent {
+            if trimmed.is_empty() || indentation(line) > indent {
+                index += 1;
+                continue;
+            }
+            comment_indent = None;
+        }
+        if markdown && let Some((character, width, name, argument)) = myst_directive(trimmed) {
             let mut end = index + 1;
             let mut closed = false;
             while end < lines.len() {
-                let candidate = lines[end].trim();
+                let candidate = markdown_quote_content(lines[end]);
+                let candidate = candidate.trim();
                 if candidate.starts_with(character)
                     && candidate.chars().all(|value| value == character)
                     && candidate.chars().count() >= width
@@ -96,6 +158,9 @@ fn documentation_references(source: &str) -> DocumentationReferences {
                             insert_object(&mut references, target);
                         }
                     }
+                } else if name == "eval-rst" {
+                    let nested = documentation_references_for(&block.join("\n"), false);
+                    merge_documentation_references(&mut references, nested);
                 }
                 index = end + 1;
             } else {
@@ -104,14 +169,8 @@ fn documentation_references(source: &str) -> DocumentationReferences {
             }
             continue;
         }
-        if matches!(trimmed.chars().next(), Some('`' | '~'))
-            && trimmed
-                .chars()
-                .take_while(|value| *value == trimmed.chars().next().unwrap())
-                .count()
-                >= 3
-        {
-            fence = trimmed.chars().next();
+        if markdown && let Some(opening) = markdown_fence_open(line) {
+            fence = Some(opening);
             index += 1;
             continue;
         }
@@ -122,19 +181,27 @@ fn documentation_references(source: &str) -> DocumentationReferences {
             }
             code_indent = None;
         }
-        if is_code_directive(trimmed) {
+        if !markdown && is_code_directive(trimmed) {
             code_indent = Some(indentation(line));
             index += 1;
             continue;
         }
-        if let Some(value) = directive_argument(trimmed, "currentmodule")
-            .or_else(|| directive_argument(trimmed, "module"))
+        if !markdown
+            && (trimmed == ".." || (trimmed.starts_with(".. ") && any_directive(trimmed).is_none()))
+        {
+            comment_indent = Some(indentation(line));
+            index += 1;
+            continue;
+        }
+        if !markdown
+            && let Some(value) = directive_argument(trimmed, "currentmodule")
+                .or_else(|| directive_argument(trimmed, "module"))
         {
             current_module = normalize_target(value, None);
             index += 1;
             continue;
         }
-        if let Some((name, argument)) = any_directive(trimmed) {
+        if !markdown && let Some((name, argument)) = any_directive(trimmed) {
             if name == "automodule" {
                 let Some(module) = normalize_target(argument, current_module.as_deref()) else {
                     index += 1;
@@ -193,23 +260,166 @@ fn documentation_references(source: &str) -> DocumentationReferences {
                 index += 1;
                 continue;
             }
+            if !matches!(
+                name.as_str(),
+                "currentmodule" | "module" | "automodule" | "autosummary"
+            ) && !object_directive(&name)
+            {
+                comment_indent = Some(indentation(line));
+                index += 1;
+                continue;
+            }
         }
-        if let Some(target) = trimmed.strip_prefix(":::")
+        if markdown
+            && let Some(target) = trimmed.strip_prefix(":::")
             && let Some(target) = normalize_target(target, current_module.as_deref())
         {
-            let selection = mkdocs_module_selection(&lines, index, indentation(line));
-            insert_module(&mut references, target, selection);
+            if let Some(selection) = mkdocs_module_selection(&lines, index, indentation(line)) {
+                insert_module(&mut references, target, selection);
+            }
             index += 1;
             continue;
         }
-        for target in role_targets(line) {
+        for target in role_targets(line, markdown) {
             if let Some(target) = normalize_target(&target, current_module.as_deref()) {
                 insert_object(&mut references, target);
             }
         }
+        if !markdown && any_directive(trimmed).is_none() && trimmed.ends_with("::") {
+            code_indent = Some(indentation(line));
+        }
         index += 1;
     }
     references
+}
+
+fn merge_documentation_references(
+    target: &mut DocumentationReferences,
+    source: DocumentationReferences,
+) {
+    target.objects.extend(source.objects);
+    target.object_suffixes.extend(source.object_suffixes);
+    target.modules.extend(source.modules);
+    target.module_suffixes.extend(source.module_suffixes);
+}
+
+fn strip_html_comments(line: &str, inside_comment: &mut bool) -> String {
+    let mut visible = String::new();
+    let mut cursor = 0;
+    while cursor < line.len() {
+        if *inside_comment {
+            let Some(end) = line[cursor..].find("-->") else {
+                return visible;
+            };
+            cursor += end + 3;
+            *inside_comment = false;
+        } else if let Some(start) = line[cursor..].find("<!--") {
+            visible.push_str(&line[cursor..cursor + start]);
+            cursor += start + 4;
+            *inside_comment = true;
+        } else {
+            visible.push_str(&line[cursor..]);
+            break;
+        }
+    }
+    visible
+}
+
+fn strip_html_literal_sections(line: &str, inside: &mut Option<&'static str>) -> String {
+    let lower = line.to_ascii_lowercase();
+    let mut visible = String::new();
+    let mut cursor = 0;
+    while cursor < line.len() {
+        if let Some(tag) = *inside {
+            let closing = format!("</{tag}");
+            let Some(start) = lower[cursor..].find(&closing) else {
+                return visible;
+            };
+            let tag_start = cursor + start;
+            let Some(end) = lower[tag_start..].find('>') else {
+                return visible;
+            };
+            cursor = tag_start + end + 1;
+            *inside = None;
+            continue;
+        }
+        let next = ["pre", "script", "style", "textarea"]
+            .into_iter()
+            .filter_map(|tag| {
+                let needle = format!("<{tag}");
+                lower[cursor..]
+                    .match_indices(&needle)
+                    .find(|(offset, _)| {
+                        let after = cursor + *offset + needle.len();
+                        lower
+                            .as_bytes()
+                            .get(after)
+                            .is_some_and(|byte| byte.is_ascii_whitespace() || *byte == b'>')
+                    })
+                    .map(|(offset, _)| (cursor + offset, tag))
+            })
+            .min_by_key(|(offset, _)| *offset);
+        let Some((tag_start, tag)) = next else {
+            visible.push_str(&line[cursor..]);
+            break;
+        };
+        visible.push_str(&line[cursor..tag_start]);
+        let Some(end) = lower[tag_start..].find('>') else {
+            *inside = Some(tag);
+            break;
+        };
+        cursor = tag_start + end + 1;
+        *inside = Some(tag);
+    }
+    visible
+}
+
+fn markdown_quote_content(line: &str) -> String {
+    let mut content = line;
+    loop {
+        let trimmed = content.trim_start_matches([' ', '\t']);
+        if content.len() - trimmed.len() > 3 {
+            break;
+        }
+        let Some(quoted) = trimmed.strip_prefix('>') else {
+            break;
+        };
+        content = quoted.trim_start_matches([' ', '\t']);
+    }
+    content.to_owned()
+}
+
+fn markdown_fence_open(line: &str) -> Option<(char, usize)> {
+    let line = markdown_quote_content(line);
+    let trimmed = line.trim_start();
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    let character = trimmed.chars().next()?;
+    if !matches!(character, '`' | '~') {
+        return None;
+    }
+    let width = trimmed
+        .chars()
+        .take_while(|value| *value == character)
+        .count();
+    (width >= 3).then_some((character, width))
+}
+
+fn markdown_fence_close(line: &str, character: char, width: usize) -> bool {
+    let line = markdown_quote_content(line);
+    let trimmed = line.trim_start();
+    if line.len() - trimmed.len() > 3 {
+        return false;
+    }
+    let closing = trimmed
+        .chars()
+        .take_while(|value| *value == character)
+        .count();
+    closing >= width
+        && trimmed[character.len_utf8() * closing..]
+            .chars()
+            .all(char::is_whitespace)
 }
 
 fn myst_directive(line: &str) -> Option<(char, usize, String, &str)> {
@@ -254,57 +464,214 @@ fn insert_module(
     }
 }
 
-fn mkdocs_module_selection(lines: &[&str], index: usize, indent: usize) -> ModuleSelection {
-    let mut selection = ModuleSelection::default();
-    let mut saw_members = false;
-    for line in lines.iter().skip(index + 1) {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if indentation(line) <= indent {
+fn mkdocs_module_selection(lines: &[&str], index: usize, indent: usize) -> Option<ModuleSelection> {
+    let mut end = index + 1;
+    while end < lines.len() {
+        if !lines[end].trim().is_empty() && indentation(lines[end]) <= indent {
             break;
         }
-        let Some((key, value)) = line.trim().split_once(':') else {
+        end += 1;
+    }
+    let mut first = index + 1;
+    while first < end && lines[first].trim().is_empty() {
+        first += 1;
+    }
+    if first == end {
+        return Some(ModuleSelection::default());
+    }
+
+    let first_value = lines[first].trim();
+    if let Some(value) = first_value.strip_prefix("options:") {
+        let value = value.trim();
+        if value == "{}" {
+            return Some(ModuleSelection::default());
+        }
+        if !value.is_empty() {
+            return None;
+        }
+        let options_indent = indentation(lines[first]);
+        let mut fields = first + 1;
+        while fields < end && lines[fields].trim().is_empty() {
+            fields += 1;
+        }
+        if fields == end {
+            return Some(ModuleSelection::default());
+        }
+        if indentation(lines[fields]) <= options_indent {
+            return None;
+        }
+        parse_mkdocs_options(lines, fields, end, indentation(lines[fields]))
+    } else {
+        parse_mkdocs_options(lines, first, end, indentation(lines[first]))
+    }
+}
+
+fn parse_mkdocs_options(
+    lines: &[&str],
+    mut index: usize,
+    end: usize,
+    indent: usize,
+) -> Option<ModuleSelection> {
+    let mut selection = ModuleSelection::default();
+    let mut seen = BTreeSet::new();
+    while index < end {
+        if lines[index].trim().is_empty() {
+            index += 1;
             continue;
+        }
+        let current_indent = indentation(lines[index]);
+        if current_indent < indent {
+            break;
+        }
+        if current_indent != indent {
+            return None;
+        }
+        let (key, value) = lines[index].trim().split_once(':')?;
+        let key = key.trim();
+        if key.is_empty() || !seen.insert(key.to_owned()) {
+            return None;
+        }
+        let value = value.trim();
+        index += 1;
+        let values = if value.is_empty() {
+            let mut items = Vec::new();
+            while index < end {
+                if lines[index].trim().is_empty() {
+                    index += 1;
+                    continue;
+                }
+                let item_indent = indentation(lines[index]);
+                if item_indent <= indent {
+                    break;
+                }
+                let item = lines[index].trim().strip_prefix("-")?.trim();
+                if item.is_empty() {
+                    return None;
+                }
+                items.push(parse_yaml_string(item)?);
+                index += 1;
+            }
+            items
+        } else {
+            parse_inline_yaml_list(value)?
         };
-        match key.trim() {
+        match key {
             "members" => {
-                saw_members = true;
-                let value = value.trim();
                 if value == "true" {
                     selection.show_undocumented = true;
+                    selection.explicit_all_members = true;
                 } else if value == "false" {
                     selection.members = Some(BTreeSet::new());
+                } else if value.is_empty() || value.starts_with('[') {
+                    selection.members = Some(values.into_iter().collect());
                 } else {
-                    selection.members = Some(
-                        value
-                            .trim_matches(['[', ']'])
-                            .split(',')
-                            .map(|name| name.trim().trim_matches(['\'', '"']))
-                            .filter(|name| !name.is_empty())
-                            .map(str::to_owned)
-                            .collect(),
-                    );
+                    return None;
                 }
             }
-            "show_if_no_docstring" => selection.show_undocumented = value.trim() == "true",
-            "exclude" | "exclude-members" => {
-                selection.excluded.extend(
-                    value
-                        .trim_matches(['[', ']'])
-                        .split(',')
-                        .map(|name| name.trim().trim_matches(['\'', '"']))
-                        .filter(|name| !name.is_empty())
-                        .map(str::to_owned),
-                );
+            "show_if_no_docstring" => {
+                if value == "true" || value == "yes" {
+                    selection.show_undocumented = true;
+                } else if value != "false" && value != "no" {
+                    return None;
+                }
             }
-            _ => {}
+            "filters" => {
+                if !value.is_empty() && !value.starts_with('[') {
+                    return None;
+                }
+                let mut filters = Vec::with_capacity(values.len());
+                for value in values {
+                    let (include, pattern) = value
+                        .strip_prefix('!')
+                        .map_or((true, value.as_str()), |pattern| (false, pattern));
+                    filters.push(DocumentationFilter {
+                        include,
+                        pattern: Regex::new(pattern).ok()?,
+                    });
+                }
+                selection.filters = Some(filters);
+            }
+            "exclude" | "exclude-members" => {
+                if !value.is_empty() && !value.starts_with('[') {
+                    return None;
+                }
+                selection.excluded.extend(values);
+            }
+            _ => return None,
         }
     }
-    if saw_members && selection.members.is_none() && !selection.show_undocumented {
-        selection.members = Some(BTreeSet::new());
+    Some(selection)
+}
+
+fn parse_inline_yaml_list(value: &str) -> Option<Vec<String>> {
+    let value = value.trim();
+    if value == "true" || value == "false" || value == "yes" || value == "no" {
+        return Some(Vec::new());
     }
-    selection
+    if !value.starts_with('[') || !value.ends_with(']') {
+        return None;
+    }
+    let inner = &value[1..value.len() - 1];
+    if inner.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    let mut values = Vec::new();
+    let mut start = 0;
+    let mut quote = None;
+    let mut escaped = false;
+    for (offset, character) in inner.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if character == '\\' && quote == Some('"') {
+            escaped = true;
+            continue;
+        }
+        if let Some(open) = quote {
+            if character == open {
+                quote = None;
+            }
+        } else if matches!(character, '\'' | '"') {
+            quote = Some(character);
+        } else if character == ',' {
+            values.push(parse_yaml_string(inner[start..offset].trim())?);
+            start = offset + character.len_utf8();
+        }
+    }
+    if quote.is_some() || escaped {
+        return None;
+    }
+    values.push(parse_yaml_string(inner[start..].trim())?);
+    Some(values)
+}
+
+fn parse_yaml_string(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.len() >= 2 {
+        let first = value.as_bytes()[0] as char;
+        let last = value.as_bytes()[value.len() - 1] as char;
+        if matches!(first, '\'' | '"') && last == first {
+            let inner = &value[1..value.len() - 1];
+            if first == '"' && inner.contains('\\') {
+                return None;
+            }
+            return Some(if first == '\'' {
+                inner.replace("''", "'")
+            } else {
+                inner.to_owned()
+            });
+        }
+    }
+    if value.is_empty()
+        || value.chars().any(char::is_whitespace)
+        || value
+            .chars()
+            .any(|character| matches!(character, '[' | ']' | '{' | '}' | '&' | '*' | '!'))
+    {
+        return None;
+    }
+    Some(value.to_owned())
 }
 
 fn indentation(line: &str) -> usize {
@@ -385,12 +752,23 @@ fn module_members(
 ) -> Option<(Vec<String>, BTreeSet<String>)> {
     let mut members = None;
     let mut excluded = BTreeSet::new();
+    let mut literal_indent = None;
     for line in lines.iter().skip(index + 1) {
         if line.trim().is_empty() {
             continue;
         }
+        if let Some(literal) = literal_indent {
+            if indentation(line) > literal {
+                continue;
+            }
+            literal_indent = None;
+        }
         if indentation(line) <= indent {
             break;
+        }
+        if any_directive(line.trim()).is_none() && line.trim().ends_with("::") {
+            literal_indent = Some(indentation(line));
+            continue;
         }
         let Some(option) = line.trim().strip_prefix(':') else {
             continue;
@@ -440,13 +818,21 @@ fn comma_names(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn role_targets(line: &str) -> Vec<String> {
+fn role_targets(line: &str, markdown: bool) -> Vec<String> {
     let mut targets = Vec::new();
     let mut index = 0;
     while index < line.len() {
+        if line[index..].starts_with("](") {
+            index = markdown_link_destination_end(line, index + 1).unwrap_or(line.len());
+            continue;
+        }
         let Some(character) = line.get(index..).and_then(|rest| rest.chars().next()) else {
             break;
         };
+        if is_escaped(line, index) {
+            index += character.len_utf8();
+            continue;
+        }
         if character == '`' {
             let width = line[index..]
                 .chars()
@@ -456,7 +842,29 @@ fn role_targets(line: &str) -> Vec<String> {
             let Some(end) = line[index + marker.len()..].find(&marker) else {
                 break;
             };
-            index += marker.len() + end + marker.len();
+            let content_start = index + marker.len();
+            let content_end = content_start + end;
+            let suffix = content_end + marker.len();
+            if !markdown
+                && width == 1
+                && let Some((role_end, role)) = trailing_role(line, suffix)
+                && supported_role(role)
+            {
+                let mut target = line[content_start..content_end].trim();
+                if let Some((_, value)) = target.rsplit_once('<')
+                    && let Some(value) = value.strip_suffix('>')
+                {
+                    target = value.trim();
+                }
+                targets.push(target.to_owned());
+                index = role_end;
+            } else {
+                index = suffix;
+            }
+            continue;
+        }
+        if character == ':' && markdown {
+            index += character.len_utf8();
             continue;
         }
         if character != ':' && character != '{' {
@@ -470,20 +878,7 @@ fn role_targets(line: &str) -> Vec<String> {
             continue;
         };
         let kind = &line[after_start..after_start + kind_end];
-        let kind = kind.strip_prefix("py:").unwrap_or(kind);
-        if !matches!(
-            kind,
-            "func"
-                | "function"
-                | "class"
-                | "data"
-                | "const"
-                | "obj"
-                | "exc"
-                | "attr"
-                | "meth"
-                | "property"
-        ) {
+        if !supported_role(kind) {
             index += character.len_utf8();
             continue;
         }
@@ -509,6 +904,71 @@ fn role_targets(line: &str) -> Vec<String> {
         index = target_content + end + 1;
     }
     targets
+}
+
+fn supported_role(role: &str) -> bool {
+    matches!(
+        role.strip_prefix("py:").unwrap_or(role),
+        "func"
+            | "function"
+            | "class"
+            | "data"
+            | "const"
+            | "obj"
+            | "exc"
+            | "attr"
+            | "meth"
+            | "property"
+    )
+}
+
+fn trailing_role(line: &str, index: usize) -> Option<(usize, &str)> {
+    let suffix = line.get(index..)?.strip_prefix(':')?;
+    let end = suffix.find(':')?;
+    Some((index + end + 2, &suffix[..end]))
+}
+
+fn is_escaped(line: &str, index: usize) -> bool {
+    line[..index]
+        .bytes()
+        .rev()
+        .take_while(|byte| *byte == b'\\')
+        .count()
+        % 2
+        == 1
+}
+
+fn markdown_link_destination_end(line: &str, open: usize) -> Option<usize> {
+    let mut depth = 0;
+    let mut quote = None;
+    let mut escaped = false;
+    for (offset, character) in line[open..].char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if character == '\\' {
+            escaped = true;
+            continue;
+        }
+        if let Some(delimiter) = quote {
+            if character == delimiter {
+                quote = None;
+            }
+            continue;
+        }
+        if matches!(character, '\'' | '"') {
+            quote = Some(character);
+        } else if character == '(' {
+            depth += 1;
+        } else if character == ')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(open + offset + character.len_utf8());
+            }
+        }
+    }
+    None
 }
 
 fn normalize_target(value: &str, context: Option<&str>) -> Option<String> {
@@ -1074,7 +1534,8 @@ impl<'a> Graph<'a> {
                     if !documentation_path_allowed(&source.label) {
                         continue;
                     }
-                    let references = documentation_references(&source.text);
+                    let markdown = source.label.ends_with(".md");
+                    let references = documentation_references_for(&source.text, markdown);
                     for target in references.objects {
                         if let Some(export) = self.documented_target(&target) {
                             exports.push(export);
@@ -1403,15 +1864,29 @@ impl<'a> Graph<'a> {
             .collect();
         let mut exports = Vec::new();
         for name in names {
-            if selection.excluded.contains(&name)
-                || !selection
-                    .members
-                    .as_ref()
-                    .is_none_or(|members| members.contains(&name))
-                || !selection.show_undocumented
-                    && selection.members.is_none()
-                    && !self.member_has_docstring(file, &name)
-            {
+            let selected = match &selection.members {
+                Some(members) => members.contains(&name),
+                None => {
+                    let documented =
+                        selection.show_undocumented || self.member_has_docstring(file, &name);
+                    let filtered = selection.explicit_all_members
+                        || selection.filters.as_ref().is_none_or(|filters| {
+                            if filters.is_empty() {
+                                return true;
+                            }
+                            let has_includes = filters.iter().any(|filter| filter.include);
+                            let mut included = !has_includes;
+                            for filter in filters {
+                                if filter.pattern.is_match(&name) {
+                                    included = filter.include;
+                                }
+                            }
+                            included
+                        });
+                    documented && filtered
+                }
+            };
+            if selection.excluded.contains(&name) || !selected {
                 continue;
             }
             if let Some(export) = self.documented_member(file, &name) {
@@ -2648,8 +3123,9 @@ mod tests {
 
     #[test]
     fn myst_directives_roles_and_unique_relative_targets_are_collected() {
-        let refs = documentation_references(
-            "```{py:function} lib.api.visible\n\n```\n\n```{py:function} lib.api.private\n:meta private:\n```\n\nSee {py:func}`lib.api.visible` and :func:`.unique.public_control`.\n\n~~~python\n{py:func}`lib.api.hidden`\n~~~\n",
+        let refs = documentation_references_for(
+            "```{py:function} lib.api.visible\n\n```\n\n```{py:function} lib.api.private\n:meta private:\n```\n\nSee {py:func}`lib.api.visible` and {py:func}`.unique.public_control`.\n\n~~~python\n{py:func}`lib.api.hidden`\n~~~\n",
+            true,
         );
         assert_eq!(refs.objects, BTreeSet::from(["lib.api.visible".to_owned()]));
         assert_eq!(
@@ -2664,6 +3140,26 @@ mod tests {
             "Unicode: café; see :func:`lib.api.visible`. Example ``:func:`lib.api.hidden```\n",
         );
         assert_eq!(refs.objects, BTreeSet::from(["lib.api.visible".to_owned()]));
+    }
+
+    #[test]
+    fn markdown_reference_parser_skips_literal_containers_and_link_attributes() {
+        let refs = documentation_references_for(
+            "<pre>\n{func}`lib.api.hidden`\n</pre>\n\n> ```text\n> {func}`lib.api.hidden`\n> ```\n\n[link](https://example.org \"{func}`lib.api.hidden`\")\n\\{func}`lib.api.hidden`\n\n> See {func}`lib.api.visible`.\n",
+            true,
+        );
+        assert_eq!(refs.objects, BTreeSet::from(["lib.api.visible".to_owned()]));
+    }
+
+    #[test]
+    fn role_targets_supports_inverse_rst_roles_without_reading_escaped_roles() {
+        assert_eq!(
+            role_targets(
+                r"\:func:`hidden` and `lib.api.visible`:func: and {py:func}`lib.api.other`",
+                false
+            ),
+            vec!["lib.api.visible", "lib.api.other"]
+        );
     }
 
     #[test]

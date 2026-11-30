@@ -21,6 +21,200 @@ fn expression_name(expression: &Expression, expected: &str) -> bool {
     matches!(&expression.kind, ExpressionKind::Name(name) if name == expected)
 }
 
+fn lazy_table_read_only_expression(expression: &Expression, table: &str) -> bool {
+    let all = |expressions: &[Expression]| {
+        expressions
+            .iter()
+            .all(|expression| lazy_table_read_only_expression(expression, table))
+    };
+    match &expression.kind {
+        ExpressionKind::Name(name) => name != table,
+        ExpressionKind::Member(value, _)
+        | ExpressionKind::Not(value)
+        | ExpressionKind::Await(value) => lazy_table_read_only_expression(value, table),
+        ExpressionKind::Call {
+            function,
+            arguments,
+            keywords,
+        }
+        | ExpressionKind::SingleArgumentExpansion {
+            function,
+            arguments,
+            keywords,
+        } => {
+            lazy_table_read_only_expression(function, table)
+                && all(arguments)
+                && keywords
+                    .iter()
+                    .all(|(_, value)| lazy_table_read_only_expression(value, table))
+        }
+        ExpressionKind::ForwardingCall {
+            function,
+            positional,
+            keywords,
+        } => {
+            lazy_table_read_only_expression(function, table)
+                && lazy_table_read_only_expression(positional, table)
+                && lazy_table_read_only_expression(keywords, table)
+        }
+        ExpressionKind::KeywordMappingCall {
+            function,
+            arguments,
+            mapping,
+        } => {
+            lazy_table_read_only_expression(function, table)
+                && all(arguments)
+                && lazy_table_read_only_expression(mapping, table)
+        }
+        ExpressionKind::RepeatedKeywordCall {
+            function,
+            arguments,
+        } => lazy_table_read_only_expression(function, table) && all(arguments),
+        ExpressionKind::Subscript { value, index } => {
+            if expression_name(value, table) {
+                lazy_table_read_only_expression(index, table)
+            } else {
+                lazy_table_read_only_expression(value, table)
+                    && lazy_table_read_only_expression(index, table)
+            }
+        }
+        ExpressionKind::Membership {
+            element, container, ..
+        } if expression_name(container, table) => lazy_table_read_only_expression(element, table),
+        ExpressionKind::Membership {
+            element, container, ..
+        }
+        | ExpressionKind::Compare {
+            left: element,
+            right: container,
+            ..
+        }
+        | ExpressionKind::OrderingComparison {
+            left: element,
+            right: container,
+        } => {
+            lazy_table_read_only_expression(element, table)
+                && lazy_table_read_only_expression(container, table)
+        }
+        ExpressionKind::Conditional {
+            test,
+            body,
+            otherwise,
+        } => {
+            lazy_table_read_only_expression(test, table)
+                && lazy_table_read_only_expression(body, table)
+                && lazy_table_read_only_expression(otherwise, table)
+        }
+        ExpressionKind::FormattedString(values)
+        | ExpressionKind::Sequence { items: values, .. }
+        | ExpressionKind::Dictionary(values)
+        | ExpressionKind::Boolean { values, .. }
+        | ExpressionKind::Addition(values)
+        | ExpressionKind::Divide(values)
+        | ExpressionKind::RegistryProduct(values)
+        | ExpressionKind::BitwiseUnion(values)
+        | ExpressionKind::PercentFormat(values)
+        | ExpressionKind::SuffixSlice(values)
+        | ExpressionKind::PrefixSlice(values)
+        | ExpressionKind::Operands(values) => all(values),
+        ExpressionKind::Comprehension {
+            iterators,
+            elements,
+            ..
+        } => {
+            all(elements)
+                && iterators.iter().all(|iterator| {
+                    lazy_table_read_only_expression(&iterator.iterable, table)
+                        && all(&iterator.filters)
+                })
+        }
+        ExpressionKind::IntegerHexFormat { value, .. }
+        | ExpressionKind::IdentityDefaultLambda(value)
+        | ExpressionKind::DeferredLambda(value) => lazy_table_read_only_expression(value, table),
+        ExpressionKind::IterationVariable(_)
+        | ExpressionKind::Text(_)
+        | ExpressionKind::Bool(_)
+        | ExpressionKind::None
+        | ExpressionKind::Scalar(_)
+        | ExpressionKind::ConstantLambda
+        | ExpressionKind::NullaryConstantLambda
+        | ExpressionKind::IdentityLambda
+        | ExpressionKind::SecondArgumentIdentityLambda
+        | ExpressionKind::VariadicIdentityFactoryLambda
+        | ExpressionKind::IdentityDecoratorLambda
+        | ExpressionKind::DeferredBoolLambda
+        | ExpressionKind::DeferredCallbackLambda
+        | ExpressionKind::EmptyListComprehension
+        | ExpressionKind::RegistryDeferredLambda
+        | ExpressionKind::LiteralTextSet(_) => true,
+    }
+}
+
+fn lazy_table_helper_body_is_read_only(body: &[Statement], table: &str) -> bool {
+    body.iter().all(|statement| match &statement.kind {
+        StatementKind::Assign {
+            names,
+            value,
+            annotation,
+        } => {
+            names.iter().all(|name| name.text != table)
+                && value
+                    .as_ref()
+                    .is_none_or(|value| lazy_table_read_only_expression(value, table))
+                && annotation
+                    .as_ref()
+                    .is_none_or(|value| lazy_table_read_only_expression(value, table))
+        }
+        StatementKind::Return(value) | StatementKind::Raise(value) => value
+            .as_ref()
+            .is_none_or(|value| lazy_table_read_only_expression(value, table)),
+        StatementKind::Evaluate(value) | StatementKind::Assert(value) => {
+            lazy_table_read_only_expression(value, table)
+        }
+        StatementKind::If {
+            test,
+            body,
+            otherwise,
+        } => {
+            lazy_table_read_only_expression(test, table)
+                && lazy_table_helper_body_is_read_only(body, table)
+                && lazy_table_helper_body_is_read_only(otherwise, table)
+        }
+        StatementKind::With { items, body } => {
+            items
+                .iter()
+                .all(|(context, _)| lazy_table_read_only_expression(context, table))
+                && lazy_table_helper_body_is_read_only(body, table)
+        }
+        StatementKind::DeleteName(name) => name.text != table,
+        _ => false,
+    })
+}
+
+fn safe_lazy_table_helper(
+    graph: &Graph<'_>,
+    file: ScopeId,
+    definition: &Definition,
+    table_name: &str,
+) -> bool {
+    definition.kind == DefinitionKind::Function
+        && !definition.is_generator
+        && definition.decorators.is_empty()
+        && definition.defaults.iter().all(closures::inert_default)
+        && definition.annotations.iter().all(|annotation| {
+            let ExpressionKind::Name(name) = &annotation.kind else {
+                return false;
+            };
+            matches!(name.as_str(), "bool" | "bytes" | "float" | "int" | "str")
+                && graph.unshadowed_lazy_builtin(file, name, annotation.at)
+        })
+        && !definition
+            .global_reads
+            .iter()
+            .any(|global| global == table_name)
+        && lazy_table_helper_body_is_read_only(&definition.body, table_name)
+}
+
 impl<'a> Graph<'a> {
     pub(super) fn proven_lazy_table(
         &self,
@@ -266,7 +460,10 @@ impl<'a> Graph<'a> {
                 && items.iter().all(|item| {
                     matches!(&item.kind, ExpressionKind::Text(name) if name != table_name)
                 }),
-            StatementKind::Define(definition) => std::ptr::eq(definition, hook),
+            StatementKind::Define(definition) => {
+                std::ptr::eq(definition, hook)
+                    || safe_lazy_table_helper(self, file, definition, table_name)
+            }
             StatementKind::If { test, body, otherwise } => otherwise.is_empty()
                 && self.lazy_provider_member(file, test, statement.at, "typing", "TYPE_CHECKING")
                 && body.iter().all(|statement| {

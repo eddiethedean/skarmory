@@ -142,6 +142,7 @@ struct Finding {
     column: usize,
     method_owner: Option<[usize; 2]>,
     function_local_class: bool,
+    function_local_binding: bool,
     declaration_whitelist: Option<&'static str>,
     confidence: u8,
     deprecated_api: bool,
@@ -304,6 +305,8 @@ struct Diagnostic {
     #[serde(skip)]
     function_local_class: bool,
     #[serde(skip)]
+    function_local_binding: bool,
+    #[serde(skip)]
     identity_name: String,
     dead_code_evidence: Vec<DecisionEvidence>,
     #[serde(skip)]
@@ -370,6 +373,7 @@ impl Diagnostic {
             identity_name: finding.identity_name,
             method_owner: finding.method_owner,
             function_local_class: finding.function_local_class,
+            function_local_binding: finding.function_local_binding,
             dead_code_evidence: vec![DecisionEvidence {
                 kind: finding.reason,
                 role: "supports_dead",
@@ -555,6 +559,8 @@ impl RetainedEvidence {
         profile: Profile,
         evidence: Vec<Evidence>,
         verification: &[VerificationEvidence],
+        findings: &Categories,
+        confidence_threshold: u8,
     ) -> Self {
         if profile == Profile::SkylosPhase02 {
             return Self::Flat(evidence);
@@ -589,6 +595,36 @@ impl RetainedEvidence {
                     certainty: event.certainty,
                     suppression: None,
                 });
+        }
+        for finding in findings
+            .iter()
+            .filter(|finding| finding.function_local_binding)
+        {
+            // A reported local binding has direct unread-binding evidence.
+            // Callable findings remain represented only by observed analysis
+            // events, since absence of a proved caller is not itself a use edge.
+            let qualified_name = finding
+                .full_name
+                .clone()
+                .unwrap_or_else(|| finding.file.clone());
+            let certainty = if finding
+                .confidence
+                .is_some_and(|confidence| confidence >= confidence_threshold)
+            {
+                "certain"
+            } else {
+                "possible"
+            };
+            for event in &finding.dead_code_evidence {
+                symbols
+                    .entry((qualified_name.clone(), finding.file.clone(), finding.line))
+                    .or_default()
+                    .insert(SymbolEvent {
+                        kind: event.kind,
+                        certainty,
+                        suppression: None,
+                    });
+            }
         }
         Self::Grouped {
             symbols: symbols
@@ -1822,8 +1858,13 @@ fn scan_selected(
     if python_complete {
         retained_events.append(&mut analysis.unreachable_function_evidence);
     }
-    let retained_evidence =
-        RetainedEvidence::for_profile(options.profile, retained_events, &analysis.verification);
+    let retained_evidence = RetainedEvidence::for_profile(
+        options.profile,
+        retained_events,
+        &analysis.verification,
+        &categories,
+        config.confidence,
+    );
     let dead_code_evidence = phase03.then(|| {
         workflow::EvidenceSummary::new(
             analysis.definitions.len(),

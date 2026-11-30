@@ -16227,6 +16227,8 @@ impl<'a> Graph<'a> {
                         self.scopes[scope].parent
                     })
                     .any(|scope| self.in_function(scope)),
+                function_local_binding: category == Category::Variable
+                    && scope.owner.is_some_and(|owner| !self.is_class(owner)),
                 declaration_whitelist: self.framework_declaration_whitelists.get(&id).copied(),
                 confidence: if deprecated_api {
                     confidence.min(40)
@@ -16256,6 +16258,7 @@ impl<'a> Graph<'a> {
                     column: 1,
                     method_owner: None,
                     function_local_class: false,
+                    function_local_binding: false,
                     declaration_whitelist: None,
                     confidence: 100,
                     deprecated_api: false,
