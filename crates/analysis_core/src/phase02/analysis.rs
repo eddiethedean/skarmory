@@ -877,6 +877,8 @@ pub(super) fn analyze_with_verification(
         namespace_exports: BTreeMap::new(),
         #[cfg(test)]
         public_api_targets: BTreeSet::new(),
+        #[cfg(test)]
+        public_api_export_names: BTreeMap::new(),
         source_registry_writers: BTreeMap::new(),
         callback_registries: callback_registries::Model::default(),
         dotted_registry: None,
@@ -1191,6 +1193,8 @@ pub(super) fn analyze_with_verification(
     graph.report_class_global_reads();
     #[cfg(test)]
     let public_api_targets = std::mem::take(&mut graph.public_api_targets);
+    #[cfg(test)]
+    let public_api_export_names = std::mem::take(&mut graph.public_api_export_names);
     let mut analysis = graph.finish(
         roots,
         possible_roots,
@@ -1204,6 +1208,7 @@ pub(super) fn analyze_with_verification(
     #[cfg(test)]
     {
         analysis.public_api_targets = public_api_targets;
+        analysis.public_api_export_names = public_api_export_names;
     }
     analysis
 }
@@ -1233,6 +1238,8 @@ struct Graph<'a> {
     namespace_exports: BTreeMap<ScopeId, Vec<Export>>,
     #[cfg(test)]
     public_api_targets: BTreeSet<String>,
+    #[cfg(test)]
+    public_api_export_names: BTreeMap<String, Vec<String>>,
     source_registry_writers: BTreeMap<SymbolId, (ScopeId, Location)>,
     callback_registries: callback_registries::Model,
     dotted_registry: Option<dotted_registry::PackageFactory>,
@@ -14561,22 +14568,17 @@ impl<'a> Graph<'a> {
                     }
                 }
             }
-            if let Some(all) = all {
-                let value = self
-                    .runtime_all_names(file)
-                    .map(|names| Value::Sequence(names.into_iter().map(Value::Text).collect()))
-                    .unwrap_or(Value::Unknown);
-                if let Value::Sequence(export_names) = value {
-                    for (index, export) in export_names.into_iter().enumerate() {
-                        let Value::Text(export) = export else {
-                            self.issue(
-                                file,
-                                self.symbols[all].name.at,
-                                "opaque_exports",
-                                "public exports must be literal names",
-                            );
-                            continue;
-                        };
+            if let Some(all) = all
+                && !lazy_attach_all.contains(&file)
+            {
+                if let Some(names) = self.runtime_all_names(file) {
+                    let ordered_names = self
+                        .runtime_all_names_in_order(file)
+                        .unwrap_or_else(|| names.iter().cloned().collect());
+                    #[cfg(test)]
+                    self.public_api_export_names
+                        .insert(self.files[file].module.clone(), ordered_names.clone());
+                    for (index, export) in ordered_names.into_iter().enumerate() {
                         let access = (file, END);
                         let mode = ModuleMemberAccess::Export {
                             at: self.symbols[all].name.at,
@@ -14621,13 +14623,45 @@ impl<'a> Graph<'a> {
                             }),
                         }
                     }
-                } else if !lazy_attach_all.contains(&file) {
-                    self.issue(
-                        file,
-                        self.symbols[all].name.at,
-                        "opaque_exports",
-                        "public exports must be a literal sequence",
-                    );
+                } else {
+                    // An opaque export list may name any binding in this
+                    // module. Treat each resolvable binding as a possible
+                    // API root so that it and its callees cannot be reported
+                    // dead while retaining findings in unrelated modules.
+                    let names: Vec<_> = self.scopes[file]
+                        .names
+                        .keys()
+                        .filter(|name| **name != "__all__")
+                        .map(|name| (*name).to_owned())
+                        .collect();
+                    for name in names {
+                        if let Some(binding) = self.local(file, &name, END)
+                            && matches!(
+                                self.symbols[binding].binding,
+                                Binding::Variable(..) | Binding::Import(_)
+                            )
+                        {
+                            self.read.insert(binding);
+                        }
+                        let value = self.external_member(
+                            file,
+                            &name,
+                            (file, END),
+                            ModuleMemberAccess::Export {
+                                at: self.symbols[all].name.at,
+                                initialization_edges,
+                                initialization_imports: &initialization_imports,
+                            },
+                        );
+                        if !matches!(value, Value::Unknown | Value::OpaqueNamespace) {
+                            exports.push(Export {
+                                scope: file,
+                                at: self.symbols[all].name.at,
+                                kind: "opaque_export_candidate",
+                                value,
+                            });
+                        }
+                    }
                 }
             }
             let aliases: Vec<_> = self.scopes[file]

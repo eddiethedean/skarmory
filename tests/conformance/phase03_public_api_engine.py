@@ -17,6 +17,11 @@ SOURCES = {
     "test/test_public_api_lazy_precision.py",
     "test/test_public_api_policy_precision.py",
 }
+_COVERAGE_EXPECTATIONS = json.loads(
+    (Path(__file__).with_name("phase03-public-api-coverage.json")).read_text(
+        encoding="utf-8"
+    )
+)["expected_incomplete_cases"]
 
 
 def public_api_engine_case(key, case):
@@ -122,7 +127,12 @@ def _native_scan(project, fixture, argv, env, observations, outcomes):
         or report["extracted_files"] != len(extracted_paths)
         or extracted_paths & extraction_issue_paths
         or extracted_paths | extraction_issue_paths != set(expected_paths)
-        or report["complete"] != (not report["discovery_issues"] and not report["extraction_issues"])
+        or report["complete"]
+        != (
+            not report["discovery_issues"]
+            and not report["extraction_issues"]
+            and not report["analysis_issues"]
+        )
     ):
         raise ValueError("Native public-API replay changed the selected Python sources")
     targets = set(report["api_targets"])
@@ -140,7 +150,9 @@ def _native_scan(project, fixture, argv, env, observations, outcomes):
         "unused": report["unused"],
         "confidence": report["confidence"],
         "issues": report["issues"],
+        "analysis_issues": report["analysis_issues"],
         "uncertainties": report["uncertainties"],
+        "api_export_names": report["api_export_names"],
         "discovery_issues": report["discovery_issues"],
         "extraction_issues": report["extraction_issues"],
         "complete": report["complete"],
@@ -172,15 +184,15 @@ def replay_public_api_engine(key, source, fixture, argv, env, trace):
         project = fixture / "literal-all"
         project.mkdir(exist_ok=True)
         (project / "app.py").write_text(
-            ast.unparse(tree) + "\nfirst = 1\nsecond = 2\n",
+            ast.unparse(tree)
+            + "\ndef first(): return 1\ndef second(): return 2\n",
             encoding="utf-8",
         )
         report = _native_scan(project, fixture, argv, env, observations, outcomes)
-        names = {
-            name for name in ("first", "second")
-            if f"app.{name}" not in report["unused"]
-        }
-        return True, names
+        names = set(report["api_export_names"].get("app", ()))
+        targets = set(report["api_targets"])
+        resolved = {f"app.{name}" for name in names}
+        return report["complete"] and resolved <= targets, names
 
     try:
         module = source.get("public_api")
@@ -225,8 +237,21 @@ def replay_public_api_engine(key, source, fixture, argv, env, trace):
 
     if not observations:
         raise ValueError(f"The pinned public-API assertion did not invoke the native probe: {failure}")
-    if any(not observation["complete"] for observation in observations):
-        failure = failure or "Native public-API replay did not complete source discovery and extraction"
+    expected_coverage = _COVERAGE_EXPECTATIONS.get(key)
+    if expected_coverage is None:
+        if any(not observation["complete"] for observation in observations):
+            failure = failure or "Native public-API replay reported unreviewed incomplete analysis coverage"
+    else:
+        expected_observations = expected_coverage["observations"]
+        if len(observations) != len(expected_observations) or any(
+            observation["complete"]
+            or observation["analysis_issues"] != expected["analysis_issues"]
+            for observation, expected in zip(observations, expected_observations)
+        ):
+            failure = failure or (
+                "Native public-API replay coverage differs from the reviewed incomplete "
+                "coverage for this pinned negative control"
+            )
     return outcomes[-1], _fixture_hashes(fixture), {
         "assertion_error": failure,
         "proof": ENGINE_PROOF,

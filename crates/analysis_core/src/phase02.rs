@@ -204,6 +204,8 @@ struct Analysis {
     runtime_evidence_issues: Vec<Issue>,
     #[cfg(test)]
     public_api_targets: BTreeSet<String>,
+    #[cfg(test)]
+    public_api_export_names: BTreeMap<String, Vec<String>>,
 }
 
 #[cfg(test)]
@@ -1054,6 +1056,7 @@ fn is_local_public_api_issue(issue: &Issue) -> bool {
                 | "stub declarations cannot widen an unresolved runtime __all__"
                 | "public exports must be literal names"
                 | "public exports must be a literal sequence"
+                | "lazy attachment exports could not be resolved from the selected stub"
         ),
         "unresolved_export" => {
             (issue.message.starts_with("public export ")

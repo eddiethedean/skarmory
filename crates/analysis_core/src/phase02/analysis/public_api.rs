@@ -1,14 +1,14 @@
 use super::*;
 use regex::Regex;
 
-type LazyAttachMetadata = (String, Vec<String>, BTreeMap<String, Vec<String>>);
+type LazyAttachMetadata = (String, Vec<String>, BTreeMap<String, String>);
 
 #[derive(Default)]
 struct DocumentationReferences {
     objects: BTreeSet<String>,
     object_suffixes: BTreeSet<String>,
-    modules: BTreeMap<String, ModuleSelection>,
-    module_suffixes: BTreeMap<String, ModuleSelection>,
+    modules: BTreeMap<String, Vec<ModuleSelection>>,
+    module_suffixes: BTreeMap<String, Vec<ModuleSelection>>,
 }
 
 #[derive(Clone, Default)]
@@ -299,8 +299,16 @@ fn merge_documentation_references(
 ) {
     target.objects.extend(source.objects);
     target.object_suffixes.extend(source.object_suffixes);
-    target.modules.extend(source.modules);
-    target.module_suffixes.extend(source.module_suffixes);
+    for (module, selections) in source.modules {
+        target.modules.entry(module).or_default().extend(selections);
+    }
+    for (module, selections) in source.module_suffixes {
+        target
+            .module_suffixes
+            .entry(module)
+            .or_default()
+            .extend(selections);
+    }
 }
 
 fn strip_html_comments(line: &str, inside_comment: &mut bool) -> String {
@@ -458,9 +466,15 @@ fn insert_module(
     if target.starts_with('.') {
         references
             .module_suffixes
-            .insert(target.trim_start_matches('.').to_owned(), selection);
+            .entry(target.trim_start_matches('.').to_owned())
+            .or_default()
+            .push(selection);
     } else {
-        references.modules.insert(target, selection);
+        references
+            .modules
+            .entry(target)
+            .or_default()
+            .push(selection);
     }
 }
 
@@ -1211,12 +1225,30 @@ impl<'a> Graph<'a> {
             return (Vec::new(), false);
         };
         let generated_all = names[2].text == "__all__";
-        let attach = self.public_lazy_attach_provider(file, at, value, "attach");
-        if !attach {
-            let Some(exports) = self.attach_stub_exports(file, at, arguments, keywords) else {
+        let allowed = if !generated_all && self.has_runtime_all_boundary(file) {
+            let Some(names) = self.runtime_all_names(file) else {
                 return (Vec::new(), false);
             };
-            return (exports, names[2].text == "__all__");
+            Some(names)
+        } else {
+            None
+        };
+        let attach = self.public_lazy_attach_provider(file, at, value, "attach");
+        let attach_stub = self.public_lazy_attach_provider(file, at, value, "attach_stub");
+        if !attach {
+            if !attach_stub {
+                return (Vec::new(), false);
+            }
+            let Some(exports) = self.attach_stub_exports(file, at, arguments, keywords) else {
+                self.scope_issue(
+                    file,
+                    at,
+                    "opaque_exports",
+                    "lazy attachment exports could not be resolved from the selected stub",
+                );
+                return (Vec::new(), generated_all);
+            };
+            return (exports, generated_all);
         }
         let Some((package, submodules, attributes)) =
             self.lazy_attach_metadata(file, at, arguments, keywords)
@@ -1231,7 +1263,11 @@ impl<'a> Graph<'a> {
         exported_names.extend(submodules);
         exported_names.extend(attributes.keys().cloned());
         for name in exported_names {
-            if !stub_name_is_public(&name) {
+            if !stub_name_is_public(&name)
+                || allowed
+                    .as_ref()
+                    .is_some_and(|allowed| !allowed.contains(&name))
+            {
                 continue;
             }
             if self.local(file, &name, END).is_some() {
@@ -1243,28 +1279,38 @@ impl<'a> Graph<'a> {
                 }
                 continue;
             }
-            if let Some(owners) = attributes.get(&name) {
-                for owner in owners {
-                    let target_module = format!("{package}.{owner}");
-                    let Some(&target_file) = self.modules.get(target_module.as_str()) else {
-                        continue;
-                    };
-                    if !self.public_api_module_allowed(target_file) {
-                        continue;
-                    }
-                    let target_all = self.runtime_all_names(target_file);
-                    if !self.runtime_allows(target_file, &name, target_all.as_ref()) {
-                        continue;
-                    }
-                    if let Some(export) = self.documented_member(target_file, &name) {
-                        exports.push(Export {
-                            scope: file,
-                            at,
-                            kind: "lazy_export",
-                            value: export.value,
-                        });
-                        break;
-                    }
+            if let Some(owner) = attributes.get(&name) {
+                let target_module = format!("{package}.{owner}");
+                let Some(&target_file) = self.modules.get(target_module.as_str()) else {
+                    self.scope_issue(
+                        file,
+                        at,
+                        "unresolved_export",
+                        format!("public export {name} could not be resolved"),
+                    );
+                    continue;
+                };
+                if !self.public_api_module_allowed(target_file) {
+                    continue;
+                }
+                let target_all = self.runtime_all_names(target_file);
+                if !self.runtime_allows(target_file, &name, target_all.as_ref()) {
+                    continue;
+                }
+                if let Some(export) = self.documented_member(target_file, &name) {
+                    exports.push(Export {
+                        scope: file,
+                        at,
+                        kind: "lazy_export",
+                        value: export.value,
+                    });
+                } else {
+                    self.scope_issue(
+                        file,
+                        at,
+                        "unresolved_export",
+                        format!("public export {name} could not be resolved"),
+                    );
                 }
             } else {
                 let target_module = format!("{package}.{name}");
@@ -1275,6 +1321,13 @@ impl<'a> Graph<'a> {
                         kind: "lazy_export",
                         value: Value::Module(target_file),
                     });
+                } else {
+                    self.scope_issue(
+                        file,
+                        at,
+                        "unresolved_export",
+                        format!("public export {name} could not be resolved"),
+                    );
                 }
             }
         }
@@ -1383,6 +1436,13 @@ impl<'a> Graph<'a> {
                         kind: "lazy_export",
                         ..export
                     });
+                } else {
+                    self.scope_issue(
+                        file,
+                        _at,
+                        "unresolved_export",
+                        format!("public export {alias} could not be resolved"),
+                    );
                 }
                 continue;
             }
@@ -1402,6 +1462,13 @@ impl<'a> Graph<'a> {
                     kind: "lazy_export",
                     value: export.value,
                 });
+            } else {
+                self.scope_issue(
+                    file,
+                    import.local.at,
+                    "unresolved_export",
+                    format!("public export {alias} could not be resolved"),
+                );
             }
         }
         Some(exports)
@@ -1550,15 +1617,19 @@ impl<'a> Graph<'a> {
                             exports.push(export);
                         }
                     }
-                    for (module, selection) in references.modules {
-                        exports.extend(self.documented_module(&module, &selection));
+                    for (module, selections) in references.modules {
+                        for selection in selections {
+                            exports.extend(self.documented_module(&module, &selection));
+                        }
                     }
-                    for (suffix, selection) in references.module_suffixes {
+                    for (suffix, selections) in references.module_suffixes {
                         let candidates = self.module_suffix_candidates(&suffix);
                         if candidates.len() == 1 {
-                            exports.extend(
-                                self.documented_module(candidates.first().unwrap(), &selection),
-                            );
+                            for selection in selections {
+                                exports.extend(
+                                    self.documented_module(candidates.first().unwrap(), &selection),
+                                );
+                            }
                         }
                     }
                 }
@@ -1683,7 +1754,11 @@ impl<'a> Graph<'a> {
             }
         };
         let (stub_has_all, stub_all) = stub_export_policy(&facts.body);
-        let runtime_all = self.runtime_all_names(file);
+        let runtime_all = if self.generated_attach_stub_all(file) {
+            None
+        } else {
+            self.runtime_all_names(file)
+        };
         let mut declared = BTreeSet::new();
         let mut bindings = BTreeMap::new();
         let mut wildcard_import = false;
@@ -1777,6 +1852,16 @@ impl<'a> Graph<'a> {
         self.runtime_all_names_from_binding(file, all, END)
     }
 
+    pub(super) fn runtime_all_names_in_order(&mut self, file: ScopeId) -> Option<Vec<String>> {
+        let all = self.runtime_all_binding(file)?;
+        if !self.runtime_all_storage_is_stable(file) {
+            return None;
+        }
+        let value = self.binding(all, END, 0);
+        let mut names = Vec::new();
+        collect_runtime_all_names_in_order(&value, &mut names).then_some(names)
+    }
+
     fn runtime_all_names_from_binding(
         &mut self,
         file: ScopeId,
@@ -1801,7 +1886,7 @@ impl<'a> Graph<'a> {
                 "opaque_exports",
                 "stub declarations cannot widen an unresolved runtime __all__",
             );
-            return Some(BTreeSet::new());
+            return None;
         }
         Some(names)
     }
@@ -2811,6 +2896,38 @@ fn collect_runtime_all_names(value: &Value, names: &mut BTreeSet<String>) -> boo
     }
 }
 
+fn collect_runtime_all_names_in_order(value: &Value, names: &mut Vec<String>) -> bool {
+    match value {
+        Value::Sequence(values) => {
+            for value in values {
+                let Value::Text(name) = value else {
+                    return false;
+                };
+                names.push(name.clone());
+            }
+            true
+        }
+        Value::Alternatives(values) => {
+            let mut alternatives = Vec::new();
+            for value in values {
+                let mut branch = Vec::new();
+                if !collect_runtime_all_names_in_order(value, &mut branch) {
+                    return false;
+                }
+                alternatives.extend(branch);
+            }
+            let mut seen = BTreeSet::new();
+            names.extend(
+                alternatives
+                    .into_iter()
+                    .filter(|name| seen.insert(name.clone())),
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
 fn expression_text_sequence(expression: &Expression) -> Option<Vec<String>> {
     let items = match &expression.kind {
         ExpressionKind::Sequence { items, .. } => items
@@ -2826,7 +2943,7 @@ fn expression_text_sequence(expression: &Expression) -> Option<Vec<String>> {
     Some(items)
 }
 
-fn expression_text_mapping(expression: &Expression) -> Option<BTreeMap<String, Vec<String>>> {
+fn expression_text_mapping(expression: &Expression) -> Option<BTreeMap<String, String>> {
     let ExpressionKind::Dictionary(items) = &expression.kind else {
         return None;
     };
@@ -2834,7 +2951,7 @@ fn expression_text_mapping(expression: &Expression) -> Option<BTreeMap<String, V
     if !remainder.is_empty() {
         return None;
     }
-    let mut mapping = BTreeMap::<String, Vec<String>>::new();
+    let mut owners = Vec::<(String, Vec<String>)>::new();
     for [key, value] in pairs {
         let ExpressionKind::Text(owner) = &key.kind else {
             return None;
@@ -2842,14 +2959,22 @@ fn expression_text_mapping(expression: &Expression) -> Option<BTreeMap<String, V
         if !valid_module_name(owner) {
             return None;
         }
-        for name in expression_text_sequence(value)? {
-            if !skarmory_python::simple_name(&name) {
+        let names = expression_text_sequence(value)?;
+        for name in &names {
+            if !skarmory_python::simple_name(name) {
                 return None;
             }
-            let owners = mapping.entry(name).or_default();
-            if !owners.contains(owner) {
-                owners.push(owner.clone());
-            }
+        }
+        if let Some((_, previous)) = owners.iter_mut().find(|(previous, _)| previous == owner) {
+            *previous = names;
+        } else {
+            owners.push((owner.clone(), names));
+        }
+    }
+    let mut mapping = BTreeMap::new();
+    for (owner, names) in owners {
+        for name in names {
+            mapping.insert(name, owner.clone());
         }
     }
     Some(mapping)
@@ -3040,16 +3165,23 @@ mod tests {
             unused.insert(finding.full_name.clone());
             confidence.insert(finding.full_name.clone(), finding.confidence);
         }
+        let api_export_names = std::mem::take(&mut analysis.public_api_export_names);
+        let analysis_issues = std::mem::take(&mut analysis.issues);
+        let serialized_analysis_issues = serde_json::to_value(&analysis_issues).unwrap();
         let report = serde_json::json!({
             "selected_paths": discovery.files.iter().map(|file| file.label.clone()).collect::<Vec<_>>(),
             "extracted_paths": extracted_paths,
             "extracted_files": analyzed.len(),
             "extraction_issues": extraction_issues,
-            "complete": discovery.issues.is_empty() && extraction_issues.is_empty(),
+            "complete": discovery.issues.is_empty()
+                && extraction_issues.is_empty()
+                && analysis_issues.is_empty(),
             "api_targets": std::mem::take(&mut analysis.public_api_targets),
+            "api_export_names": api_export_names,
             "unused": unused,
             "confidence": confidence,
-            "issues": analysis.issues,
+            "issues": serialized_analysis_issues.clone(),
+            "analysis_issues": serialized_analysis_issues,
             "uncertainties": analysis.uncertainties,
             "discovery_issues": discovery.issues,
         });
@@ -3119,6 +3251,57 @@ mod tests {
             BTreeSet::from(["lib.other".to_owned()])
         );
         assert!(refs.objects.is_empty());
+    }
+
+    #[test]
+    fn repeated_module_directives_preserve_each_member_selection() {
+        let refs = documentation_references_for(
+            "::: lib.api\n    options:\n      members: [first]\n\n::: lib.api\n    options:\n      members: [second]\n",
+            true,
+        );
+        let selections = refs.modules.get("lib.api").unwrap();
+        assert_eq!(selections.len(), 2);
+        assert_eq!(
+            selections[0].members.as_ref().unwrap(),
+            &BTreeSet::from(["first".to_owned()])
+        );
+        assert_eq!(
+            selections[1].members.as_ref().unwrap(),
+            &BTreeSet::from(["second".to_owned()])
+        );
+    }
+
+    #[test]
+    fn repeated_documentation_selections_retain_the_union_of_members() {
+        let project = tempfile::tempdir().unwrap();
+        let report = analyze_public_api_fixture(
+            &project,
+            &[
+                ("lib/__init__.py", ""),
+                (
+                    "lib/api.py",
+                    "def first():\n    return 1\ndef second():\n    return 2\ndef hidden():\n    return 3\n",
+                ),
+                (
+                    "docs/api.md",
+                    "::: lib.api\n    options:\n      members: [first]\n\n::: lib.api\n    options:\n      members: [second]\n",
+                ),
+            ],
+        );
+        for name in ["first", "second"] {
+            assert!(
+                !report
+                    .findings
+                    .iter()
+                    .any(|finding| finding.full_name == format!("lib.api.{name}"))
+            );
+        }
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.full_name == "lib.api.hidden")
+        );
     }
 
     #[test]
@@ -3237,6 +3420,70 @@ mod tests {
     }
 
     #[test]
+    fn opaque_runtime_exports_keep_possible_targets_and_independent_findings() {
+        for (source, label) in [
+            (
+                "def live():\n    return helper()\ndef helper():\n    return 1\ndef get_exports():\n    return ['live']\n__all__ = get_exports()\n",
+                "computed export names",
+            ),
+            (
+                "def live():\n    return helper()\ndef helper():\n    return 1\nexports = ['live']\n__all__ = exports\n",
+                "an opaque list alias",
+            ),
+        ] {
+            let project = tempfile::tempdir().unwrap();
+            let report = analyze_public_api_fixture(
+                &project,
+                &[
+                    ("app.py", source),
+                    ("other.py", "def independent_dead():\n    return 2\n"),
+                ],
+            );
+            assert!(
+                report
+                    .issues
+                    .iter()
+                    .any(|issue| issue.kind == "opaque_exports")
+            );
+            assert!(
+                !report
+                    .findings
+                    .iter()
+                    .any(|finding| matches!(finding.full_name.as_str(), "app.live" | "app.helper")),
+                "{label} allowed a possible export or its callee to be reported dead"
+            );
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|finding| finding.full_name == "other.independent_dead")
+            );
+        }
+    }
+
+    #[test]
+    fn append_export_exception_uses_the_original_list_order() {
+        let project = tempfile::tempdir().unwrap();
+        let report = analyze_public_api_fixture(
+            &project,
+            &[(
+                "app.py",
+                "def live():\n    return 1\nname = 'live'\n__all__ = ['z_missing']\n__all__.append(name)\n",
+            )],
+        );
+        assert!(report.issues.iter().any(|issue| {
+            issue.kind == "unresolved_export"
+                && issue.message == "public export z_missing could not be resolved"
+        }));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|finding| finding.full_name == "app.live")
+        );
+    }
+
+    #[test]
     fn proven_lazy_attach_resolves_only_its_static_targets() {
         let project = tempfile::tempdir().unwrap();
         let report = analyze_public_api_fixture(
@@ -3266,8 +3513,113 @@ mod tests {
             !report
                 .issues
                 .iter()
-                .any(|issue| issue.kind == "unresolved_unpack")
+                .any(|issue| issue.kind == "unresolved_unpack" || issue.kind == "opaque_exports"),
+            "a proven lazy attachment must resolve its generated __all__ coverage"
         );
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+    }
+
+    #[test]
+    fn generated_lazy_exports_report_missing_targets_as_incomplete() {
+        let project = tempfile::tempdir().unwrap();
+        let report = analyze_public_api_fixture(
+            &project,
+            &[
+                (
+                    "lib/__init__.py",
+                    "import lazy_loader as lazy\n__getattr__, __dir__, __all__ = lazy.attach(__name__, submod_attrs={'impl': ['candidate']})\n",
+                ),
+                ("lib/impl.py", "def unrelated():\n    return 1\n"),
+            ],
+        );
+        assert!(report.issues.iter().any(|issue| {
+            issue.kind == "unresolved_export"
+                && issue.message == "public export candidate could not be resolved"
+        }));
+    }
+
+    #[test]
+    fn explicit_export_list_filters_lazy_attach_members() {
+        for (all, should_retain) in [("[]", false), ("['candidate']", true)] {
+            let project = tempfile::tempdir().unwrap();
+            let report = analyze_public_api_fixture(
+                &project,
+                &[
+                    (
+                        "lib/__init__.py",
+                        &format!(
+                            "import lazy_loader as lazy\n__all__ = {all}\n__getattr__, __dir__, lazy_names = lazy.attach(__name__, submod_attrs={{'impl': ['candidate']}})\n"
+                        ),
+                    ),
+                    ("lib/impl.py", "def candidate(path):\n    return path\n"),
+                ],
+            );
+            assert_eq!(
+                report
+                    .findings
+                    .iter()
+                    .any(|finding| finding.full_name == "lib.impl.candidate"),
+                !should_retain,
+                "all={all}"
+            );
+        }
+    }
+
+    #[test]
+    fn lazy_attachment_uses_the_last_attribute_owner() {
+        for (metadata, first_expected, second_expected, incomplete) in [
+            (
+                "{'first': ['candidate'], 'second': ['candidate']}",
+                true,
+                false,
+                false,
+            ),
+            (
+                "{'first': ['candidate'], 'missing': ['candidate']}",
+                true,
+                true,
+                true,
+            ),
+        ] {
+            let project = tempfile::tempdir().unwrap();
+            let report = analyze_public_api_fixture(
+                &project,
+                &[
+                    (
+                        "lib/__init__.py",
+                        &format!(
+                            "import lazy_loader as lazy\n__getattr__, __dir__, __all__ = lazy.attach(__name__, submod_attrs={metadata})\n"
+                        ),
+                    ),
+                    ("lib/first.py", "def candidate():\n    return 1\n"),
+                    ("lib/second.py", "def candidate():\n    return 2\n"),
+                ],
+            );
+            assert_eq!(
+                report
+                    .findings
+                    .iter()
+                    .any(|finding| finding.full_name == "lib.first.candidate"),
+                first_expected,
+                "metadata={metadata}"
+            );
+            assert_eq!(
+                report
+                    .findings
+                    .iter()
+                    .any(|finding| finding.full_name == "lib.second.candidate"),
+                second_expected,
+                "metadata={metadata}"
+            );
+            assert_eq!(
+                report
+                    .issues
+                    .iter()
+                    .any(|issue| issue.kind == "unresolved_export"),
+                incomplete,
+                "metadata={metadata}"
+            );
+        }
     }
 
     #[test]
@@ -3311,5 +3663,53 @@ mod tests {
                 "runtime={runtime:?} stub={stub:?}"
             );
         }
+    }
+
+    #[test]
+    fn generated_attach_stub_exports_have_complete_coverage_when_resolved() {
+        let project = tempfile::tempdir().unwrap();
+        let report = analyze_public_api_fixture(
+            &project,
+            &[
+                (
+                    "lib/__init__.py",
+                    "import lazy_loader as lazy\n__getattr__, __dir__, __all__ = lazy.attach_stub(__name__, __file__)\n",
+                ),
+                ("lib/impl.py", "def candidate(path):\n    return path\n"),
+                ("lib/__init__.pyi", "from .impl import candidate\n"),
+            ],
+        );
+        assert!(!report.issues.iter().any(|issue| {
+            issue.kind == "opaque_exports"
+                && issue.path == "lib/__init__.py"
+                && issue.message == "runtime __all__ may be mutated or escape bounded analysis"
+        }));
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|finding| finding.full_name == "lib.impl.candidate")
+        );
+    }
+
+    #[test]
+    fn generated_attach_stub_reports_missing_targets_as_incomplete() {
+        let project = tempfile::tempdir().unwrap();
+        let report = analyze_public_api_fixture(
+            &project,
+            &[
+                (
+                    "lib/__init__.py",
+                    "import lazy_loader as lazy\n__getattr__, __dir__, __all__ = lazy.attach_stub(__name__, __file__)\n",
+                ),
+                ("lib/impl.py", "def unrelated():\n    return 1\n"),
+                ("lib/__init__.pyi", "from .impl import candidate\n"),
+            ],
+        );
+        assert!(report.issues.iter().any(|issue| {
+            issue.kind == "unresolved_export"
+                && issue.message == "public export candidate could not be resolved"
+        }));
     }
 }
