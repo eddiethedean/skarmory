@@ -9289,8 +9289,18 @@ impl<'a> Graph<'a> {
             } else {
                 ("constructor", certainty)
             };
-            if self.phase03
-                && (!positional.is_empty() || !keywords.is_empty())
+            let explicit_phase03 = self.phase03 && (!positional.is_empty() || !keywords.is_empty());
+            if explicit_phase03
+                && self.framework_class_role(id, &mut BTreeSet::new(), 0)
+                    == Some(FrameworkClassRole::StdlibCtypesStructure)
+            {
+                self.scope_issue(
+                    scope,
+                    at,
+                    "unresolved_constructor",
+                    "ctypes field initialization with explicit arguments requires conversion analysis",
+                );
+            } else if explicit_phase03
                 && self.dependency_ancestor(id, 0).is_some()
                 && self.class_member(id, "__init__", 0).is_none()
             {

@@ -247,6 +247,24 @@ def verify_rebound_executor(target, options, scan):
         verify_cache_and_workers(project, options, report, scan)
 
 
+def verify_ctypes_conversion_boundary(target, options, scan):
+    source = (target / "paths.py").read_bytes()
+    empty_constructor = b"ACL().get_value()"
+    if source.count(empty_constructor) != 1:
+        raise ValueError("The pinned ctypes constructor no longer has a unique control location")
+    with TemporaryDirectory(prefix="skarmory-ctypes-conversion-") as directory:
+        project = Path(directory)
+        (project / "paths.py").write_bytes(source.replace(empty_constructor, b"ACL(object()).get_value()"))
+        report = scan(project, options)
+        _exact_coverage(project, report, require_complete=False)
+        if report["coverage"]["status"] != "incomplete" or not any(
+            issue["kind"] == "unresolved_constructor" and issue["path"] == "paths.py"
+            and "ctypes field initialization" in issue["message"] for issue in report["coverage"]["issues"]
+        ):
+            raise ValueError("An explicit ctypes field conversion was reported as a bounded allocation")
+        verify_cache_and_workers(project, options, report, scan)
+
+
 def _exact_coverage(target, report, *, require_complete=True):
     if target.is_dir():
         sources = sorted(path.relative_to(target).as_posix() for path in target.rglob("*.py") if path.is_file())
@@ -331,6 +349,8 @@ def qualification_report(case, path, options, report, scan=None):
         verify_cache_and_workers(target, options, report, scan)
         if key.endswith("::test_executor_member_submit_preserves_registered_callback"):
             verify_rebound_executor(target, options, scan)
+        if key.endswith("::test_function_local_fields_inside_a_native_class_remain_reported"):
+            verify_ctypes_conversion_boundary(target, options, scan)
     if DISPATCH_PROOF in case.get("prerequisites", ()):
         verify_dispatch(case, target, options, report, scan)
     if key in TYPE_SDK_CASES:
