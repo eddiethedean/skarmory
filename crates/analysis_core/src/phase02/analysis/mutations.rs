@@ -123,8 +123,6 @@ fn proof_provider_members() -> impl Iterator<Item = (&'static str, &'static [&'s
             futures::ASYNC_FUTURE,
             &["add_done_callback", "exception", "cancelled"],
         ),
-        ("unittest", &["TestCase"]),
-        ("unittest.case", &["TestCase"]),
         (
             "unittest.TestCase",
             &["__init__", "__new__", "shortDescription"],
@@ -908,6 +906,8 @@ impl<'a> Graph<'a> {
         proof_only: bool,
     ) {
         let resolved = self.probe_identity(scope, receiver, at);
+        let deferred_unittest_base = member == Some("TestCase")
+            && matches!(&resolved, Value::Provider(name) if matches!(name.as_str(), "unittest" | "unittest.case"));
         self.record_source_receiver_write(scope, at, &resolved, member);
         if let Some(parameter) = self.parameter_binding(scope, receiver, at)
             && self.symbols[parameter].scope == scope
@@ -930,14 +930,16 @@ impl<'a> Graph<'a> {
                 .or_default()
                 .push(ParameterProofWrite { receiver, member });
         }
-        if member.is_some_and(|name| {
-            !self.guarded_import_mutation_name(name)
-                && if proof_only {
-                    proof_mutation_providers(name).next().is_none()
-                } else {
-                    !is_truth_hook(name) && !tracked_deferred_member(name)
-                }
-        }) {
+        if !deferred_unittest_base
+            && member.is_some_and(|name| {
+                !self.guarded_import_mutation_name(name)
+                    && if proof_only {
+                        proof_mutation_providers(name).next().is_none()
+                    } else {
+                        !is_truth_hook(name) && !tracked_deferred_member(name)
+                    }
+            })
+        {
             return;
         }
         let Some(member) = member else {
@@ -965,7 +967,8 @@ impl<'a> Graph<'a> {
                 ReceiverKey::Module(self.files[file].module.clone())
             }
             Value::Provider(module)
-                if tracked_provider_member(&module, member)
+                if deferred_unittest_base
+                    || tracked_provider_member(&module, member)
                     || self.guarded_import_mutation(&module, member) =>
             {
                 ReceiverKey::Module(module)
