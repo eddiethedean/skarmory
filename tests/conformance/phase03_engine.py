@@ -23,6 +23,12 @@ from phase03_dispatch_engine import (
     ENGINE_CASES as DISPATCH_ENGINE_CASES, ENGINE_PROOF as DISPATCH_ENGINE_PROOF,
     ENGINE_TEST as DISPATCH_ENGINE_TEST, replay_dispatch_engine,
 )
+from phase03_public_api_engine import (
+    ENGINE_PROOF as PUBLIC_API_ENGINE_PROOF,
+    ENGINE_TEST as PUBLIC_API_ENGINE_TEST,
+    public_api_engine_case,
+    replay_public_api_engine,
+)
 from phase03_registry import (
     ENGINE_CASES as REGISTRY_CASES, ENGINE_PROOF as REGISTRY_PROOF,
     ENGINE_TEST as REGISTRY_TEST, PINNED_INPUTS as REGISTRY_INPUTS,
@@ -208,11 +214,19 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def traced_engine_case(key, case):
-    return key in TRACED_ENGINE_CASES or class_engine_case(key, case)
+    return (
+        key in TRACED_ENGINE_CASES
+        or class_engine_case(key, case)
+        or public_api_engine_case(key, case)
+    )
 
 
 def registered_engine_case(key, case):
-    return key in ENGINE_CASES or class_engine_case(key, case)
+    return (
+        key in ENGINE_CASES
+        or class_engine_case(key, case)
+        or public_api_engine_case(key, case)
+    )
 
 
 def locate_test_artifact(messages, source):
@@ -1071,6 +1085,11 @@ def engine_case(args, key, case, env, trace=None):
     elif key in DISPATCH_ENGINE_CASES:
         _, _, assertions = DISPATCH_ENGINE_CASES[key]
         source_file, prerequisites, test = key.split("::", 1)[0], [DISPATCH_ENGINE_PROOF], DISPATCH_ENGINE_TEST
+    elif public_api_engine_case(key, case):
+        source_file = key.split("::", 1)[0]
+        assertions = case["assertions"]
+        prerequisites = [PUBLIC_API_ENGINE_PROOF]
+        test = PUBLIC_API_ENGINE_TEST
     elif class_engine_case(key, case):
         source_file, assertions, prerequisites, test = (
             key.split("::", 1)[0], case["assertions"], [CLASS_BINDING_PROOF], CLASS_BINDING_TEST,
@@ -1086,6 +1105,9 @@ def engine_case(args, key, case, env, trace=None):
     sys.path.insert(0, str(args.upstream))
     sys.modules["skylos_fast"] = None
     source = runpy.run_path(str(args.upstream / source_file))
+    if trace is not None:
+        trace.pending.clear()
+        trace.completed.clear()
     argv = [
         str(args.artifact), "--ignored", "--exact", test, "--test-threads=1",
         "--format", "pretty", "--color", "never",
@@ -1119,6 +1141,10 @@ def engine_case(args, key, case, env, trace=None):
             outcome, fixtures, details = replay_type_engine(key, source, fixture, argv, env, trace)
         elif key in DISPATCH_ENGINE_CASES:
             outcome, fixtures, details = replay_dispatch_engine(key, source, fixture, argv, env, trace)
+        elif public_api_engine_case(key, case):
+            outcome, fixtures, details = replay_public_api_engine(
+                key, source, fixture, argv, env, trace,
+            )
         elif class_engine_case(key, case):
             outcome, fixtures, details = replay_class_engine(key, source, fixture, argv, env, trace)
         elif key in EXCEPTION_CONTROLS:

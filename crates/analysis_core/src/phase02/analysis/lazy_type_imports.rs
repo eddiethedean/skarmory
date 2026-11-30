@@ -169,7 +169,10 @@ impl Graph<'_> {
         }
         let mut loader_before = branch.at;
         let loader = if let Some(temporary) = branch.temporary {
-            let Some(binding) = self.local(branch.scope, &temporary.text, branch.at) else {
+            let [temporary_name] = temporary.names else {
+                return false;
+            };
+            let Some(binding) = self.local(branch.scope, &temporary_name.text, branch.at) else {
                 return false;
             };
             let Binding::Variable(Some(value), at) = self.symbols[binding].binding else {

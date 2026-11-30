@@ -67,7 +67,8 @@ BENCHMARK_CASES = frozenset(
     f"{BENCHMARK_SOURCE}::{name}"
     for name in ("annotation-metadata-import-scope", "celery-task-entrypoints", "fastapi-route-used",
                  "package-entrypoints", "dynamic-registry-used", "local-registration-decorator-entrypoints", "decorator-factory-registry",
-                 *_DEFAULT_CONFIDENCE_CASES, "string-named-backend-dispatch")
+                 *_DEFAULT_CONFIDENCE_CASES, "string-named-backend-dispatch",
+                 "explicit-same-name-reexports")
 )
 MANIFEST_CASES = CORPUS_CASES | BENCHMARK_CASES | TYPE_REGISTRY_CASES | MIXED_REGISTRY_CASES | PROTOCOL_FIELD_CASES
 

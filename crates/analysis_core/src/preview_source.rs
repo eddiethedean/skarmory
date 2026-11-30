@@ -15,6 +15,10 @@ use crate::{Issue, source};
 
 const MAX_SELECTED_FILES: usize = 16_384;
 const MAX_SNAPSHOT_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_DISCOVERY_ENTRIES: usize = 50_000;
+pub(super) const MAX_PUBLIC_API_FILES: usize = 4_096;
+const MAX_PUBLIC_API_FILE_BYTES: u64 = 1_000_000;
+pub(super) const MAX_PUBLIC_API_TOTAL_BYTES: u64 = 12_000_000;
 static RESERVED_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) enum FileEntry<'a> {
@@ -46,6 +50,7 @@ pub(super) struct Project {
     include_javascript: bool,
     selected_package: bool,
     package_reference_roots: Vec<PathBuf>,
+    public_api_files: Vec<PublicApiFile>,
 }
 
 pub(super) struct SourceFile {
@@ -54,6 +59,26 @@ pub(super) struct SourceFile {
     pub loose_name: bool,
     path: PathBuf,
     discovered: Option<Stamp>,
+}
+
+struct PublicApiFile {
+    label: String,
+    path: PathBuf,
+    kind: PublicApiFileKind,
+    discovered: Stamp,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PublicApiFileKind {
+    Documentation,
+    Stub,
+}
+
+pub(super) struct PublicApiSource {
+    pub(super) label: String,
+    pub(super) module: Option<String>,
+    pub(super) kind: PublicApiFileKind,
+    pub(super) text: String,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -101,6 +126,7 @@ enum SeenEntry {
     OtherSource,
     OpaquePythonModule,
     JavaScriptContext,
+    PublicApiEvidence,
 }
 
 impl Stamp {
@@ -163,6 +189,7 @@ pub(super) fn discover_sources(
         include_javascript,
         selected_package: false,
         package_reference_roots: Vec::new(),
+        public_api_files: Vec::new(),
     };
     let path = normalized(path);
     let (input, metadata) = match checked_path(&path) {
@@ -418,7 +445,17 @@ impl Project {
             .follow_root_links(false)
             .sort_by_file_name()
             .into_iter();
+        let mut visited = 0;
         while let Some(entry) = walk.next() {
+            visited += 1;
+            if visited > MAX_DISCOVERY_ENTRIES {
+                self.issues.push(Issue::new(
+                    "analysis_limit",
+                    &self.label(root),
+                    format!("project discovery exceeded {MAX_DISCOVERY_ENTRIES} entries"),
+                ));
+                break;
+            }
             if selected.len() > MAX_SELECTED_FILES {
                 break;
             }
@@ -505,6 +542,22 @@ impl Project {
                     }
                 };
                 selected.entry(path.to_owned()).or_insert(stamp);
+            } else if kind.is_file()
+                && let Some(api_kind) = public_api_file_kind(entry.file_name())
+                && public_api_path_allowed(path, api_kind)
+            {
+                match entry.metadata() {
+                    Ok(metadata) => self.public_api_files.push(PublicApiFile {
+                        label: self.label(path),
+                        path: path.to_owned(),
+                        kind: api_kind,
+                        discovered: Stamp::new(&metadata),
+                    }),
+                    Err(error) => {
+                        self.issues
+                            .push(Issue::new("discovery_error", &self.label(path), error))
+                    }
+                }
             }
         }
     }
@@ -749,7 +802,230 @@ impl Project {
                 ));
             }
         }
+        for file in &self.public_api_files {
+            if !fs::symlink_metadata(&file.path).is_ok_and(|metadata| {
+                metadata.is_file() && Stamp::new(&metadata) == file.discovered
+            }) {
+                issues.push(Issue::new(
+                    "source_changed",
+                    &file.label,
+                    "public API evidence changed after discovery",
+                ));
+            }
+        }
         issues
+    }
+
+    pub(super) fn public_api_sources(&self) -> (Vec<PublicApiSource>, Vec<Issue>) {
+        let mut sources = Vec::new();
+        let mut issues = Vec::new();
+        let mut counts = [0_usize; 2];
+        let mut totals = [0_u64; 2];
+        let mut exceeded = [false; 2];
+        for file in &self.public_api_files {
+            let slot = match file.kind {
+                PublicApiFileKind::Documentation => 0,
+                PublicApiFileKind::Stub => 1,
+            };
+            if counts[slot] >= MAX_PUBLIC_API_FILES {
+                if !exceeded[slot] {
+                    issues.push(Issue::new(
+                        "analysis_limit",
+                        &file.label,
+                        format!("public API evidence exceeded {MAX_PUBLIC_API_FILES} files"),
+                    ));
+                    exceeded[slot] = true;
+                }
+                continue;
+            }
+            if exceeded[slot] {
+                continue;
+            }
+            counts[slot] += 1;
+            if file.discovered.len > MAX_PUBLIC_API_FILE_BYTES {
+                if file.kind == PublicApiFileKind::Documentation {
+                    let next_total = totals[slot].saturating_add(file.discovered.len);
+                    if next_total > MAX_PUBLIC_API_TOTAL_BYTES {
+                        issues.push(Issue::new(
+                            "analysis_limit",
+                            &file.label,
+                            "public API evidence exceeds the 12 MB per-kind budget",
+                        ));
+                        exceeded[slot] = true;
+                        continue;
+                    }
+                    let (contains_reference, _) = match inspect_snapshot(
+                        &file.path,
+                        &file.label,
+                        Some(&file.discovered),
+                        |source, length| {
+                            let mut bytes = Vec::with_capacity(length as usize);
+                            source
+                                .take(length)
+                                .read_to_end(&mut bytes)
+                                .map_err(|error| Issue::new("read_error", &file.label, error))?;
+                            if bytes.len() as u64 != length {
+                                return Err(Issue::new(
+                                    "source_changed",
+                                    &file.label,
+                                    "source changed during read",
+                                ));
+                            }
+                            Ok(documentation_may_reference_api(&bytes))
+                        },
+                    ) {
+                        Ok(snapshot) => snapshot,
+                        Err(issue) => {
+                            issues.push(issue);
+                            continue;
+                        }
+                    };
+                    totals[slot] = next_total;
+                    if !contains_reference {
+                        continue;
+                    }
+                }
+                issues.push(Issue::new(
+                    "analysis_limit",
+                    &file.label,
+                    "public API evidence file exceeds 1 MB",
+                ));
+                continue;
+            }
+            let (bytes, _) = match read_snapshot(&file.path, &file.label, Some(&file.discovered)) {
+                Ok(snapshot) => snapshot,
+                Err(issue) => {
+                    issues.push(issue);
+                    continue;
+                }
+            };
+            if bytes.len() as u64 > MAX_PUBLIC_API_FILE_BYTES {
+                issues.push(Issue::new(
+                    "analysis_limit",
+                    &file.label,
+                    "public API evidence file exceeds 1 MB",
+                ));
+                continue;
+            }
+            let next_total = totals[slot].saturating_add(bytes.len() as u64);
+            if next_total > MAX_PUBLIC_API_TOTAL_BYTES {
+                issues.push(Issue::new(
+                    "analysis_limit",
+                    &file.label,
+                    "public API evidence exceeds the 12 MB per-kind budget",
+                ));
+                exceeded[slot] = true;
+                continue;
+            }
+            totals[slot] = next_total;
+            match String::from_utf8(bytes) {
+                Ok(text) => sources.push(PublicApiSource {
+                    label: file.label.clone(),
+                    module: if file.kind == PublicApiFileKind::Stub {
+                        let mut implementation = file.path.clone();
+                        implementation.set_extension("py");
+                        self.files_by_path.get(&implementation).map(|&index| {
+                            self.files[index]
+                                .name
+                                .strip_suffix(".__init__")
+                                .unwrap_or(&self.files[index].name)
+                                .to_owned()
+                        })
+                    } else {
+                        None
+                    },
+                    kind: file.kind,
+                    text,
+                }),
+                Err(error) => issues.push(Issue::new(
+                    "source_encoding",
+                    &file.label,
+                    format!("public API evidence is not UTF-8: {error}"),
+                )),
+            }
+        }
+        (sources, issues)
+    }
+
+    pub(super) fn public_api_source_text(&self, label: &str) -> Result<String, Issue> {
+        let Some(file) = self.files.iter().find(|file| file.label == label) else {
+            return Err(Issue::new(
+                "source_changed",
+                label,
+                "public API source is no longer selected",
+            ));
+        };
+        if file
+            .discovered
+            .as_ref()
+            .is_some_and(|stamp| stamp.len > MAX_PUBLIC_API_FILE_BYTES)
+        {
+            return Err(Issue::new(
+                "analysis_limit",
+                label,
+                "public API source file exceeds 1 MB",
+            ));
+        }
+        let (bytes, _) = file.read()?;
+        if bytes.len() as u64 > MAX_PUBLIC_API_FILE_BYTES {
+            return Err(Issue::new(
+                "analysis_limit",
+                label,
+                "public API source file exceeds 1 MB",
+            ));
+        }
+        source::decode(bytes, label)
+    }
+
+    pub(super) fn public_api_stub_source(
+        &self,
+        module: &str,
+    ) -> Result<Option<PublicApiSource>, Issue> {
+        for file in &self.public_api_files {
+            if file.kind != PublicApiFileKind::Stub {
+                continue;
+            }
+            let mut implementation = file.path.clone();
+            implementation.set_extension("py");
+            let owner = self.files_by_path.get(&implementation).map(|&index| {
+                self.files[index]
+                    .name
+                    .strip_suffix(".__init__")
+                    .unwrap_or(&self.files[index].name)
+            });
+            if owner != Some(module) {
+                continue;
+            }
+            if file.discovered.len > MAX_PUBLIC_API_FILE_BYTES {
+                return Err(Issue::new(
+                    "analysis_limit",
+                    &file.label,
+                    "public API source file exceeds 1 MB",
+                ));
+            }
+            let (bytes, _) = read_snapshot(&file.path, &file.label, Some(&file.discovered))?;
+            if bytes.len() as u64 > MAX_PUBLIC_API_FILE_BYTES {
+                return Err(Issue::new(
+                    "analysis_limit",
+                    &file.label,
+                    "public API source file exceeds 1 MB",
+                ));
+            }
+            let text = String::from_utf8(bytes).map_err(|error| {
+                Issue::new(
+                    "source_encoding",
+                    &file.label,
+                    format!("public API evidence is not UTF-8: {error}"),
+                )
+            })?;
+            return Ok(Some(PublicApiSource {
+                label: file.label.clone(),
+                module: Some(module.to_owned()),
+                kind: PublicApiFileKind::Stub,
+                text,
+            }));
+        }
+        Ok(None)
     }
 
     pub(super) fn verification_directories(&self) -> impl Iterator<Item = &PathBuf> {
@@ -1123,7 +1399,7 @@ fn seen_entry(path: &Path, kind: FileType, include_javascript: bool) -> Option<S
         if fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
             Some(SeenEntry::LinkedDirectory)
         } else {
-            if is_source {
+            if is_source || public_api_file_kind(name).is_some() {
                 Some(SeenEntry::LinkedSource)
             } else {
                 opaque_python_module(path).then_some(SeenEntry::OpaquePythonModule)
@@ -1131,12 +1407,161 @@ fn seen_entry(path: &Path, kind: FileType, include_javascript: bool) -> Option<S
         }
     } else if kind.is_dir() {
         Some(SeenEntry::Directory)
+    } else if kind.is_file() && public_api_file_kind(name).is_some() {
+        Some(SeenEntry::PublicApiEvidence)
     } else if !is_source {
         opaque_python_module(path).then_some(SeenEntry::OpaquePythonModule)
     } else if kind.is_file() {
         Some(SeenEntry::SourceFile)
     } else {
         Some(SeenEntry::OtherSource)
+    }
+}
+
+fn documentation_may_reference_api(source: &[u8]) -> bool {
+    const MARKERS: &[&[u8]] = &[
+        b".. autoclass::",
+        b".. autoattribute::",
+        b".. attribute::",
+        b".. autodata::",
+        b".. autodecorator::",
+        b".. autoexception::",
+        b".. autofunction::",
+        b".. automethod::",
+        b".. autoproperty::",
+        b".. automodule::",
+        b".. autosummary::",
+        b".. class::",
+        b".. decorator::",
+        b".. exception::",
+        b".. function::",
+        b".. method::",
+        b".. property::",
+        b".. data::",
+        b".. currentmodule::",
+        b".. module::",
+        b":::",
+        b":func:",
+        b":function:",
+        b":class:",
+        b":data:",
+        b":const:",
+        b":obj:",
+        b":exc:",
+        b":attr:",
+        b":meth:",
+        b":property:",
+        b"{func}",
+        b"{function}",
+        b"{class}",
+        b"{data}",
+        b"{const}",
+        b"{obj}",
+        b"{exc}",
+        b"{attr}",
+        b"{meth}",
+        b"{property}",
+        b"{autoclass}",
+        b"{autoattribute}",
+        b"{attribute}",
+        b"{autodata}",
+        b"{autodecorator}",
+        b"{autoexception}",
+        b"{autofunction}",
+        b"{automethod}",
+        b"{autoproperty}",
+        b"{automodule}",
+        b"{autosummary}",
+        b"{decorator}",
+        b"{exception}",
+        b"{currentmodule}",
+        b"{module}",
+        b"{py:",
+    ];
+    MARKERS
+        .iter()
+        .any(|marker| source.windows(marker.len()).any(|window| window == *marker))
+}
+
+fn public_api_file_kind(name: &OsStr) -> Option<PublicApiFileKind> {
+    match Path::new(name).extension()?.to_str()? {
+        "pyi" => Some(PublicApiFileKind::Stub),
+        "rst" | "md" | "txt" => Some(PublicApiFileKind::Documentation),
+        _ => None,
+    }
+}
+
+fn public_api_path_allowed(path: &Path, kind: PublicApiFileKind) -> bool {
+    let components: Vec<_> = path
+        .components()
+        .filter_map(|component| component.as_os_str().to_str())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let ignored = [
+        ".git",
+        ".hg",
+        ".nox",
+        ".tox",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "_build",
+        "build",
+        "dist",
+        "node_modules",
+        "site-packages",
+        "test",
+        "tests",
+        "testing",
+    ];
+    if components
+        .iter()
+        .any(|component| ignored.contains(&component.as_str()))
+    {
+        return false;
+    }
+    if kind == PublicApiFileKind::Stub
+        && components.iter().any(|component| {
+            matches!(
+                component.as_str(),
+                "script"
+                    | "scripts"
+                    | "tools"
+                    | "benchmark"
+                    | "benchmarks"
+                    | "example"
+                    | "examples"
+                    | "demo"
+                    | "demos"
+            )
+        })
+    {
+        return false;
+    }
+    let Some(file) = components.last() else {
+        return false;
+    };
+    let stem = Path::new(file)
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .unwrap_or(file);
+    if kind == PublicApiFileKind::Documentation {
+        ![
+            "changelog",
+            "changes",
+            "history",
+            "news",
+            "release",
+            "whatsnew",
+            "whats_new",
+            "whats-new",
+            "upgrading",
+            "migration",
+        ]
+        .iter()
+        .any(|prefix| stem.starts_with(prefix))
+    } else {
+        stem != "conftest" && !stem.starts_with("test_") && !stem.ends_with("_test")
     }
 }
 
@@ -1512,7 +1937,7 @@ mod tests {
     }
 
     #[test]
-    fn directory_verification_tracks_the_python_source_universe() {
+    fn directory_verification_tracks_python_and_public_api_sources() {
         let root = Fixture::new();
         root.write("main.py", "pass\n");
         root.write("pkg/__init__.py", "pass\n");
@@ -1528,7 +1953,10 @@ mod tests {
             .collect();
 
         root.write("pkg/notes.txt", "unrelated to source selection\n");
-        assert!(project.verify(stamps.clone()).is_empty());
+        let issues = project.verify(stamps.clone());
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].kind, "source_changed");
+        assert_eq!(issues[0].path, "pkg");
 
         fs::rename(root.0.join("pkg/notes.txt"), root.0.join("pkg/new.py")).unwrap();
         let issues = project.verify(stamps);

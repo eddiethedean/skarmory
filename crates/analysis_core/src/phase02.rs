@@ -31,6 +31,7 @@ pub mod workflow;
 
 const SOURCE_FACTORY_METHOD: &str = "source_factory_method";
 const SOURCE_PROXY_METHOD: &str = "source_proxy_method";
+const LISTING_POLICY_VERSION: u8 = 1;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Profile {
@@ -200,6 +201,8 @@ struct Analysis {
     rescued_count: usize,
     runtime_evidence: Vec<runtime_evidence::Evidence>,
     runtime_evidence_issues: Vec<Issue>,
+    #[cfg(test)]
+    public_api_targets: BTreeSet<String>,
 }
 
 #[cfg(test)]
@@ -251,6 +254,13 @@ struct AnalyzedFile {
 }
 
 #[derive(Debug, Serialize)]
+struct ListingDecision {
+    version: u8,
+    listed: bool,
+    reason: &'static str,
+}
+
+#[derive(Debug, Serialize)]
 struct Diagnostic {
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
@@ -286,6 +296,8 @@ struct Diagnostic {
     #[serde(skip_serializing_if = "Option::is_none")]
     change_status: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    listing: Option<ListingDecision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     report_scope: Option<&'static str>,
     #[serde(skip)]
     method_owner: Option<[usize; 2]>,
@@ -312,6 +324,7 @@ impl Diagnostic {
         reason: String,
         disposition: &'static str,
         source: Option<&str>,
+        phase03: bool,
     ) -> Self {
         let file = finding.category == Category::File;
         let javascript_file = finding.rule_id == javascript::RULE;
@@ -348,6 +361,11 @@ impl Diagnostic {
             dead_code_disposition: disposition,
             dead_code_classification: None,
             change_status: None,
+            listing: (phase03 && disposition == "reported").then_some(ListingDecision {
+                version: LISTING_POLICY_VERSION,
+                listed: true,
+                reason: "finding",
+            }),
             report_scope: None,
             identity_name: finding.identity_name,
             method_owner: finding.method_owner,
@@ -678,6 +696,8 @@ impl RetainedEvidence {
 pub struct Report {
     schema_version: u8,
     profile: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listing_policy_version: Option<u8>,
     selected_paths: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     report_scope: Option<&'static str>,
@@ -988,6 +1008,29 @@ fn validate_category(category: Option<&str>) -> Result<(), ConfigError> {
         }
     }
     Ok(())
+}
+
+fn is_local_public_api_issue(issue: &Issue) -> bool {
+    match issue.kind {
+        "opaque_exports" => matches!(
+            issue.message.as_str(),
+            "runtime __all__ may be mutated or escape bounded analysis"
+                | "stub declarations cannot widen an unresolved runtime __all__"
+                | "public exports must be literal names"
+                | "public exports must be a literal sequence"
+        ),
+        "unresolved_export" => {
+            (issue.message.starts_with("public export ")
+                && issue.message.ends_with(" could not be resolved"))
+                || matches!(
+                    issue.message.as_str(),
+                    "explicit re-export could not be resolved after initialization"
+                        | "public member could not be resolved"
+                        | "public methods of the exported class could not be bounded"
+                )
+        }
+        _ => false,
+    }
 }
 
 struct Snapshot {
@@ -1315,7 +1358,8 @@ fn scan_selected(
         #[cfg(test)]
         fastapi_call_event_limit: None,
     };
-    let mut analysis = if include_dead_code && issues.is_empty() {
+    let analysis_ran = include_dead_code && issues.is_empty();
+    let mut analysis = if analysis_ran {
         if local_configs.is_empty() {
             analysis::analyze_with_verification(
                 &files,
@@ -1486,13 +1530,14 @@ fn scan_selected(
     {
         dependency_result = Some(dependencies::Result::not_run("incomplete_python_sources"));
     }
+    let source_snapshot_valid = snapshot_issues.is_empty();
     issues.extend(snapshot_issues);
-    if !config.unchanged(path, options, policy)
-        || directory_configs.iter().any(|(directory, index)| {
+    let configuration_unchanged = config.unchanged(path, options, policy)
+        && directory_configs.iter().all(|(directory, index)| {
             let effective = index.map_or(&config, |index| &local_configs[index]);
-            !effective.unchanged(directory, options, policy)
-        })
-    {
+            effective.unchanged(directory, options, policy)
+        });
+    if !configuration_unchanged {
         issues.push(Issue::new(
             "configuration_changed",
             ".",
@@ -1506,6 +1551,14 @@ fn scan_selected(
     }
     let python_complete = issues.is_empty();
     let javascript_complete = python_complete && javascript_analysis.issues.is_empty();
+    // Public API uncertainty stays attached to its module and must not erase
+    // findings supported by independent bindings. Other uncertainty, including
+    // package metadata, can change roots across files and withholds findings.
+    let project_wide_uncertainty = issues.iter().any(|issue| !is_local_public_api_issue(issue));
+    let static_findings_valid = analysis_ran
+        && source_snapshot_valid
+        && configuration_unchanged
+        && !project_wide_uncertainty;
     if javascript_complete {
         analysis.findings.append(&mut javascript_analysis.findings);
         analysis.evidence.append(&mut javascript_analysis.evidence);
@@ -1566,7 +1619,7 @@ fn scan_selected(
         .copied()
         .filter(|file| phase03 && is_test_only_path(file))
         .collect();
-    if python_complete {
+    if static_findings_valid {
         for mut finding in analysis.findings {
             if generated_sources.contains(&finding.file) {
                 continue;
@@ -1600,6 +1653,7 @@ fn scan_selected(
                     "inline ignore comment".into(),
                     "suppressed",
                     source,
+                    phase03,
                 );
                 if !inline && noqa_f401 {
                     diagnostic.suppression_code = Some("noqa:F401");
@@ -1612,11 +1666,23 @@ fn scan_selected(
                 .map_or(&config, |index| &local_configs[*index]);
             match effective.decision(&finding) {
                 config::Decision::Suppress(reason) => {
-                    suppressed.push(Diagnostic::new(finding, reason, "suppressed", source));
+                    suppressed.push(Diagnostic::new(
+                        finding,
+                        reason,
+                        "suppressed",
+                        source,
+                        phase03,
+                    ));
                     continue;
                 }
                 config::Decision::Whitelist(reason) => {
-                    whitelisted.push(Diagnostic::new(finding, reason, "whitelisted", source));
+                    whitelisted.push(Diagnostic::new(
+                        finding,
+                        reason,
+                        "whitelisted",
+                        source,
+                        phase03,
+                    ));
                     continue;
                 }
                 config::Decision::Lower(amount) => {
@@ -1627,8 +1693,13 @@ fn scan_selected(
             if finding.category != Category::File && test_only_paths.contains(finding.file.as_str())
             {
                 // Keep non-use evidence while presenting a test-path policy decision.
-                let mut diagnostic =
-                    Diagnostic::new(finding, "test-only path".into(), "whitelisted", source);
+                let mut diagnostic = Diagnostic::new(
+                    finding,
+                    "test-only path".into(),
+                    "whitelisted",
+                    source,
+                    phase03,
+                );
                 diagnostic.suppression_code = Some("non_library_path");
                 diagnostic.folder_role = Some("test");
                 whitelisted.push(diagnostic);
@@ -1640,6 +1711,7 @@ fn scan_selected(
                     reason.into(),
                     "whitelisted",
                     source,
+                    phase03,
                 ));
                 continue;
             }
@@ -1663,6 +1735,7 @@ fn scan_selected(
                     "no use in the declared source scope".into(),
                     "reported",
                     source,
+                    phase03,
                 ));
             }
         }
@@ -1679,8 +1752,12 @@ fn scan_selected(
             true
         });
     }
+    // Module-local public API uncertainty is preserved as incomplete coverage.
+    // Keep it out of the legacy error list so callers can inspect it through
+    // `coverage.issues` without discarding independent findings.
     let analysis_errors = issues
         .iter()
+        .filter(|issue| !is_local_public_api_issue(issue))
         .map(|issue| {
             json!({
                 "rule_id": "SKY-ANALYSIS-INCOMPLETE",
@@ -1763,6 +1840,7 @@ fn scan_selected(
         } else {
             "skylos-5.7.0-python-dead-code"
         },
+        listing_policy_version: phase03.then_some(LISTING_POLICY_VERSION),
         analysis_summary: Summary {
             total_files: selected_paths.len(),
             analysis_error_count: issues.len(),

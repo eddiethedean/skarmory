@@ -202,6 +202,60 @@ impl<'a> Graph<'a> {
             && !self.source_instance_member_may_change(class, member, access)
     }
 
+    /// An attribute assignment to a method's own first parameter is an
+    /// ordinary instance field write. Its receiver is intentionally supplied
+    /// by the caller, so it cannot be folded into a fresh-object initializer,
+    /// but the write itself is still a bounded Python operation.
+    pub(super) fn plain_method_receiver_field_store(
+        &self,
+        scope: ScopeId,
+        statement: &Statement,
+    ) -> bool {
+        let StatementKind::WriteAttribute {
+            receiver, member, ..
+        } = &statement.kind
+        else {
+            return false;
+        };
+        let ExpressionKind::Name(receiver) = &receiver.kind else {
+            return false;
+        };
+        let Some(owner) = self.scopes[scope].owner else {
+            return false;
+        };
+        let Binding::Definition(definition, _) = self.symbols[owner].binding else {
+            return false;
+        };
+        if definition.kind != DefinitionKind::Function
+            || definition.is_generator
+            || definition
+                .parameters
+                .first()
+                .is_none_or(|first| first.text != *receiver)
+        {
+            return false;
+        }
+        let Some(class) = self.scopes[self.symbols[owner].scope].owner else {
+            return false;
+        };
+        let Binding::Definition(class_definition, _) = self.symbols[class].binding else {
+            return false;
+        };
+        self.fresh_field_class(class).is_some()
+            && !body_without_docstring(class_definition)
+                .iter()
+                .any(|statement| match &statement.kind {
+                    StatementKind::Define(method) if method.name.text == "__setattr__" => true,
+                    StatementKind::Define(method) if method.name.text == *member => {
+                        !method.decorators.is_empty()
+                    }
+                    StatementKind::Assign { names, .. } => {
+                        names.iter().any(|name| name.text == *member)
+                    }
+                    _ => false,
+                })
+    }
+
     fn aliased_method_store(&self, class: SymbolId) -> Option<AliasedMethodStore<'a>> {
         let definition = self.fresh_field_class(class)?;
         let Binding::Definition(_, class_scope) = self.symbols[class].binding else {

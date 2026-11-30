@@ -75,6 +75,7 @@ mod module_attribute_proxy;
 mod module_import_timing;
 mod mutations;
 mod provider_factory;
+mod public_api;
 mod pydantic;
 mod read_only_registry;
 mod sanic;
@@ -173,6 +174,8 @@ enum Value {
     Process(Box<Value>),
     Start(Box<Value>),
     Text(String),
+    UnknownText,
+    TextLines,
     ProjectPath(PathBuf),
     ResolveProjectPath(PathBuf),
     Bool(bool),
@@ -261,13 +264,75 @@ impl Value {
     fn is_builtin_scalar(&self) -> bool {
         matches!(
             self,
-            Self::Scalar | Self::Bool(_) | Self::Text(_) | Self::None
+            Self::Scalar | Self::Bool(_) | Self::Text(_) | Self::UnknownText | Self::None
         )
     }
 
     fn is_builtin_scalar_or_iterable(&self) -> bool {
-        self.is_builtin_scalar() || matches!(self, Self::Range | Self::BuiltinIterable)
+        self.is_builtin_scalar()
+            || matches!(self, Self::Range | Self::BuiltinIterable | Self::TextLines)
     }
+}
+
+fn isolated_static_eval_exec(
+    provider: &str,
+    arguments: &[Expression],
+    keywords: &[(String, Expression)],
+) -> bool {
+    if !matches!(provider, "builtins.eval" | "builtins.exec")
+        || !keywords.is_empty()
+        || arguments.len() != 3
+        || !matches!(arguments[1].kind, ExpressionKind::Dictionary(ref items) if items.is_empty())
+        || !matches!(arguments[2].kind, ExpressionKind::Dictionary(ref items) if items.is_empty())
+    {
+        return false;
+    }
+    let ExpressionKind::Text(source) = &arguments[0].kind else {
+        return false;
+    };
+    let arithmetic = |text: &str| {
+        !text.is_empty()
+            && text.bytes().any(|byte| byte.is_ascii_digit())
+            && text.bytes().all(|byte| {
+                byte.is_ascii_digit()
+                    || byte.is_ascii_whitespace()
+                    || matches!(byte, b'+' | b'-' | b'*' | b'/' | b'%' | b'(' | b')' | b'.')
+            })
+    };
+    match provider {
+        "builtins.eval" => arithmetic(source),
+        "builtins.exec" => {
+            let Some((target, value)) = source.split_once('=') else {
+                return false;
+            };
+            let target = target.trim();
+            let value = value.trim();
+            let identifier = target.as_bytes();
+            !target.is_empty()
+                && source.matches('=').count() == 1
+                && (identifier[0].is_ascii_alphabetic() || identifier[0] == b'_')
+                && identifier
+                    .iter()
+                    .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                && arithmetic(value)
+        }
+        _ => false,
+    }
+}
+
+fn bounded_text_file_open(arguments: &[Expression], keywords: &[(String, Expression)]) -> bool {
+    let [
+        Expression {
+            kind: ExpressionKind::Name(_),
+            ..
+        },
+    ] = arguments
+    else {
+        return false;
+    };
+    matches!(keywords,
+        [(name, Expression { kind: ExpressionKind::Text(encoding), .. })]
+            if name == "encoding" && encoding == "utf-8")
 }
 
 #[derive(Default)]
@@ -292,6 +357,7 @@ impl FactoryReturns {
                     self.record(value, phase03);
                 }
             }
+            Value::ComprehensionResult if phase03 => self.unresolved_alternative = true,
             value if value.contains_unknown() => self.unresolved_alternative = true,
             _ => {}
         }
@@ -592,10 +658,17 @@ struct PytestFixtureRequests<'a> {
     certain_case: bool,
 }
 
+#[derive(Clone, Copy)]
+struct LazyTemporary<'a> {
+    names: &'a [Name],
+    value: &'a Expression,
+    at: Location,
+}
+
 struct LazyBranch<'a> {
     scope: ScopeId,
     imports: &'a [Statement],
-    temporary: Option<&'a Name>,
+    temporary: Option<LazyTemporary<'a>>,
     value: &'a Expression,
     at: Location,
     argument: Option<(SymbolId, &'a str)>,
@@ -608,7 +681,7 @@ enum ValueEvaluation<'a> {
     Lazy {
         execution_scope: Option<ScopeId>,
         argument: Option<(SymbolId, &'a str)>,
-        temporary: Option<&'a Name>,
+        temporary: Option<LazyTemporary<'a>>,
     },
 }
 
@@ -796,11 +869,14 @@ pub(super) fn analyze_with_verification(
                 .iter()
                 .any(|file| file.facts.explicit_lazy_table_access),
         by_location: BTreeMap::new(),
+        conditional_frame_calls: BTreeSet::new(),
         read: BTreeSet::new(),
         expression_reader: None,
         wildcard_import_path: Vec::new(),
         wildcard_reads: BTreeSet::new(),
         namespace_exports: BTreeMap::new(),
+        #[cfg(test)]
+        public_api_targets: BTreeSet::new(),
         source_registry_writers: BTreeMap::new(),
         callback_registries: callback_registries::Model::default(),
         dotted_registry: None,
@@ -863,6 +939,7 @@ pub(super) fn analyze_with_verification(
         has_format_hooks: false,
         has_iteration_hooks: false,
         iteration_locals: Vec::new(),
+        comprehension_depth: 0,
         literal_loop_targets: BTreeSet::new(),
         literal_loop_lifetimes: Vec::new(),
         literal_mapping_reads: Vec::new(),
@@ -1112,6 +1189,8 @@ pub(super) fn analyze_with_verification(
         });
     graph.report_failed_terminal_module_consumers();
     graph.report_class_global_reads();
+    #[cfg(test)]
+    let public_api_targets = std::mem::take(&mut graph.public_api_targets);
     let mut analysis = graph.finish(
         roots,
         possible_roots,
@@ -1122,6 +1201,10 @@ pub(super) fn analyze_with_verification(
     );
     analysis.runtime_evidence = observed;
     analysis.runtime_evidence_issues = rejected;
+    #[cfg(test)]
+    {
+        analysis.public_api_targets = public_api_targets;
+    }
     analysis
 }
 
@@ -1145,8 +1228,11 @@ struct Graph<'a> {
     exposed_lazy_tables: BTreeSet<ScopeId>,
     explicit_lazy_table_access: bool,
     by_location: BTreeMap<(ScopeId, usize, usize), SymbolId>,
+    conditional_frame_calls: BTreeSet<(ScopeId, [usize; 2])>,
     read: BTreeSet<SymbolId>,
     namespace_exports: BTreeMap<ScopeId, Vec<Export>>,
+    #[cfg(test)]
+    public_api_targets: BTreeSet<String>,
     source_registry_writers: BTreeMap<SymbolId, (ScopeId, Location)>,
     callback_registries: callback_registries::Model,
     dotted_registry: Option<dotted_registry::PackageFactory>,
@@ -1209,6 +1295,7 @@ struct Graph<'a> {
     has_format_hooks: bool,
     has_iteration_hooks: bool,
     iteration_locals: Vec<([usize; 2], Value)>,
+    comprehension_depth: usize,
     literal_loop_targets: BTreeSet<(ScopeId, &'a str)>,
     literal_loop_lifetimes: Vec<LiteralLoopLifetime>,
     literal_mapping_reads: Vec<literal_mapping::MappingRead>,
@@ -2211,15 +2298,25 @@ impl<'a> Graph<'a> {
             let loaded_child = fallback
                 .filter(|_| module_file.is_some_and(|package| self.files[package].is_package));
             if self.phase03 {
-                let exposed_module = match import.member.as_deref() {
-                    None | Some("__all__") => module_file,
-                    _ => loaded_child,
-                };
-                // Loading the module object or its export list gives another
-                // module access to storage the literal-guard proof cannot track.
-                if let Some(file) = exposed_module.filter(|&file| {
-                    file != source && self.scopes[file].names.contains_key("__all__")
-                }) {
+                if import.member.as_deref() == Some("__all__")
+                    && module_all_alias_is_mutated(
+                        self.scopes[source].body,
+                        symbol.name.text.as_str(),
+                    )
+                    && let Some(file) = module_file.filter(|&file| {
+                        file != source && self.scopes[file].names.contains_key("__all__")
+                    })
+                {
+                    self.exposed_export_lists.insert(file);
+                }
+                if import.member.is_none()
+                    && module_alias_export_list_is_mutated(
+                        self.scopes[source].body,
+                        symbol.name.text.as_str(),
+                    )
+                    && let Some(file) =
+                        module_file.filter(|&file| self.scopes[file].names.contains_key("__all__"))
+                {
                     self.exposed_export_lists.insert(file);
                 }
                 let exposed_table = match import.member.as_deref() {
@@ -3559,7 +3656,9 @@ impl<'a> Graph<'a> {
             unreachable!()
         };
         let ValueEvaluation::Lazy {
-            execution_scope, ..
+            execution_scope,
+            argument,
+            ..
         } = evaluation
         else {
             unreachable!()
@@ -3567,39 +3666,138 @@ impl<'a> Graph<'a> {
         let recurse = |this: &mut Self, expression| {
             this.expression_value(scope, expression, before, depth + 1, evaluation)
         };
-        let plain_hook = self.scopes[scope].owner.is_some_and(|id| {
-            matches!(self.symbols[id].binding, Binding::Definition(definition, _) if definition.decorators.is_empty() && !definition.is_generator)
-        });
-        if plain_hook && keywords.is_empty() {
-            match (recurse(self, function), arguments.as_slice()) {
-                (Value::Provider(provider), [base, name])
-                    if provider == "builtins.getattr"
-                        && self
-                            .module_member_write("builtins", "getattr", (scope, before))
-                            .is_none() =>
+        let Some(hook) = self.scopes[scope].owner else {
+            return self.unresolved_lazy_call(scope, expression);
+        };
+        let Binding::Definition(definition, _) = self.symbols[hook].binding else {
+            return self.unresolved_lazy_call(scope, expression);
+        };
+        if definition.name.text != "__getattr__"
+            || !definition.decorators.is_empty()
+            || definition.is_generator
+        {
+            return self.unresolved_lazy_call(scope, expression);
+        }
+
+        // A module-owned literal mapping is safe to read through its builtin
+        // .get method. Other calls or dynamic mapping providers stay unknown.
+        if keywords.is_empty()
+            && let ExpressionKind::Member(receiver, member) = &function.kind
+            && member == "get"
+            && let [key] = arguments.as_slice()
+            && self.lazy_mapping_is_stable(scope, receiver, before, definition)
+            && let Value::Text(key) = recurse(self, key)
+            && let Value::Mapping(items) = recurse(self, receiver)
+        {
+            return items
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .rev()
+                .find_map(|pair| match &pair[0] {
+                    Value::Text(name) if name == &key => Some(pair[1].clone()),
+                    _ => None,
+                })
+                .unwrap_or(Value::None);
+        }
+
+        if self.lazy_provider_member(scope, function, before, "importlib", "import_module") {
+            let (name, package) = match (arguments.as_slice(), keywords.as_slice()) {
+                ([name], []) => (name, None),
+                ([name, package], []) => (name, Some(package)),
+                ([name], [(keyword, package)]) if keyword == "package" => (name, Some(package)),
+                ([], keywords) if !keywords.is_empty() => {
+                    let mut name = None;
+                    let mut package = None;
+                    for (keyword, value) in keywords {
+                        match keyword.as_str() {
+                            "name" if name.is_none() => name = Some(value),
+                            "package" if package.is_none() => package = Some(value),
+                            _ => return self.unresolved_lazy_call(scope, expression),
+                        }
+                    }
+                    let Some(name) = name else {
+                        return self.unresolved_lazy_call(scope, expression);
+                    };
+                    (name, package)
+                }
+                _ => return self.unresolved_lazy_call(scope, expression),
+            };
+            if let Value::Text(name) = recurse(self, name) {
+                let package = package.map(|package| recurse(self, package));
+                let package = match package {
+                    None => None,
+                    Some(Value::Text(package)) => Some(package),
+                    Some(_) => return self.unresolved_lazy_call(scope, expression),
+                };
+                if let Some(name) = resolve_lazy_import_name(&name, package.as_deref())
+                    && let Some(target) = self.lazy_loaded_module(scope, &name, execution_scope)
                 {
-                    if let (base @ Value::Module(_), Value::Text(name)) =
-                        (recurse(self, base), recurse(self, name))
-                    {
-                        return self.lazy_attribute(
-                            base,
-                            &name,
-                            (scope, before),
-                            depth + 1,
-                            execution_scope,
-                        );
-                    }
+                    return Value::Module(target);
                 }
-                (Value::Provider(provider), [name]) if provider == "importlib.import_module" => {
-                    if let Value::Text(name) = recurse(self, name)
-                        && let Some(target) = self.lazy_loaded_module(scope, &name, execution_scope)
-                    {
-                        return Value::Module(target);
-                    }
-                }
-                _ => {}
+            }
+            return self.unresolved_lazy_call(scope, expression);
+        }
+
+        if keywords.is_empty()
+            && let (Value::Provider(provider), [base, name]) =
+                (recurse(self, function), arguments.as_slice())
+            && provider == "builtins.getattr"
+            && self
+                .module_member_write("builtins", "getattr", (scope, before))
+                .is_none()
+        {
+            if let (base @ Value::Module(_), Value::Text(name)) =
+                (recurse(self, base), recurse(self, name))
+            {
+                return self.lazy_attribute(
+                    base,
+                    &name,
+                    (scope, before),
+                    depth + 1,
+                    execution_scope,
+                );
+            }
+            return self.unresolved_lazy_call(scope, expression);
+        }
+
+        // The three-argument builtin form returns the selected module when a
+        // fromlist names the active __getattr__ argument. It does not infer
+        // the result of arbitrary imports or arbitrary fromlists.
+        if matches!(&function.kind, ExpressionKind::Name(name) if name == "__import__")
+            && self.unshadowed_lazy_builtin(scope, "__import__", before)
+            && let ([name], [(keyword, fromlist)]) = (arguments.as_slice(), keywords.as_slice())
+            && keyword == "fromlist"
+        {
+            let selected_fromlist = match &fromlist.kind {
+                ExpressionKind::Sequence { items, .. } => match items.as_slice() {
+                    [item] => match &item.kind {
+                        ExpressionKind::Name(parameter_name) => {
+                            argument.is_some_and(|(id, expected)| {
+                                !expected.is_empty()
+                                    && self.lexical(scope, parameter_name, before) == Some(id)
+                            })
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !selected_fromlist {
+                return self.unresolved_lazy_call(scope, expression);
+            }
+            if let Value::Text(name) = recurse(self, name)
+                && !name.starts_with('.')
+                && let Some(target) = self.lazy_loaded_module(scope, &name, execution_scope)
+            {
+                return Value::Module(target);
             }
         }
+        self.unresolved_lazy_call(scope, expression)
+    }
+
+    fn unresolved_lazy_call(&mut self, scope: ScopeId, expression: &Expression) -> Value {
         self.scope_issue(
             scope,
             expression.at,
@@ -3609,6 +3807,41 @@ impl<'a> Graph<'a> {
         Value::Unknown
     }
 
+    fn lazy_mapping_is_stable(
+        &self,
+        scope: ScopeId,
+        expression: &Expression,
+        before: Location,
+        hook: &Definition,
+    ) -> bool {
+        match &expression.kind {
+            ExpressionKind::Dictionary(_) => true,
+            ExpressionKind::Name(name) => {
+                let Some(id) = self.lexical(scope, name, before) else {
+                    return false;
+                };
+                let Binding::Variable(
+                    Some(Expression {
+                        kind: ExpressionKind::Dictionary(_),
+                        ..
+                    }),
+                    assignment,
+                ) = self.symbols[id].binding
+                else {
+                    return false;
+                };
+                let file = self.scopes[scope].file;
+                self.symbols[id].scope == file
+                    && self.scopes[file]
+                        .names
+                        .get(name.as_str())
+                        .is_some_and(|bindings| bindings.as_slice() == [id])
+                    && self.stable_lazy_table_owner(file, hook, name, assignment)
+            }
+            _ => false,
+        }
+    }
+
     fn lazy_loaded_module(
         &mut self,
         scope: ScopeId,
@@ -3616,14 +3849,21 @@ impl<'a> Graph<'a> {
         execution_scope: Option<ScopeId>,
     ) -> Option<ScopeId> {
         let &target = self.modules.get(name)?;
-        if within_package(&self.files[self.scopes[scope].file].module, name) {
+        let file = self.scopes[scope].file;
+        let source_module = &self.files[file].module;
+        let source_package = if self.files[file].is_package {
+            Some(source_module.as_str())
+        } else {
+            source_module.rsplit_once('.').map(|(package, _)| package)
+        };
+        if name == source_module || source_package == Some(name) {
             return None;
         }
         // An omitted initializer can change the imported module or prevent it
         // from loading. This path requires selected parent packages.
         let parents: Option<Vec<_>> = name
             .match_indices('.')
-            .map(|(end, _)| self.lazy_import_parent(name, end))
+            .map(|(end, _)| self.lazy_import_parent_for_hook(name, end, self.scopes[scope].owner))
             .collect();
         let parents = parents?;
         if let Some(caller) = execution_scope {
@@ -3639,6 +3879,15 @@ impl<'a> Graph<'a> {
     }
 
     fn lazy_import_parent(&self, name: &str, end: usize) -> Option<usize> {
+        self.lazy_import_parent_for_hook(name, end, None)
+    }
+
+    fn lazy_import_parent_for_hook(
+        &self,
+        name: &str,
+        end: usize,
+        active_hook: Option<SymbolId>,
+    ) -> Option<usize> {
         let &parent = self.modules.get(&name[..end])?;
         let child = name[end + 1..].split('.').next()?;
         // Loading a child can replace an existing attribute on its package.
@@ -3657,7 +3906,8 @@ impl<'a> Graph<'a> {
             || has_implicit_module_member(child, true)
             || self.local(parent, child, END).is_some()
             || self.local(parent, "__getattr__", END).is_some_and(|hook| {
-                !matches!(self.lazy_lookup(hook, child, END), LazyMember::Missing)
+                Some(hook) != active_hook
+                    && !matches!(self.lazy_lookup(hook, child, END), LazyMember::Missing)
             })
         {
             return None;
@@ -3817,8 +4067,19 @@ impl<'a> Graph<'a> {
                         kind: ExpressionKind::Dictionary(items),
                         ..
                     }),
-                    _,
+                    assignment,
                 ) = self.symbols[table].binding
+                && self.symbols[table].scope == self.scopes[scope].file
+                && self.scopes[self.scopes[scope].file]
+                    .names
+                    .get(mapping.as_str())
+                    .is_some_and(|bindings| bindings.len() == 1 && bindings[0] == table)
+                && self.stable_lazy_table_owner(
+                    self.scopes[scope].file,
+                    definition,
+                    mapping,
+                    assignment,
+                )
             {
                 for pair in items.as_chunks::<2>().0 {
                     let ExpressionKind::Text(text) = &pair[0].kind else {
@@ -3827,6 +4088,44 @@ impl<'a> Graph<'a> {
                     if let Some(result) = visit(
                         text,
                         self.lazy_branch(scope, body, parameter_id.map(|id| (id, text.as_str()))),
+                    ) {
+                        return result;
+                    }
+                }
+                continue;
+            }
+            if let ExpressionKind::Membership {
+                element,
+                container,
+                contains: true,
+            } = &test.kind
+                && matches!(&element.kind, ExpressionKind::Name(name) if name == &parameter.text)
+                && let ExpressionKind::Name(table_name) = &container.kind
+                && let Some(table) = self.lexical(scope, table_name, statement.at)
+                && !self.binding_depends_on_branch(table, statement.at)
+                && let Binding::Variable(
+                    Some(Expression {
+                        kind: ExpressionKind::LiteralTextSet(names),
+                        ..
+                    }),
+                    assignment,
+                ) = self.symbols[table].binding
+                && self.symbols[table].scope == self.scopes[scope].file
+                && self.scopes[self.scopes[scope].file]
+                    .names
+                    .get(table_name.as_str())
+                    .is_some_and(|bindings| bindings.len() == 1 && bindings[0] == table)
+                && self.stable_lazy_table_owner(
+                    self.scopes[scope].file,
+                    definition,
+                    table_name,
+                    assignment,
+                )
+            {
+                for name in names {
+                    if let Some(result) = visit(
+                        name,
+                        self.lazy_branch(scope, body, parameter_id.map(|id| (id, name.as_str()))),
                     ) {
                         return result;
                     }
@@ -3966,9 +4265,31 @@ impl<'a> Graph<'a> {
         {
             (prefix, None)
         } else if self.phase03
-            && let Some(temporary) = lazy_type_imports::literal_import_temporary(prefix, value)
+            && let Some(temporary) = self.bounded_lazy_temporary(scope, prefix, value)
         {
             (&[][..], Some(temporary))
+        } else if self.phase03
+            && lazy_type_imports::literal_import_temporary(prefix, value).is_some()
+            && let [
+                Statement {
+                    kind:
+                        StatementKind::Assign {
+                            names,
+                            value: Some(initializer),
+                            annotation: None,
+                        },
+                    at,
+                },
+            ] = prefix
+        {
+            (
+                &[][..],
+                Some(LazyTemporary {
+                    names,
+                    value: initializer,
+                    at: *at,
+                }),
+            )
         } else {
             return LazyMember::Unknown;
         };
@@ -3980,6 +4301,107 @@ impl<'a> Graph<'a> {
             at: *at,
             argument,
             table_target: None,
+        })
+    }
+
+    fn bounded_lazy_temporary(
+        &self,
+        scope: ScopeId,
+        prefix: &'a [Statement],
+        returned: &Expression,
+    ) -> Option<LazyTemporary<'a>> {
+        let [statement] = prefix else {
+            return None;
+        };
+        let hook = self.scopes[scope].owner?;
+        let Binding::Definition(definition, _) = self.symbols[hook].binding else {
+            return None;
+        };
+        if definition.name.text != "__getattr__"
+            || !definition.decorators.is_empty()
+            || definition.is_generator
+        {
+            return None;
+        }
+        let (names, value) = match &statement.kind {
+            StatementKind::Assign {
+                names,
+                value: Some(value),
+                annotation: None,
+            } if names.len() == 1
+                && matches!(value.kind, ExpressionKind::Call { .. })
+                && (match &value.kind {
+                    ExpressionKind::Call { function, .. } => {
+                        self.lazy_provider_member(
+                            scope,
+                            function,
+                            statement.at,
+                            "importlib",
+                            "import_module",
+                        ) || matches!(&function.kind, ExpressionKind::Name(name)
+                            if name == "__import__"
+                                && self.unshadowed_lazy_builtin(scope, "__import__", statement.at))
+                    }
+                    _ => false,
+                }) =>
+            {
+                (names, value)
+            }
+            StatementKind::AssignUnpack { names, value }
+                if names.len() == 2
+                    && matches!(&value.kind, ExpressionKind::Subscript { value: table, index }
+                        if matches!(&table.kind, ExpressionKind::Name(_))
+                            && matches!(&index.kind, ExpressionKind::Name(name)
+                                if definition.parameters.first().is_some_and(|parameter| parameter.text == *name))) =>
+            {
+                let ExpressionKind::Subscript { value: table, .. } = &value.kind else {
+                    unreachable!()
+                };
+                let ExpressionKind::Name(table_name) = &table.kind else {
+                    unreachable!()
+                };
+                let table_id = self.lexical(scope, table_name, statement.at)?;
+                let Binding::Variable(
+                    Some(Expression {
+                        kind: ExpressionKind::Dictionary(items),
+                        ..
+                    }),
+                    assignment,
+                ) = self.symbols[table_id].binding
+                else {
+                    return None;
+                };
+                let file = self.scopes[scope].file;
+                let (rows, remainder) = items.as_chunks::<2>();
+                if self.symbols[table_id].scope != file
+                    || self.scopes[file]
+                        .names
+                        .get(table_name.as_str())
+                        .is_none_or(|bindings| bindings.as_slice() != [table_id])
+                    || !self.stable_lazy_table_owner(file, definition, table_name, assignment)
+                    || !remainder.is_empty()
+                    || rows.iter().any(|[key, target]| {
+                        !matches!(key.kind, ExpressionKind::Text(_))
+                            || !matches!(&target.kind, ExpressionKind::Sequence { list: false, items }
+                                if items.len() == names.len()
+                                    && items.iter().all(|item| matches!(item.kind, ExpressionKind::Text(_))))
+                    })
+                {
+                    return None;
+                }
+                (names, value)
+            }
+            _ => return None,
+        };
+        if names.iter().any(|name| {
+            name.text == "__all__" || !public_api::expression_mentions_name(returned, &name.text)
+        }) {
+            return None;
+        }
+        Some(LazyTemporary {
+            names,
+            value,
+            at: statement.at,
         })
     }
 
@@ -4041,6 +4463,9 @@ impl<'a> Graph<'a> {
                 Value::ReceiverMethod(parameter, name.to_owned())
             }
             Value::CommandNamespace(file) if name == "get" => Value::CommandNamespaceGet(file),
+            Value::LocalNamespace(..) | Value::NamespaceCopy(_) if name == "get" => {
+                Value::Provider("skarmory.local_namespace.get".into())
+            }
             Value::FrameworkCode(target) if name == "co_name" => {
                 Value::Text(self.symbols[target].name.text.clone())
             }
@@ -4075,6 +4500,13 @@ impl<'a> Graph<'a> {
                 ModuleMemberAccess::Attribute,
                 depth,
             ),
+            Value::Provider(provider) if provider == "builtins.open.result" && name == "read" => {
+                Value::Provider("builtins.open.result.read".into())
+            }
+            Value::UnknownText if name == "splitlines" => {
+                Value::Provider("builtins.text.splitlines".into())
+            }
+            Value::UnknownText if name == "strip" => Value::Provider("builtins.text.strip".into()),
             Value::InitializedStdlibOs if name == "PathLike" => {
                 Value::Provider("os.PathLike".into())
             }
@@ -5340,6 +5772,23 @@ impl<'a> Graph<'a> {
                 form: ComprehensionForm::List,
                 ..
             } if self.phase03
+                && let Some(items) = self.fresh_scalar_comprehension(scope, expression, before) =>
+            {
+                Value::Sequence(items)
+            }
+            ExpressionKind::Comprehension {
+                form: ComprehensionForm::List,
+                ..
+            } if self.phase03
+                && let Some(items) =
+                    self.fresh_text_strip_comprehension(scope, expression, before) =>
+            {
+                Value::Sequence(items)
+            }
+            ExpressionKind::Comprehension {
+                form: ComprehensionForm::List,
+                ..
+            } if self.phase03
                 && self
                     .scalar_callback_comprehension(scope, expression, before, depth)
                     .is_some() =>
@@ -5349,6 +5798,14 @@ impl<'a> Graph<'a> {
             ExpressionKind::Comprehension { .. } => Value::ComprehensionResult,
             ExpressionKind::FormattedString(_) => Value::Scalar,
             ExpressionKind::IntegerHexFormat { .. } => Value::Unknown,
+            ExpressionKind::Name(_)
+                if matches!(evaluation, ValueEvaluation::Identity)
+                    && self
+                        .conditional_frame_calls
+                        .contains(&(scope, position(expression.at))) =>
+            {
+                Value::Provider("inspect.currentframe".into())
+            }
             ExpressionKind::Name(name) => {
                 let lazy = matches!(evaluation, ValueEvaluation::Lazy { .. });
                 let binding = self.lexical_binding(
@@ -5410,11 +5867,26 @@ impl<'a> Graph<'a> {
                         ..
                     } = evaluation
                         && self.symbols[id].scope == scope
-                        && position(self.symbols[id].name.at) == position(temporary.at)
-                        && let Binding::Variable(Some(value), at) = self.symbols[id].binding
+                        && let Some(index) = temporary.names.iter().position(|target| {
+                            target.text == *name
+                                && position(self.symbols[id].name.at) == position(target.at)
+                        })
                     {
                         self.read.insert(id);
-                        return self.expression_value(scope, value, at, depth + 1, evaluation);
+                        let value = self.expression_value(
+                            scope,
+                            temporary.value,
+                            temporary.at,
+                            depth + 1,
+                            evaluation,
+                        );
+                        return if temporary.names.len() == 1 {
+                            value
+                        } else if let Value::Sequence(values) = value {
+                            values.get(index).cloned().unwrap_or(Value::Unknown)
+                        } else {
+                            Value::Unknown
+                        };
                     }
                     let binding_scope = self.symbols[id].scope;
                     if self.unresolved_loop_target(scope, binding_scope, name, expression.at) {
@@ -5530,7 +6002,11 @@ impl<'a> Graph<'a> {
                     };
                 }
                 if name == "__name__" {
-                    return Value::Unknown;
+                    return if lazy && matches!(binding, LexicalBinding::Missing) {
+                        Value::Text(self.files[self.scopes[scope].file].module.clone())
+                    } else {
+                        Value::Unknown
+                    };
                 }
                 if ((self.resolve_dynamic_calls || self.phase03 || lazy) && name == "getattr"
                     || self.read_only_registries && matches!(name.as_str(), "getattr" | "hasattr")
@@ -5560,6 +6036,7 @@ impl<'a> Graph<'a> {
                             | "staticmethod"
                             | "classmethod"
                             | "property"
+                            | "__import__"
                     ))
                     && !self.scopes[scope].names.contains_key(name.as_str())
                 {
@@ -5577,6 +6054,16 @@ impl<'a> Graph<'a> {
                     );
                 }
                 Value::Unknown
+            }
+            ExpressionKind::Member(receiver, name)
+                if name == "f_locals"
+                    && self.current_frame_local_namespace(scope, receiver, before) =>
+            {
+                if self.iteration_locals.is_empty() {
+                    Value::LocalNamespace(scope, position(receiver.at))
+                } else {
+                    Value::OpaqueNamespace
+                }
             }
             ExpressionKind::Member(receiver, name) => {
                 if self.default_executor_field(scope, receiver, name, before) {
@@ -5659,6 +6146,37 @@ impl<'a> Graph<'a> {
                 keywords,
             } => match self.call_target_identity(scope, function, before, depth + 1) {
                 Value::Provider(name)
+                    if self.phase03
+                        && name == "builtins.open"
+                        && bounded_text_file_open(arguments, keywords) =>
+                {
+                    Value::Provider("builtins.open.result".into())
+                }
+                Value::Provider(name)
+                    if self.phase03
+                        && arguments.is_empty()
+                        && keywords.is_empty()
+                        && name == "builtins.open.result.read" =>
+                {
+                    Value::UnknownText
+                }
+                Value::Provider(name)
+                    if self.phase03
+                        && arguments.is_empty()
+                        && keywords.is_empty()
+                        && name == "builtins.text.splitlines" =>
+                {
+                    Value::TextLines
+                }
+                Value::Provider(name)
+                    if self.phase03
+                        && arguments.is_empty()
+                        && keywords.is_empty()
+                        && name == "builtins.text.strip" =>
+                {
+                    Value::UnknownText
+                }
+                Value::Provider(name)
                     if self.bounded_time_read(
                         &name,
                         CallArguments {
@@ -5669,6 +6187,11 @@ impl<'a> Graph<'a> {
                             keywords,
                         },
                     ) =>
+                {
+                    Value::Scalar
+                }
+                Value::Provider(name)
+                    if self.phase03 && isolated_static_eval_exec(&name, arguments, keywords) =>
                 {
                     Value::Scalar
                 }
@@ -6014,6 +6537,13 @@ impl<'a> Graph<'a> {
                         .map_or(Value::Scalar, |binding| {
                             self.binding(binding, before, depth + 1)
                         })
+                }
+                Value::Provider(name)
+                    if name == "skarmory.local_namespace.get"
+                        && matches!(arguments.len(), 1 | 2)
+                        && keywords.is_empty() =>
+                {
+                    Value::Unknown
                 }
                 Value::Provider(name)
                     if matches!(name.as_str(), "builtins.locals" | "builtins.vars")
@@ -6944,6 +7474,14 @@ impl<'a> Graph<'a> {
             recorded.classes.extend(returns.classes);
             recorded.unresolved_alternative |= returns.unresolved_alternative;
         }
+        if self.phase03 && matches!(result, Value::ComprehensionResult) {
+            self.scope_issue(
+                scope,
+                expression.at,
+                "unsupported_construct",
+                "the returned comprehension contains values outside the bounded result model",
+            );
+        }
     }
 
     fn collect_factory_return_arms(
@@ -7018,13 +7556,14 @@ impl<'a> Graph<'a> {
                 );
                 return;
             }
-            Value::DeferredComprehension
-            | Value::CallbackGenerator(_)
-            | Value::ComprehensionResult
-            | Value::DeferredLambda => {
+            Value::DeferredComprehension | Value::CallbackGenerator(_) | Value::DeferredLambda => {
                 self.report_unmodeled_deferred_value(scope, at, &value);
                 return;
             }
+            // List, set and dictionary comprehensions execute synchronously;
+            // their bodies were already walked in their own scope. Returning
+            // the resulting data container does not defer analyzer work.
+            Value::ComprehensionResult => return,
             Value::LocalNamespace(..) | Value::NamespaceCopy(_) => {
                 let row = &mut self.scopes[scope];
                 row.namespace_escape_exclusions
@@ -7641,6 +8180,9 @@ impl<'a> Graph<'a> {
                 arguments,
                 keywords,
             } => {
+                if self.phase03 && self.walk_bounded_generator_consumer(scope, expr, before) {
+                    return;
+                }
                 if let Some((_, target)) =
                     self.registry_module_lookup(scope, function, arguments, keywords, before, 0)
                 {
@@ -7912,6 +8454,19 @@ impl<'a> Graph<'a> {
                     Value::Provider(name)
                         if self.empty_flask_context_pop(&name, arguments, keywords) => {}
                     Value::Provider(name)
+                        if self.phase03
+                            && (name == "builtins.open"
+                                && bounded_text_file_open(arguments, keywords)
+                                || matches!(name.as_str(),
+                                    "builtins.open.result.read"
+                                        | "builtins.text.splitlines"
+                                        | "builtins.text.strip")
+                                    && arguments.is_empty()
+                                    && keywords.is_empty()) => {}
+                    Value::Provider(name)
+                        if self.phase03
+                            && isolated_static_eval_exec(&name, arguments, keywords) => {}
+                    Value::Provider(name)
                         if self.bounded_time_read(&name, CallArguments {
                             scope, before, at: expr.at, positional: arguments, keywords,
                         }) => {}
@@ -8053,6 +8608,8 @@ impl<'a> Graph<'a> {
                             } else if matches!(value, Value::ConstantFunction)
                                 || matches!(value, Value::NullaryConstantFunction)
                                     && arguments.is_empty() && keywords.is_empty()
+                                || matches!(value, Value::Provider(ref name)
+                                    if matches!(name.as_str(), "inspect.currentframe" | "sys._getframe"))
                                 || keywords.is_empty() && matches!(value, Value::Provider(name) if name == "builtins.property")
                                     && self.passive_property_arguments(scope, before, arguments)
                             {
@@ -8089,6 +8646,10 @@ impl<'a> Graph<'a> {
                             && matches!(self.identity(scope, expr, before, 0), Value::CommandNamespace(_) | Value::ModuleNamespace(_)) => {}
                     Value::CommandNamespaceGet(_)
                         if !matches!(self.identity(scope, expr, before, 0), Value::Unknown) => {}
+                    Value::Provider(name)
+                        if name == "skarmory.local_namespace.get"
+                            && matches!(arguments.len(), 1 | 2)
+                            && keywords.is_empty() => {}
                     Value::Provider(name)
                         if matches!(name.as_str(), "builtins.locals" | "builtins.vars") =>
                     {
@@ -8916,6 +9477,19 @@ impl<'a> Graph<'a> {
                                     {
                                         self.record_printed_fresh_field(scope, arg, before, expr.at);
                                     }
+                                    Value::ComprehensionResult
+                                        if name == "builtins.print"
+                                            && index < arguments.len()
+                                            && keywords.is_empty()
+                                            && self.has_format_hooks
+                                            && self.module_member_write("builtins", "print", (scope, before)).is_none() =>
+                                    {
+                                        self.report_unmodeled_deferred_value(
+                                            scope,
+                                            arg.at,
+                                            &Value::ComprehensionResult,
+                                        );
+                                    }
                                     Value::CallbackGenerator(calls)
                                         if matches!(name.as_str(), "builtins.list" | "builtins.tuple")
                                             && arguments.len() == 1 && keywords.is_empty() =>
@@ -9119,7 +9693,19 @@ impl<'a> Graph<'a> {
                 }
             }
             ExpressionKind::Member(receiver, name) => {
-                self.walk(scope, receiver, before);
+                let conditional_frame = name == "f_locals"
+                    && self
+                        .conditional_frame_imports(scope, receiver, before)
+                        .is_some();
+                if name == "f_locals" {
+                    self.current_frame_local_namespace(scope, receiver, before);
+                }
+                if !conditional_frame {
+                    // The frame's local mapping exposes values in this exact
+                    // function scope. A conditional stdlib/fallback alias was
+                    // accounted for above without evaluating its ambiguous call.
+                    self.walk(scope, receiver, before);
+                }
                 let base = self.identity(scope, receiver, before, 1);
                 let value = if let Value::Module(file) = base
                     && self
@@ -9247,6 +9833,12 @@ impl<'a> Graph<'a> {
                 }
                 self.walk(scope, value, before);
                 self.walk(scope, index, before);
+                if matches!(
+                    self.identity(scope, value, before, 0),
+                    Value::LocalNamespace(..) | Value::NamespaceCopy(_)
+                ) {
+                    return;
+                }
                 if self.proved_dictionary_read(scope, expr).is_some()
                     || self.phase03 && self.local_dictionary_result(scope, expr).is_some()
                 {
@@ -10839,6 +11431,12 @@ impl<'a> Graph<'a> {
                     );
                 }
                 StatementKind::AssignUnpack { names, value } => {
+                    if self.phase03
+                        && let Some(provider) = self.proven_lazy_attach_unpack(scope, statement)
+                    {
+                        self.read.insert(provider);
+                        continue;
+                    }
                     if !self.phase03 {
                         self.issue(
                             self.scopes[scope].file,
@@ -10890,13 +11488,26 @@ impl<'a> Graph<'a> {
                         self.scope_issue(scope, at, "unsupported_construct", "assignment target must be a simple name or a resolved Django settings update");
                     }
                 }
-                StatementKind::SetGlobalName { value, .. } => {
+                StatementKind::SetGlobalName { name, value } => {
                     if self.proved_closure_cell_write(scope).is_some()
                         || self.modeled_property_global_setter(scope)
                     {
                         self.walk(scope, value, at);
                     } else {
-                        self.record_django_global_write(scope, value, at);
+                        self.record_django_global_write(scope, name, value, at);
+                        if self.phase03
+                            && !closures::inert_default(value)
+                            && self.scopes[scope]
+                                .parent
+                                .is_some_and(|parent| self.scopes[parent].owner.is_some())
+                        {
+                            self.scope_issue(
+                                scope,
+                                at,
+                                "unsupported_construct",
+                                "a nested global cell write is outside the bounded invocation model",
+                            );
+                        }
                     }
                 }
                 StatementKind::SetClassGlobal { value, .. } => {
@@ -10987,6 +11598,7 @@ impl<'a> Graph<'a> {
                             || self.defer_constructor_hook_store(scope, statement)
                             || self.source_registry_member_store(scope, statement)
                             || self.record_stdlib_module_publication(scope, statement)
+                            || self.plain_method_receiver_field_store(scope, statement)
                             || self.plain_first_instance_field_store(scope, statement)
                             || self.modeled_subclass_store(scope)
                             || self.default_executor_store(scope, at)
@@ -11103,12 +11715,18 @@ impl<'a> Graph<'a> {
                         if self.phase03 {
                             self.record_factory_return(scope, value, at, &result);
                         }
-                        if !matches!(result, Value::DeferredComprehension)
-                            || !self.phase03
-                            || !self.scopes[scope].owner.is_some_and(|owner| {
-                                self.callback_generator_return(Invocation::ordinary(owner), 0)
-                                    .is_some()
-                            })
+                        let consumed_generator = self.phase03
+                            && matches!(result, Value::DeferredComprehension)
+                            && self.scopes[scope]
+                                .owner
+                                .is_some_and(|owner| self.generator_return_is_consumed(owner));
+                        if !consumed_generator
+                            && (!matches!(result, Value::DeferredComprehension)
+                                || !self.phase03
+                                || !self.scopes[scope].owner.is_some_and(|owner| {
+                                    self.callback_generator_return(Invocation::ordinary(owner), 0)
+                                        .is_some()
+                                }))
                         {
                             self.expose(scope, result, "returned_callable", value.at);
                         }
@@ -11348,10 +11966,11 @@ impl<'a> Graph<'a> {
                     if !self.phase03 || !self.walk_stdlib_import_patch(scope, items, body, at) {
                         for (expression, _) in items {
                             self.walk(scope, expression, at);
-                            if !matches!(
-                                self.identity(scope, expression, at, 0),
-                                Value::Executor(_)
-                            ) {
+                            let context = self.identity(scope, expression, at, 0);
+                            if !matches!(&context, Value::Executor(_))
+                                && !matches!(&context, Value::Provider(provider)
+                                    if provider == "builtins.open.result")
+                            {
                                 self.scope_issue(
                                     scope,
                                     expression.at,
@@ -13224,6 +13843,26 @@ impl<'a> Graph<'a> {
         initialization_edges: &[Vec<ScopeId>],
         certainty: &'static str,
     ) {
+        #[cfg(test)]
+        {
+            let targets: Vec<_> = exports
+                .iter()
+                .filter(|export| {
+                    matches!(
+                        export.kind,
+                        "api_docs_reference"
+                            | "stub_declared"
+                            | "lazy_export"
+                            | "public_export"
+                            | "explicit_re_export"
+                    )
+                })
+                .flat_map(|export| {
+                    self.public_api_target_names(export.scope, export.at, &export.value)
+                })
+                .collect();
+            self.public_api_targets.extend(targets);
+        }
         let mut pending: VecDeque<_> = exports
             .into_iter()
             .map(|export| (export, certainty))
@@ -13406,6 +14045,35 @@ impl<'a> Graph<'a> {
         }
     }
 
+    #[cfg(test)]
+    fn public_api_target_names(&self, scope: ScopeId, at: Location, value: &Value) -> Vec<String> {
+        let mut names = Vec::new();
+        fn visit(graph: &Graph<'_>, value: &Value, names: &mut Vec<String>) {
+            match value {
+                Value::Callable(invocation)
+                | Value::Coroutine(invocation)
+                | Value::SourceProperty(invocation) => {
+                    names.push(graph.full_name(invocation.target));
+                }
+                Value::Instance(target) => names.push(graph.full_name(*target)),
+                Value::Module(file) => names.push(graph.files[*file].module.clone()),
+                Value::Alternatives(values) => {
+                    for value in values {
+                        visit(graph, value, names);
+                    }
+                }
+                _ => {}
+            }
+        }
+        visit(self, value, &mut names);
+        if names.is_empty()
+            && let Some(binding) = self.by_location.get(&(scope, at.line, at.column))
+        {
+            names.push(self.full_name(*binding));
+        }
+        names
+    }
+
     fn namespace_export_values(
         &mut self,
         owner: ScopeId,
@@ -13505,7 +14173,8 @@ impl<'a> Graph<'a> {
             );
         }
         let names: BTreeSet<_> = lineage
-            .into_iter()
+            .iter()
+            .copied()
             .flat_map(|scope| self.scopes[scope].names.keys().copied())
             .filter(|name| *name == "__call__" || !name.starts_with('_'))
             .collect();
@@ -13513,6 +14182,25 @@ impl<'a> Graph<'a> {
             .into_iter()
             .filter_map(|name| {
                 let value = self.member(Value::Instance(class), name, (scope, at), 0);
+                // Data attributes are part of the exported class surface even
+                // though resolving their value does not invoke a callable.
+                // Mark only the effective declaration along the single-inheritance
+                // chain so an overridden base field remains eligible for a finding.
+                let effective = lineage.iter().find_map(|class_scope| {
+                    self.scopes[*class_scope]
+                        .names
+                        .get(name)
+                        .and_then(|bindings| bindings.last())
+                        .copied()
+                });
+                if let Some(id) = effective
+                    && matches!(
+                        self.symbols[id].binding,
+                        Binding::Variable(..) | Binding::Import(_)
+                    )
+                {
+                    self.read.insert(id);
+                }
                 if name != "__call__" {
                     return Some(value);
                 }
@@ -13575,27 +14263,33 @@ impl<'a> Graph<'a> {
             .iter()
             .filter(|(name, _)| !name.starts_with('_'))
             .filter_map(|(&name, bindings)| {
-                bindings.last().map(|&id| (name, self.symbols[id].name.at))
+                bindings
+                    .last()
+                    .map(|&id| (name, self.symbols[id].name.at, id))
             })
             .collect();
         let initialization_imports = OnceCell::new();
-        let mut members: Vec<_> = names
-            .into_iter()
-            .map(|(name, at)| {
-                self.module_member_at(
-                    &self.files[file].module,
-                    name,
-                    END,
-                    (file, END),
-                    ModuleMemberAccess::Export {
-                        at,
-                        initialization_edges,
-                        initialization_imports: &initialization_imports,
-                    },
-                    0,
-                )
-            })
-            .collect();
+        let mut members = Vec::with_capacity(names.len());
+        for (name, at, binding) in names {
+            if matches!(
+                self.symbols[binding].binding,
+                Binding::Variable(..) | Binding::Import(_)
+            ) {
+                self.read.insert(binding);
+            }
+            members.push(self.module_member_at(
+                &self.files[file].module,
+                name,
+                END,
+                (file, END),
+                ModuleMemberAccess::Export {
+                    at,
+                    initialization_edges,
+                    initialization_imports: &initialization_imports,
+                },
+                0,
+            ));
+        }
         if self.files[file].is_package {
             // Dotted imports can attach public children without a lexical
             // binding in the package. A child found only on disk is absent.
@@ -13757,6 +14451,17 @@ impl<'a> Graph<'a> {
     ) -> Vec<Edge> {
         let mut exports = Vec::new();
         let mut package_surfaces = Vec::new();
+        let mut lazy_exports = Vec::new();
+        let mut lazy_attach_all = BTreeSet::new();
+        if self.phase03 {
+            for file in 0..self.files.len() {
+                let (mut found, generated_all) = self.lazy_public_api_exports(file);
+                lazy_exports.append(&mut found);
+                if generated_all {
+                    lazy_attach_all.insert(file);
+                }
+            }
+        }
         for file in 0..self.files.len() {
             let initialization_imports = OnceCell::new();
             let all = self.local(file, "__all__", END);
@@ -13769,17 +14474,68 @@ impl<'a> Graph<'a> {
                         position(self.symbols[all].name.at) == position(edit.binding)
                     })
                 });
-            if self.phase03
+            let bounded_package_surface = self.phase03
                 && self.files[file].is_package
                 && (all.is_none() || edit.is_some())
-                && self.bounded_package_public_surface(file, edit.map(|edit| edit.read))
-            {
+                && self.bounded_package_public_surface(file, edit.map(|edit| edit.read));
+            if bounded_package_surface {
                 package_surfaces.push(Export {
                     scope: file,
                     at: Location { line: 1, column: 1 },
                     kind: "public_export",
                     value: Value::Module(file),
                 });
+            }
+            if self.phase03 && self.files[file].is_package && (all.is_none() || edit.is_some()) {
+                let public_names: Vec<_> = self.scopes[file]
+                    .names
+                    .keys()
+                    .filter(|name| !name.starts_with('_'))
+                    .map(|name| (*name).to_owned())
+                    .collect();
+                for name in public_names {
+                    let Some(bindings) = self.scopes[file].names.get(name.as_str()) else {
+                        continue;
+                    };
+                    let latest = bindings.last().copied();
+                    let has_class_binding = bindings.iter().any(|&target| {
+                        self.symbols[target].scope == file
+                            && matches!(self.symbols[target].binding,
+                                Binding::Definition(definition, _)
+                                    if definition.kind == DefinitionKind::Class)
+                    });
+                    let literal_binding = latest.filter(|&target| {
+                        matches!(self.symbols[target].binding,
+                            Binding::Variable(Some(value), _)
+                                if closures::inert_default(value)
+                                    || matches!(&value.kind, ExpressionKind::Sequence { items, .. }
+                                        if items.iter().all(closures::inert_default)))
+                    });
+                    if let Some(target) = literal_binding {
+                        self.read.insert(target);
+                        self.edge(file, target, "public_export", "possible");
+                    }
+                    if !bounded_package_surface && has_class_binding {
+                        let value = self.external_member(
+                            file,
+                            &name,
+                            (file, END),
+                            ModuleMemberAccess::Export {
+                                at: Location { line: 1, column: 1 },
+                                initialization_edges,
+                                initialization_imports: &initialization_imports,
+                            },
+                        );
+                        if !matches!(value, Value::Unknown) {
+                            package_surfaces.push(Export {
+                                scope: file,
+                                at: Location { line: 1, column: 1 },
+                                kind: "public_export",
+                                value,
+                            });
+                        }
+                    }
+                }
             }
             if self.files[file].is_package && all.is_none() && self.bounded_wildcard_package(file) {
                 // The selected initializer defines a local API. Wildcard
@@ -13806,7 +14562,10 @@ impl<'a> Graph<'a> {
                 }
             }
             if let Some(all) = all {
-                let value = self.binding(all, END, 0);
+                let value = self
+                    .runtime_all_names(file)
+                    .map(|names| Value::Sequence(names.into_iter().map(Value::Text).collect()))
+                    .unwrap_or(Value::Unknown);
                 if let Value::Sequence(export_names) = value {
                     for (index, export) in export_names.into_iter().enumerate() {
                         let Value::Text(export) = export else {
@@ -13824,6 +14583,14 @@ impl<'a> Graph<'a> {
                             initialization_edges,
                             initialization_imports: &initialization_imports,
                         };
+                        if let Some(binding) = self.local(file, &export, END)
+                            && matches!(
+                                self.symbols[binding].binding,
+                                Binding::Variable(..) | Binding::Import(_)
+                            )
+                        {
+                            self.read.insert(binding);
+                        }
                         if self.phase03
                             && !self.files[file].is_package
                             && edit.is_some_and(|edit| index >= edit.first_added)
@@ -13854,7 +14621,7 @@ impl<'a> Graph<'a> {
                             }),
                         }
                     }
-                } else {
+                } else if !lazy_attach_all.contains(&file) {
                     self.issue(
                         file,
                         self.symbols[all].name.at,
@@ -13893,6 +14660,12 @@ impl<'a> Graph<'a> {
                         0,
                     )
                 } else {
+                    if matches!(
+                        self.symbols[alias].binding,
+                        Binding::Variable(..) | Binding::Import(_)
+                    ) {
+                        self.read.insert(alias);
+                    }
                     self.binding(alias, END, 0)
                 };
                 match value {
@@ -13915,6 +14688,11 @@ impl<'a> Graph<'a> {
         }
         self.retain_exports(exports, initialization_edges, "certain");
         self.retain_exports(package_surfaces, initialization_edges, "possible");
+        self.retain_exports(lazy_exports, initialization_edges, "possible");
+        if self.phase03 {
+            let documentation = self.documentation_exports();
+            self.retain_exports(documentation, initialization_edges, "possible");
+        }
 
         let mut roots = Vec::new();
         for id in 0..self.symbols.len() {
@@ -14074,32 +14852,40 @@ impl<'a> Graph<'a> {
     }
 
     fn bounded_package_public_surface(&self, file: ScopeId, named_read: Option<Location>) -> bool {
-        self.scopes[file].body.iter().all(|statement| match &statement.kind {
+        !self.scopes[file].body.is_empty()
+            && self.scopes[file].body.iter().all(|statement| match &statement.kind {
             StatementKind::Evaluate(value) => {
                 matches!(value.kind, ExpressionKind::Text(_))
                     || named_read.is_some_and(|at| position(at) == position(statement.at))
             }
-            StatementKind::Assign { names, value: Some(value), annotation: None } => {
-                names.len() == 1 && (closures::inert_default(value)
-                    || named_read.is_some() && matches!(&value.kind, ExpressionKind::Sequence { items, .. }
+            StatementKind::Assign {
+                names,
+                value: Some(value),
+                annotation: None,
+            } => {
+                names.len() == 1
+                    && (closures::inert_default(value)
+                        || named_read.is_some()
+                            && matches!(&value.kind, ExpressionKind::Sequence { items, .. }
                         if items.iter().all(closures::inert_default)))
             }
             StatementKind::Define(definition) => {
-                definition.kind == DefinitionKind::Function
-                    && !definition.is_generator
-                    && closures::passive_definition(definition)
-                    && matches!(body_without_docstring(definition), [Statement {
-                        kind: StatementKind::Return(Some(value)), ..
-                    }] if closures::inert_default(value)
-                        || matches!(&value.kind, ExpressionKind::Name(name)
-                            if self.local(file, name, END).is_some_and(|id| {
-                                matches!(self.symbols[id].binding, Binding::Variable(Some(value), _)
-                                    if closures::inert_default(value))
-                                    && !self.has_module_binding_write(file, name)
-                            })))
+                definition.kind == DefinitionKind::Class
+                    || definition.kind == DefinitionKind::Function
+                        && !definition.is_generator
+                        && closures::passive_definition(definition)
+                        && matches!(body_without_docstring(definition), [Statement {
+                            kind: StatementKind::Return(Some(value)), ..
+                        }] if closures::inert_default(value)
+                            || matches!(&value.kind, ExpressionKind::Name(name)
+                                if self.local(file, name, END).is_some_and(|id| {
+                                    matches!(self.symbols[id].binding, Binding::Variable(Some(value), _)
+                                        if closures::inert_default(value))
+                                        && !self.has_module_binding_write(file, name)
+                                })))
             }
             _ => false,
-        })
+            })
     }
 
     fn verification_evidence(
@@ -14978,8 +15764,26 @@ impl<'a> Graph<'a> {
         let can_rule_out_references = self.phase03
             && !partial_sources
             && !unresolved_receiver_calls
-            && self.issues.is_empty()
-            && self.scope_issues.is_empty();
+            && !self
+                .issues
+                .iter()
+                .any(|issue| !super::is_local_public_api_issue(issue))
+            && !self
+                .scope_issues
+                .iter()
+                .any(|(_, issue)| !super::is_local_public_api_issue(issue));
+        let issue_paths: BTreeSet<_> = self
+            .issues
+            .iter()
+            .filter(|issue| !super::is_local_public_api_issue(issue))
+            .map(|issue| issue.path.clone())
+            .collect();
+        let scope_issue_files: BTreeSet<_> = self
+            .scope_issues
+            .iter()
+            .filter(|(_, issue)| !super::is_local_public_api_issue(issue))
+            .map(|(scope, _)| self.scopes[*scope].file)
+            .collect();
         let mut unrooted_references = BTreeMap::<_, bool>::new();
         if self.phase03 {
             for edge in self.scopes.iter().flat_map(|scope| &scope.edges) {
@@ -15264,6 +16068,8 @@ impl<'a> Graph<'a> {
                     {
                         super::NO_REACHABLE_CALLERS
                     } else if can_rule_out_references
+                        && !issue_paths.contains(&self.files[scope.file].path)
+                        && !scope_issue_files.contains(&scope.file)
                         && scope.owner.is_none()
                         && !unrooted_references.contains_key(&id)
                         && !self.read.contains(&id)
@@ -15963,6 +16769,32 @@ fn within_package(module: &str, package: &str) -> bool {
         .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('.'))
 }
 
+fn resolve_lazy_import_name(name: &str, package: Option<&str>) -> Option<String> {
+    let level = name.bytes().take_while(|byte| *byte == b'.').count();
+    if level == 0 {
+        return (!name.is_empty()).then(|| name.to_owned());
+    }
+    let package = package?;
+    let mut parts: Vec<_> = package.split('.').collect();
+    let remove = level.checked_sub(1)?;
+    if remove >= parts.len() {
+        return None;
+    }
+    parts.truncate(parts.len() - remove);
+    let suffix = &name[level..];
+    if suffix.contains("..")
+        || suffix.starts_with('.')
+        || suffix.ends_with('.')
+        || suffix.split('.').any(str::is_empty)
+    {
+        return None;
+    }
+    if !suffix.is_empty() {
+        parts.extend(suffix.split('.'));
+    }
+    (!parts.is_empty()).then(|| parts.join("."))
+}
+
 fn pytest_conftest_prefix(path: &str) -> Option<&str> {
     path.strip_suffix("conftest.py")
         .filter(|prefix| prefix.is_empty() || prefix.ends_with('/'))
@@ -16006,6 +16838,82 @@ fn has_implicit_module_member(name: &str, is_package: bool) -> bool {
             | "__str__"
             | "__subclasshook__"
     ) || (is_package && name == "__path__")
+}
+
+fn module_all_alias_is_mutated(body: &[Statement], alias: &str) -> bool {
+    body.iter().any(|statement| match &statement.kind {
+        StatementKind::Evaluate(Expression {
+            kind:
+                ExpressionKind::Call {
+                    function,
+                    ..
+                },
+            ..
+        }) => {
+            matches!(
+                &function.kind,
+                ExpressionKind::Member(receiver, member)
+                    if matches!(&receiver.kind, ExpressionKind::Name(name) if name == alias)
+                        && matches!(member.as_str(), "append" | "clear" | "extend" | "insert" | "pop" | "remove" | "reverse" | "sort" | "__iadd__")
+            )
+        }
+        StatementKind::Define(definition) => module_all_alias_is_mutated(&definition.body, alias),
+        StatementKind::If {
+            body, otherwise, ..
+        } => {
+            module_all_alias_is_mutated(body, alias)
+                || module_all_alias_is_mutated(otherwise, alias)
+        }
+        _ => false,
+    })
+}
+
+fn module_alias_export_list_is_mutated(body: &[Statement], alias: &str) -> bool {
+    body.iter().any(|statement| match &statement.kind {
+        StatementKind::Evaluate(Expression {
+            kind:
+                ExpressionKind::Call {
+                    function,
+                    arguments,
+                    ..
+                },
+            ..
+        }) => {
+            let mutates_list = matches!(
+                &function.kind,
+                ExpressionKind::Member(list, method)
+                    if matches!(&list.kind, ExpressionKind::Member(module, name)
+                        if name == "__all__"
+                            && matches!(&module.kind, ExpressionKind::Name(name) if name == alias))
+                        && matches!(method.as_str(), "append" | "clear" | "extend" | "insert" | "pop" | "remove" | "reverse" | "sort" | "__iadd__")
+            );
+            let replaces_list = matches!(
+                (&function.kind, arguments.as_slice()),
+                (ExpressionKind::Name(name), [
+                    Expression { kind: ExpressionKind::Name(module), .. },
+                    Expression { kind: ExpressionKind::Text(attribute), .. },
+                    _,
+                ]) if name == "setattr" && module == alias && attribute == "__all__"
+            );
+            mutates_list || replaces_list
+        }
+        StatementKind::WriteAttribute {
+            receiver, member, ..
+        } => {
+            member == "__all__"
+                && matches!(&receiver.kind, ExpressionKind::Name(name) if name == alias)
+        }
+        StatementKind::Define(definition) => {
+            module_alias_export_list_is_mutated(&definition.body, alias)
+        }
+        StatementKind::If {
+            body, otherwise, ..
+        } => {
+            module_alias_export_list_is_mutated(body, alias)
+                || module_alias_export_list_is_mutated(otherwise, alias)
+        }
+        _ => false,
+    })
 }
 
 fn static_bool(expression: &Expression) -> Option<bool> {
@@ -16235,6 +17143,7 @@ fn is_known_call(name: &str, phase03: bool) -> bool {
     name.starts_with("builtins.")
         || phase03
             && (name.starts_with("pydantic.BaseModel.")
+                || matches!(name, "inspect.currentframe" | "sys._getframe")
                 || is_fastapi_field_marker(name)
                 || is_django_signal_constructor(name)
                 || is_flask_login_constructor(name)
@@ -19565,6 +20474,101 @@ _entry(True)
     }
 
     #[test]
+    fn phase03_current_frame_local_mapping_observes_only_the_current_scope() {
+        let readers = [
+            (
+                "from inspect import currentframe as frame",
+                "frame().f_locals[source]",
+            ),
+            (
+                "import inspect as frame_tools",
+                "frame_tools.currentframe().f_locals[source]",
+            ),
+            (
+                "from sys import _getframe as frame",
+                "frame().f_locals.get(source)",
+            ),
+            (
+                "import sys as runtime",
+                "runtime._getframe().f_locals[source]",
+            ),
+        ];
+        for (import, read) in readers {
+            let source = format!(
+                "{import}\ndef exported(source):\n    retained_value = object()\n    return {read}\n"
+            );
+            let report = analyze_phase03(&[module("pkg/__init__.py", "pkg", &source)], &[]);
+            assert!(report.issues.is_empty(), "{source}: {:?}", report.issues);
+            assert!(
+                !report
+                    .findings
+                    .iter()
+                    .any(|finding| { finding.full_name == "pkg.exported.retained_value" }),
+                "{source}: {:?}",
+                report.findings
+            );
+        }
+
+        let lookalike = "def frame():\n    return None\ndef exported():\n    quiet_value = object()\n    return frame().f_locals\n";
+        let report = analyze_phase03(&[module("pkg/__init__.py", "pkg", lookalike)], &[]);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| { finding.full_name == "pkg.exported.quiet_value" })
+        );
+
+        let conditional = "import os\nchoice = os.getenv('CHOICE')\nfrom inspect import currentframe as frame\nif choice:\n    frame = lambda: None\ndef exported(key):\n    quiet_value = object()\n    return frame().f_locals[key]\n";
+        let report = analyze_phase03(&[module("pkg/__init__.py", "pkg", conditional)], &[]);
+        assert!(report.issues.is_empty(), "issues: {:?}", report.issues);
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|finding| { finding.full_name == "pkg.exported.quiet_value" })
+        );
+
+        let local_conditional = "def exported(choice, key):\n    if choice:\n        from inspect import currentframe as frame\n    else:\n        frame = lambda: None\n    quiet_value = object()\n    return frame().f_locals[key]\n";
+        let report = analyze_phase03(&[module("pkg/__init__.py", "pkg", local_conditional)], &[]);
+        assert!(report.issues.is_empty(), "issues: {:?}", report.issues);
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|finding| { finding.full_name == "pkg.exported.quiet_value" })
+        );
+    }
+
+    #[test]
+    fn phase03_exported_module_and_class_data_are_public_roots() {
+        let source = r#"PUBLIC_SETTING = 3
+class Client:
+    public_setting = 3
+    def run(self):
+        forgotten_pipeline = object()
+        self.result = 4
+        return self.result
+"#;
+        let report = analyze_phase03(&[module("pkg/__init__.py", "pkg", source)], &[]);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| { finding.full_name == "pkg.Client.run.forgotten_pipeline" }),
+            "findings: {:?}; issues: {:?}",
+            report.findings,
+            report.issues
+        );
+        assert!(report.issues.is_empty(), "issues: {:?}", report.issues);
+        assert!(!report.findings.iter().any(|finding| {
+            matches!(
+                finding.full_name.as_str(),
+                "pkg.PUBLIC_SETTING" | "pkg.Client.public_setting" | "pkg.Client.result"
+            )
+        }));
+    }
+
+    #[test]
     fn escaping_local_namespace_retains_instance_calls_and_constructors() {
         let files = [module(
             "pkg/__init__.py",
@@ -20223,6 +21227,18 @@ def explicit(source):
                 .iter()
                 .any(|found| found.full_name == "other.work")
         );
+    }
+
+    #[test]
+    fn same_name_module_alias_is_an_explicit_reexport() {
+        let files = [module(
+            "app.py",
+            "app",
+            "import json\nimport pathlib as pathlib\nfrom os import PathLike as PathLike\n",
+        )];
+        let result = analyze_phase03(&files, &[]);
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
+        assert_eq!(names(&result, Category::Import), ["json"]);
     }
 
     #[test]

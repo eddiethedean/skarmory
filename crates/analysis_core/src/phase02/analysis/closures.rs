@@ -66,6 +66,13 @@ impl<'a> Graph<'a> {
         } else {
             (function, None)
         };
+        if positional.is_empty()
+            && let ExpressionKind::DeferredLambda(body) = &lambda.kind
+            && self.walk_lambda_namespace_reader(scope, body, before)
+        {
+            self.read.extend(local);
+            return true;
+        }
         let target = match (&lambda.kind, positional) {
             (ExpressionKind::DeferredLambda(body), []) => {
                 let ExpressionKind::Call {

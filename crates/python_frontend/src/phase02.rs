@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ruff_python_ast::{
     Alias, BoolOp, CmpOp, ElifElseClause, ExceptHandler, Expr, ExprContext,
-    InterpolatedStringElement, Mod, Operator, Stmt, StmtFunctionDef, StmtTry, UnaryOp,
+    InterpolatedStringElement, Mod, Operator, Pattern, Stmt, StmtFor, StmtFunctionDef, StmtTry,
+    UnaryOp,
 };
 use ruff_python_ast::{
     token::TokenKind,
@@ -88,8 +89,14 @@ fn django_settings_global_call<'a>(statement: &'a Stmt, name: &str) -> Option<&'
 }
 
 fn bounded_cell_value(value: &Expr) -> bool {
-    matches!(value, Expr::Name(_))
-        || matches!(value, Expr::Call(call)
+    matches!(
+        value,
+        Expr::Name(_)
+            | Expr::BooleanLiteral(_)
+            | Expr::NoneLiteral(_)
+            | Expr::NumberLiteral(_)
+            | Expr::StringLiteral(_)
+    ) || matches!(value, Expr::Call(call)
             if matches!(call.func.as_ref(), Expr::Name(_))
                 && call.arguments.args.is_empty()
                 && call.arguments.keywords.is_empty())
@@ -481,6 +488,79 @@ fn guarded_lazy_unpack(node: &StmtTry) -> Option<(&[Expr], &Expr, &Expr, &Expr)>
     .then_some((&targets.elts, &assignment.value, key_error, &exception.func))
 }
 
+fn literal_public_all_try_assignment(node: &StmtTry) -> Option<&Expr> {
+    let [Stmt::Assign(assignment)] = node.body.as_ref() else {
+        return None;
+    };
+    let [Expr::Name(target)] = assignment.targets.as_slice() else {
+        return None;
+    };
+    let literal_names: &[Expr] = match assignment.value.as_ref() {
+        Expr::List(list) => list.elts.as_ref(),
+        Expr::Tuple(tuple) => tuple.elts.as_ref(),
+        _ => return None,
+    };
+    let [ExceptHandler::ExceptHandler(handler)] = node.handlers.as_slice() else {
+        return None;
+    };
+    (target.id.as_str() == "__all__"
+        && literal_names
+            .iter()
+            .all(|name| matches!(name, Expr::StringLiteral(_)))
+        && !node.is_star
+        && node.orelse.is_empty()
+        && node.finalbody.is_empty()
+        && handler.name.is_none()
+        && matches!(handler.type_.as_deref(), Some(Expr::Name(name)) if name.id.as_str() == "Exception")
+        && matches!(handler.body.as_ref(), [Stmt::Pass(_)])
+    )
+    .then_some(assignment.value.as_ref())
+}
+
+fn literal_public_all_loop(node: &StmtFor) -> Option<&Expr> {
+    let Expr::Name(target) = node.target.as_ref() else {
+        return None;
+    };
+    let Expr::List(outer) = node.iter.as_ref() else {
+        return None;
+    };
+    let [value @ Expr::List(_)] = outer.elts.as_slice() else {
+        return None;
+    };
+    let Expr::List(values) = value else {
+        unreachable!();
+    };
+    (target.id.as_str() == "__all__"
+        && values
+            .elts
+            .iter()
+            .all(|item| matches!(item, Expr::StringLiteral(_)))
+        && !node.is_async
+        && node.orelse.is_empty()
+        && matches!(node.body.as_slice(), [Stmt::Pass(_)]))
+    .then_some(value)
+}
+
+fn public_all_exception_alias(node: &StmtTry) -> bool {
+    let [Stmt::Raise(raise)] = node.body.as_ref() else {
+        return false;
+    };
+    let [ExceptHandler::ExceptHandler(handler)] = node.handlers.as_slice() else {
+        return false;
+    };
+    !node.is_star
+        && node.orelse.is_empty()
+        && node.finalbody.is_empty()
+        && matches!(raise.exc.as_deref(), Some(Expr::Call(call))
+            if matches!(call.func.as_ref(), Expr::Name(name) if name.id.as_str() == "RuntimeError"))
+        && matches!(handler.type_.as_deref(), Some(Expr::Name(name)) if name.id.as_str() == "RuntimeError")
+        && handler
+            .name
+            .as_ref()
+            .is_some_and(|name| name.as_str() == "__all__")
+        && matches!(handler.body.as_ref(), [Stmt::Pass(_)])
+}
+
 fn optional_project_wildcard(node: &StmtTry) -> Option<&str> {
     let [Stmt::ImportFrom(import)] = node.body.as_ref() else {
         return None;
@@ -567,6 +647,48 @@ fn guarded_project_import(node: &StmtTry) -> Option<(&Stmt, bool, &[Stmt])> {
         _ => return None,
     };
     Some((statement, raises, &handler.body))
+}
+
+fn guarded_stdlib_frame_import(node: &StmtTry) -> Option<&Stmt> {
+    let [statement @ Stmt::ImportFrom(import)] = node.body.as_slice() else {
+        return None;
+    };
+    let [ExceptHandler::ExceptHandler(handler)] = node.handlers.as_slice() else {
+        return None;
+    };
+    let [Stmt::ImportFrom(fallback)] = handler.body.as_slice() else {
+        return None;
+    };
+    let (module, provider) = match (
+        import.module.as_ref().map(|module| module.as_str()),
+        import.names.as_slice(),
+    ) {
+        (Some("inspect"), [alias]) if alias.name.as_str() == "currentframe" => {
+            ("inspect", "currentframe")
+        }
+        (Some("sys"), [alias]) if alias.name.as_str() == "_getframe" => ("sys", "_getframe"),
+        _ => return None,
+    };
+    let alias = &import.names[0];
+    let local = alias.asname.as_ref().unwrap_or(&alias.name).as_str();
+    let [fallback_alias] = fallback.names.as_slice() else {
+        return None;
+    };
+    (module == import.module.as_ref()?.as_str()
+        && provider == alias.name.as_str()
+        && import.level == 0
+        && !import.is_lazy
+        && fallback.module.as_ref().is_some_and(|module| module.as_str() == "types")
+        && fallback.level == 0
+        && !fallback.is_lazy
+        && fallback_alias.name.as_str() == "SimpleNamespace"
+        && fallback_alias.asname.as_ref().unwrap_or(&fallback_alias.name).as_str() == local
+        && !node.is_star
+        && node.orelse.is_empty()
+        && node.finalbody.is_empty()
+        && handler.name.is_none()
+        && matches!(handler.type_.as_deref(), Some(Expr::Name(name)) if name.id.as_str() == "ImportError"))
+    .then_some(statement)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1317,6 +1439,18 @@ impl<'ast> Visitor<'ast> for BodyCoverage<'_> {
 }
 
 impl Lowering<'_> {
+    fn function_has_local_store(body: &[Stmt], name: &str) -> bool {
+        let mut bindings = LocalBindings {
+            class: None,
+            first: BTreeMap::new(),
+            overwrites: BTreeSet::new(),
+            nested_body: None,
+            depth: 0,
+        };
+        bindings.visit_body(body);
+        bindings.first.contains_key(name)
+    }
+
     fn finally_initializes_fresh_locals(&self, node: &StmtTry) -> bool {
         if !node.body.iter().all(|statement| match statement {
             Stmt::Pass(_) => true,
@@ -1443,6 +1577,19 @@ impl Lowering<'_> {
                 value,
             }),
             Expr::Subscript(node) => {
+                if self.4
+                    && matches!(node.value.as_ref(), Expr::Name(name) if name.id.as_str() == "__all__")
+                    && matches!(node.slice.as_ref(), Expr::Slice(_))
+                {
+                    return Ok(StatementKind::WriteDictionaryEntry {
+                        mapping: self.expression(&node.value, depth)?,
+                        key: Expression {
+                            at: self.0.locate(node.slice.start()),
+                            kind: ExpressionKind::Scalar(None),
+                        },
+                        value,
+                    });
+                }
                 if depth == 1
                     && backend_list_name(&node.value)
                     && let Some(index) = signed_integer(&node.slice)
@@ -1716,11 +1863,9 @@ impl Lowering<'_> {
                     level,
                     module: if from { module.into() } else { name.into() },
                     member: from.then(|| name.into()),
-                    declares_export: from
-                        && alias
-                            .asname
-                            .as_ref()
-                            .is_some_and(|alias| alias.as_str() == name),
+                    declares_export: alias.asname.as_ref().is_some_and(|alias| {
+                        alias.as_str() == name && (from || !name.contains('.'))
+                    }),
                     exposes_top_level,
                     wildcard_member: false,
                 }),
@@ -1930,6 +2075,18 @@ impl Lowering<'_> {
                 && matches!(statement, Stmt::Expr(node) if node.value.is_string_literal_expr());
 
             let next = depth + 1;
+            if self.4
+                && depth == 0
+                && self.1 == SyntaxScope::Module
+                && let Stmt::Try(node) = statement
+                && let Some(import) = guarded_stdlib_frame_import(node)
+            {
+                // inspect and sys are required Python standard-library
+                // providers. Their ImportError fallback is unreachable in the
+                // supported interpreter, so retain only the actual provider.
+                result.extend(self.suite(std::slice::from_ref(import), next, in_loop)?);
+                continue;
+            }
             let expression = |expr: &Expr| self.expression(expr, next);
             let folded = folded_export_position == Some(result.len());
             if self.4
@@ -1943,6 +2100,19 @@ impl Lowering<'_> {
             }
             let kind = match statement {
                 Stmt::Pass(_) => continue,
+                Stmt::Global(node)
+                    if self.4
+                        && matches!(self.1, SyntaxScope::Function | SyntaxScope::AsyncFunction)
+                        && self.6.is_some_and(|bindings| {
+                            node.names.iter().all(|name| {
+                                !Self::function_has_local_store(&bindings.node.body, name.as_str())
+                            })
+                        }) =>
+                {
+                    // A read-only global declaration has no runtime effect;
+                    // lexical lookup already resolves the name in the module.
+                    continue;
+                }
                 Stmt::Import(node) if !node.is_lazy => {
                     self.imports(&mut result, &node.names, "", 0, false)?;
                     continue;
@@ -1998,7 +2168,8 @@ impl Lowering<'_> {
                     let body = if !is_async
                         && parameters.is_empty()
                         && node.decorator_list.is_empty()
-                        && let [Stmt::Global(declare), Stmt::Assign(assign)] = node.body.as_slice()
+                        && let [Stmt::Global(declare), Stmt::Assign(assign), tail @ ..] =
+                            node.body.as_slice()
                         && let [name] = declare.names.as_slice()
                         && let [Expr::Name(target)] = assign.targets.as_slice()
                         && target.id.as_str() == name.as_str()
@@ -2014,15 +2185,25 @@ impl Lowering<'_> {
                                     self.1,
                                     SyntaxScope::Function | SyntaxScope::AsyncFunction
                                 )
-                                && bounded_cell_value(&assign.value))
+                                && bounded_cell_value(&assign.value)
+                            || self.4
+                                && matches!(
+                                    assign.value.as_ref(),
+                                    Expr::BooleanLiteral(_)
+                                        | Expr::NoneLiteral(_)
+                                        | Expr::NumberLiteral(_)
+                                        | Expr::StringLiteral(_)
+                                ))
                     {
-                        vec![Statement {
+                        let mut body = vec![Statement {
                             at: self.0.locate(declare.start()),
                             kind: StatementKind::SetGlobalName {
                                 name: self.binding_name(name.as_str(), target)?,
                                 value: lowering.expression(&assign.value, next + 1)?,
                             },
-                        }]
+                        }];
+                        body.extend(lowering.suite(tail, next, false)?);
+                        body
                     } else if depth == 0
                         && !is_async
                         && let [Stmt::Global(declare), statement] = node.body.as_slice()
@@ -2059,6 +2240,38 @@ impl Lowering<'_> {
                                 name: self.binding_name(name.as_str(), target)?,
                                 value: lowering.expression(&assign.value, next + 1)?,
                             },
+                        }];
+                        statements.extend(lowering.suite(tail, next, false)?);
+                        statements
+                    } else if self.4
+                        && !is_async
+                        && parameters.is_empty()
+                        && node.decorator_list.is_empty()
+                        && matches!(self.1, SyntaxScope::Function | SyntaxScope::AsyncFunction)
+                        && let [Stmt::Nonlocal(declare), Stmt::AugAssign(assign), tail @ ..] =
+                            node.body.as_slice()
+                        && let [name] = declare.names.as_slice()
+                        && matches!(assign.target.as_ref(), Expr::Name(target)
+                            if target.id.as_str() == name.as_str())
+                        && assign.op == Operator::Add
+                        && matches!(assign.value.as_ref(), Expr::NumberLiteral(_))
+                        && (tail.is_empty()
+                            || matches!(tail, [Stmt::Return(ret)]
+                                if matches!(ret.value.as_deref(), Some(Expr::Name(target))
+                                    if target.id.as_str() == name.as_str())))
+                    {
+                        // An augmented nonlocal read keeps its captured cell
+                        // live even when the nested function is never called.
+                        let value = Expression {
+                            at: self.0.locate(assign.start()),
+                            kind: ExpressionKind::Addition(vec![
+                                lowering.expression(&assign.target, next + 1)?,
+                                lowering.expression(&assign.value, next + 1)?,
+                            ]),
+                        };
+                        let mut statements = vec![Statement {
+                            at: self.0.locate(assign.start()),
+                            kind: StatementKind::Evaluate(value),
                         }];
                         statements.extend(lowering.suite(tail, next, false)?);
                         statements
@@ -2543,6 +2756,18 @@ impl Lowering<'_> {
                         setter: expression(setter)?,
                     }
                 }
+                Stmt::For(node)
+                    if self.4
+                        && depth == 0
+                        && self.1 == SyntaxScope::Module
+                        && let Some(value) = literal_public_all_loop(node) =>
+                {
+                    StatementKind::Assign {
+                        names: vec![self.target(&node.target)?],
+                        value: Some(expression(value)?),
+                        annotation: None,
+                    }
+                }
                 Stmt::For(node) => {
                     if let Some((last, registration)) = literal_route_loop(node) {
                         StatementKind::LiteralRouteLoop {
@@ -2694,6 +2919,55 @@ impl Lowering<'_> {
                     result.extend(self.suite(&node.finalbody, next, in_loop)?);
                     continue;
                 }
+                Stmt::Try(node)
+                    if self.4
+                        && self.1 == SyntaxScope::Module
+                        && depth == 0
+                        && let Some(value) = literal_public_all_try_assignment(node) =>
+                {
+                    StatementKind::Assign {
+                        names: vec![self.binding_name("__all__", node)?],
+                        value: Some(expression(value)?),
+                        annotation: None,
+                    }
+                }
+                Stmt::Try(node)
+                    if self.4
+                        && self.1 == SyntaxScope::Module
+                        && depth == 0
+                        && public_all_exception_alias(node) =>
+                {
+                    // The exception alias temporarily overwrites and then
+                    // deletes the export binding. Preserve an opaque boundary
+                    // so older literal names cannot widen the public surface.
+                    StatementKind::Assign {
+                        names: vec![self.binding_name("__all__", node)?],
+                        value: Some(Expression {
+                            at: self.0.locate(node.start()),
+                            kind: ExpressionKind::None,
+                        }),
+                        annotation: None,
+                    }
+                }
+                Stmt::Match(node)
+                    if self.4
+                        && self.1 == SyntaxScope::Module
+                        && depth == 0
+                        && let [case] = node.cases.as_slice()
+                        && case.guard.is_none()
+                        && matches!(&case.pattern, Pattern::MatchAs(pattern)
+                            if pattern.pattern.is_none()
+                                && pattern.name.as_ref().is_some_and(|name| name.as_str() == "__all__"))
+                        && matches!(node.subject.as_ref(), Expr::List(list) if list.elts.is_empty())
+                        && matches!(case.body.as_slice(), [Stmt::Pass(_)]) =>
+                {
+                    // A single irrefutable capture binds the subject directly.
+                    StatementKind::Assign {
+                        names: vec![self.binding_name("__all__", node)?],
+                        value: Some(expression(&node.subject)?),
+                        annotation: None,
+                    }
+                }
                 Stmt::Return(node) => {
                     if matches!(self.1, SyntaxScope::Module | SyntaxScope::Class) {
                         return Err(self
@@ -2717,6 +2991,20 @@ impl Lowering<'_> {
                         ));
                     }
                     StatementKind::Assert(expression(&node.test)?)
+                }
+                Stmt::Expr(node)
+                    if self.4
+                        && self.1 == SyntaxScope::Module
+                        && depth == 0
+                        && let Expr::Named(named) = node.value.as_ref()
+                        && let Expr::Name(target) = named.target.as_ref()
+                        && target.id.as_str() == "__all__" =>
+                {
+                    StatementKind::Assign {
+                        names: vec![self.binding_name("__all__", target)?],
+                        value: Some(expression(&named.value)?),
+                        annotation: None,
+                    }
                 }
                 Stmt::Expr(node) => {
                     if let Expr::Call(call) = node.value.as_ref()

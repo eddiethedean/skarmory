@@ -10,6 +10,186 @@ pub(super) struct Read {
 }
 
 impl<'a> Graph<'a> {
+    /// A read through `f_locals` on the frame of the current function is a
+    /// namespace read just like `locals()`. Keep the provider check tied to
+    /// the selected binding so a project lookalike does not suppress findings.
+    pub(super) fn current_frame_local_namespace(
+        &mut self,
+        scope: ScopeId,
+        frame: &Expression,
+        before: Location,
+    ) -> bool {
+        if !self.phase03 || !self.in_function(scope) {
+            return false;
+        }
+        let ExpressionKind::Call {
+            function,
+            arguments,
+            keywords,
+        } = &frame.kind
+        else {
+            return false;
+        };
+        if !keywords.is_empty() {
+            return false;
+        }
+        let provider = self.probe_identity(scope, function, before);
+        let mut conditional_imports = None;
+        let provider = if possible_frame_provider(&provider) {
+            provider
+        } else if let Some((provider, bindings)) =
+            self.conditional_frame_imports(scope, frame, before)
+        {
+            conditional_imports = Some(bindings);
+            self.conditional_frame_calls
+                .insert((scope, position(function.at)));
+            provider
+        } else if let ExpressionKind::Name(name) = &function.kind
+            && let LexicalBinding::Found(binding) = self.lexical_binding(scope, name, before, false)
+            && self.symbols[binding].scope == self.scopes[scope].file
+            && self.binding_depends_on_branch(binding, before)
+        {
+            self.finite_conditional_value(binding, before, 0)
+                .unwrap_or(provider)
+        } else {
+            provider
+        };
+        if !possible_frame_provider(&provider) || !current_frame_arguments(&provider, arguments) {
+            return false;
+        }
+        if let Some(bindings) = conditional_imports {
+            for binding in bindings {
+                self.mark_binding_read(binding);
+            }
+        }
+        // A comprehension or generator expression runs in its own implicit
+        // frame. Its locals do not include the containing function's locals.
+        if self.comprehension_depth == 0 {
+            self.read_local_namespace(scope, before, frame.at);
+        }
+        true
+    }
+
+    /// Preserve local values when a bounded conditional selects between a
+    /// stdlib frame reader and `types.SimpleNamespace`. The latter is not a
+    /// frame, but it cannot make the frame-reading branch impossible.
+    pub(super) fn conditional_frame_imports(
+        &self,
+        scope: ScopeId,
+        frame: &Expression,
+        before: Location,
+    ) -> Option<(Value, Vec<SymbolId>)> {
+        let ExpressionKind::Call {
+            function,
+            arguments,
+            keywords,
+        } = &frame.kind
+        else {
+            return None;
+        };
+        let ExpressionKind::Name(name) = &function.kind else {
+            return None;
+        };
+        if !keywords.is_empty() {
+            return None;
+        }
+        let LexicalBinding::Found(binding) = self.lexical_binding(scope, name, before, false)
+        else {
+            return None;
+        };
+        let file = self.scopes[scope].file;
+        if self.symbols[binding].scope != file || !self.binding_depends_on_branch(binding, before) {
+            return None;
+        }
+        let candidates = self.finite_conditional_bindings(binding, before)?;
+        if candidates.has_unbound_path {
+            return None;
+        }
+        let mut bindings = Vec::with_capacity(candidates.selected.len());
+        let mut providers = Vec::new();
+        for candidate in candidates.selected {
+            let Binding::Import(import) = self.symbols[candidate].binding else {
+                return None;
+            };
+            if self.stdlib_import_member(file, import, "inspect", "currentframe") {
+                providers.push(Value::Provider("inspect.currentframe".into()));
+            } else if self.stdlib_import_member(file, import, "sys", "_getframe") {
+                providers.push(Value::Provider("sys._getframe".into()));
+            } else if !self.stdlib_import_member(file, import, "types", "SimpleNamespace") {
+                return None;
+            }
+            // Keep the exact imports live because each is selected on a
+            // reachable initialization path.
+            bindings.push(candidate);
+        }
+        let provider = Value::alternatives(providers);
+        (possible_frame_provider(&provider) && current_frame_arguments(&provider, arguments))
+            .then_some((provider, bindings))
+    }
+
+    fn stdlib_import_member(
+        &self,
+        file: ScopeId,
+        import: &Import,
+        expected_module: &str,
+        expected_member: &str,
+    ) -> bool {
+        import.level == 0
+            && import.module == expected_module
+            && import.member.as_deref() == Some(expected_member)
+            && self.import_module(file, import).as_deref() == Some(expected_module)
+            && !self.modules.contains_key(expected_module)
+            && self
+                .module_member_write(expected_module, expected_member, (file, import.local.at))
+                .is_none()
+    }
+
+    pub(super) fn walk_lambda_namespace_reader(
+        &mut self,
+        scope: ScopeId,
+        body: &Expression,
+        before: Location,
+    ) -> bool {
+        match &body.kind {
+            ExpressionKind::Call {
+                function,
+                arguments,
+                keywords,
+            } if arguments.is_empty()
+                && keywords.is_empty()
+                && matches!(self.probe_identity(scope, function, before),
+                    Value::Provider(provider) if matches!(provider.as_str(), "builtins.locals" | "builtins.vars")) =>
+            {
+                // The lambda has its own frame; only the provider binding is
+                // captured from the enclosing function.
+                self.walk_expression(scope, function, before, true);
+                true
+            }
+            ExpressionKind::Member(receiver, member) if member == "f_locals" => {
+                let ExpressionKind::Call {
+                    function,
+                    arguments,
+                    keywords,
+                } = &receiver.kind
+                else {
+                    return false;
+                };
+                if !keywords.is_empty() {
+                    return false;
+                }
+                let provider = self.probe_identity(scope, function, before);
+                if !possible_frame_provider(&provider)
+                    || !current_frame_arguments(&provider, arguments)
+                {
+                    return false;
+                }
+                self.walk_expression(scope, function, before, true);
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn record_caller_frame_read(&mut self, scope: ScopeId) -> bool {
         let Some(owner) = self.scopes[scope].owner else {
             return false;
@@ -174,5 +354,32 @@ impl<'a> Graph<'a> {
             return None;
         }
         Some(self.local(call.caller, name, call.at))
+    }
+}
+
+fn possible_frame_provider(value: &Value) -> bool {
+    match value {
+        Value::Provider(provider) => {
+            matches!(provider.as_str(), "inspect.currentframe" | "sys._getframe")
+        }
+        Value::Alternatives(values) => values.iter().any(possible_frame_provider),
+        _ => false,
+    }
+}
+
+fn current_frame_arguments(provider: &Value, arguments: &[Expression]) -> bool {
+    match provider {
+        Value::Provider(name) if name == "inspect.currentframe" => arguments.is_empty(),
+        Value::Provider(name) if name == "sys._getframe" => matches!(
+            arguments,
+            [] | [Expression {
+                kind: ExpressionKind::Scalar(Some(0)),
+                ..
+            }]
+        ),
+        Value::Alternatives(values) => values
+            .iter()
+            .any(|value| current_frame_arguments(value, arguments)),
+        _ => false,
     }
 }

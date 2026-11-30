@@ -157,13 +157,7 @@ impl<'a> Graph<'a> {
         let file = self.scopes[scope].file;
         let reader = self.scopes[scope].owner?;
         let bindings = self.scopes[file].names.get(name)?;
-        if *bindings.last()? != replacement
-            || self.scopes[file].open_wildcard
-            || self.has_module_binding_write(file, name)
-            || self
-                .module_member_write(&self.files[file].module, name, (scope, expression.at))
-                .is_some()
-        {
+        if *bindings.last()? != replacement || self.scopes[file].open_wildcard {
             return None;
         }
         let Binding::Definition(reader_def, _) = self.symbols[reader].binding else {
@@ -196,8 +190,99 @@ impl<'a> Graph<'a> {
         let Binding::Import(import) = self.symbols[import_binding].binding else {
             unreachable!();
         };
-        self.quiet_definition_import(file, import)?;
+        let known_stdlib_frame_reader = import.level == 0
+            && matches!(
+                (import.module.as_str(), import.member.as_deref()),
+                ("inspect", Some("currentframe")) | ("sys", Some("_getframe"))
+            )
+            && self.import_module(file, import).as_deref() == Some(import.module.as_str())
+            && !self.modules.contains_key(import.module.as_str())
+            && self
+                .module_member_write(
+                    &import.module,
+                    import.member.as_deref()?,
+                    (file, import.local.at),
+                )
+                .is_none();
+        if !known_stdlib_frame_reader {
+            self.quiet_definition_import(file, import)?;
+        }
         let reader_index = definition_index(body.iter().copied(), reader_owner)?;
+        if let Binding::Variable(Some(value), at) = self.symbols[replacement].binding
+            && let ExpressionKind::Name(target_name) = &value.kind
+            && target_name != name
+            && bindings.len() == 2
+            && position(at) > position(reader_def.name.at)
+            && let Some(write_index) = body
+                .iter()
+                .position(|statement| position(statement.at) == position(at))
+            && write_index > reader_index
+        {
+            let target = self.scopes[file]
+                .names
+                .get(target_name.as_str())?
+                .last()
+                .copied()?;
+            let Binding::Definition(target_definition, _) = self.symbols[target].binding else {
+                return None;
+            };
+            let quiet_prefix = body[..write_index]
+                .iter()
+                .all(|statement| match &statement.kind {
+                    StatementKind::Import(candidate) => {
+                        known_stdlib_frame_reader && std::ptr::eq(candidate, import)
+                            || self.quiet_definition_import(file, candidate).is_some()
+                    }
+                    StatementKind::Define(definition)
+                        if std::ptr::eq(definition, reader_def)
+                            || definition.kind == DefinitionKind::Function
+                                && definition.decorators.is_empty()
+                                && definition.defaults.is_empty()
+                                && definition.annotations.is_empty() =>
+                    {
+                        true
+                    }
+                    StatementKind::Evaluate(Expression {
+                        kind: ExpressionKind::Text(_),
+                        ..
+                    }) => true,
+                    StatementKind::Assign {
+                        names,
+                        value:
+                            Some(Expression {
+                                kind: ExpressionKind::Sequence { items, .. },
+                                ..
+                            }),
+                        annotation: None,
+                    } if names.len() == 1
+                        && names[0].text == "__all__"
+                        && items
+                            .iter()
+                            .all(|item| matches!(item.kind, ExpressionKind::Text(_))) =>
+                    {
+                        true
+                    }
+                    _ => false,
+                });
+            if quiet_prefix
+                && target_definition.kind == DefinitionKind::Function
+                && target_definition.decorators.is_empty()
+                && target_definition.defaults.is_empty()
+                && quiet_initializer_return(target_definition)
+            {
+                // A straight-line module assignment replaces the frame reader
+                // before any initializer statement can call the reader. Later
+                // calls observe the final, literal-returning function.
+                return Some(self.binding(replacement, END, depth + 1));
+            }
+        }
+        if self.has_module_binding_write(file, name)
+            || self
+                .module_member_write(&self.files[file].module, name, (scope, expression.at))
+                .is_some()
+        {
+            return None;
+        }
         if let Binding::Variable(Some(value), at) = self.symbols[replacement].binding
             && (closures::inert_default(value)
                 || matches!(&value.kind, ExpressionKind::Name(value) if value == name))

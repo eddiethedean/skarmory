@@ -100,7 +100,7 @@ impl<'a> Graph<'a> {
         if self.symbols[table].scope != file
             || self.scopes[file].names["_LAZY"].len() != 1
             || position(assignment) >= position(hook.name.at)
-            || !self.stable_lazy_table_owner(file, hook, assignment)
+            || !self.stable_lazy_table_owner(file, hook, "_LAZY", assignment)
             || self
                 .module_member_write(&self.files[file].module, "_LAZY", (file, END))
                 .is_some()
@@ -236,7 +236,7 @@ impl<'a> Graph<'a> {
             })
     }
 
-    fn unshadowed_lazy_builtin(&self, scope: ScopeId, name: &str, at: Location) -> bool {
+    pub(super) fn unshadowed_lazy_builtin(&self, scope: ScopeId, name: &str, at: Location) -> bool {
         let file = self.scopes[scope].file;
         matches!(
             self.lexical_binding(scope, name, at, true),
@@ -247,23 +247,24 @@ impl<'a> Graph<'a> {
                 .is_none()
     }
 
-    fn stable_lazy_table_owner(
+    pub(super) fn stable_lazy_table_owner(
         &self,
         file: ScopeId,
         hook: &Definition,
+        table_name: &str,
         assignment: Location,
     ) -> bool {
         self.scopes[file].body.iter().all(|statement| match &statement.kind {
             StatementKind::Import(import) => !import.wildcard_member,
             StatementKind::Assign { names, annotation: None, .. } if position(statement.at) == position(assignment) =>
-                matches!(names.as_slice(), [name] if name.text == "_LAZY"),
+                matches!(names.as_slice(), [name] if name.text == table_name),
             StatementKind::Assign {
                 names,
                 value: Some(Expression { kind: ExpressionKind::Sequence { items, .. }, .. }),
                 annotation: None,
             } => matches!(names.as_slice(), [name] if name.text == "__all__")
                 && items.iter().all(|item| {
-                    matches!(&item.kind, ExpressionKind::Text(name) if name != "_LAZY")
+                    matches!(&item.kind, ExpressionKind::Text(name) if name != table_name)
                 }),
             StatementKind::Define(definition) => std::ptr::eq(definition, hook),
             StatementKind::If { test, body, otherwise } => otherwise.is_empty()

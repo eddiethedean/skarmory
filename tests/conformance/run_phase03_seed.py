@@ -144,6 +144,38 @@ PROJECT_VENV_CASE = (
 THIRD_PARTY_CASE = (
     "test/test_dead_code_framework_overrides.py::test_third_party_overrides_read_from_site_packages"
 )
+EXPECTED_COVERAGE_CASES = {
+    "test/test_public_api_binding_precision.py::test_empty_string_does_not_document_an_attribute": {
+        ("unresolved_export", "lib/exports.py"),
+    },
+    "test/test_public_api_binding_precision.py::test_unicode_attribute_comment_uses_ast_byte_offsets": {
+        ("unresolved_export", "lib/exports.py"),
+    },
+}
+LOCAL_ALL_CASE = (
+    "test/test_public_api_binding_precision.py::"
+    "test_local_or_annotation_only_all_does_not_hide_public_documentation["
+)
+MODULE_EXPORT_CASE = (
+    "test/test_public_api_binding_precision.py::"
+    "test_module_export_bindings_cannot_be_widened_by_attribute_docs["
+)
+
+
+def expected_public_api_coverage(case_id):
+    unresolved_fixture_export = {("unresolved_export", "lib/exports.py")}
+    if case_id.startswith(LOCAL_ALL_CASE):
+        return unresolved_fixture_export
+    if case_id.startswith(MODULE_EXPORT_CASE):
+        if "from .exports import __all__" in case_id:
+            return unresolved_fixture_export | {("opaque_exports", "lib/impl.py")}
+        if "(__all__ :=" in case_id or "__all__ = [\"visible\"]" in case_id:
+            return unresolved_fixture_export | {("unresolved_export", "lib/impl.py")}
+        return unresolved_fixture_export
+    return None
+
+
+EXPECTED_COVERAGE_PREREQUISITE = "expected-public-api-uncertainty"
 
 
 
@@ -810,6 +842,7 @@ def pytest_worker(args):
             self.benchmark_scans = {}
             self.registry_traces = {}
             self.dispatch_proofs = {}
+            self.expected_coverage = {}
 
         @pytest.hookimpl(wrapper=True)
         def pytest_runtest_call(self, item):
@@ -896,9 +929,16 @@ def pytest_worker(args):
                             json.dumps(sources, sort_keys=True).encode()
                         ).hexdigest()
                     self.runtime_results.setdefault(key, []).append(runtime)
-                elif (report["coverage"]["status"] != "complete"
-                      and key not in TYPE_SDK_ABSTENTIONS and key != UNRESOLVED_RECEIVER):
-                    pytest.fail(f"candidate scan incomplete: {report['coverage']}")
+                elif report["coverage"]["status"] != "complete":
+                    expected = EXPECTED_COVERAGE_CASES.get(key) or expected_public_api_coverage(key)
+                    observed = {
+                        (issue.get("kind"), Path(issue.get("path", "")).as_posix())
+                        for issue in report["coverage"].get("issues", ())
+                    }
+                    if expected is not None and observed == expected:
+                        self.expected_coverage[key] = report["coverage"]
+                    elif key not in TYPE_SDK_ABSTENTIONS and key != UNRESOLVED_RECEIVER:
+                        pytest.fail(f"candidate scan incomplete: {report['coverage']}")
                 if key == CONFIG_RECOVERY_CASE:
                     verify_config_recovery(path, report)
                     self.config_recoveries.add(key)
@@ -1250,6 +1290,8 @@ def pytest_worker(args):
                 proven = key in capture.unittest_evidence
             elif required == "grep-verification":
                 proven = key in capture.grep_scans
+            elif required == EXPECTED_COVERAGE_PREREQUISITE:
+                proven = key in capture.expected_coverage
             elif required == "grep-verification-disabled":
                 proven = key in capture.grep_disables
             elif required == "runtime-trace-import":
@@ -1315,6 +1357,8 @@ def pytest_worker(args):
             report[key]["completed_combined_assertion"] = CLICK_OMITTED
         if key in capture.diagnostic_failures:
             report[key]["diagnostic_failure"] = capture.diagnostic_failures[key]
+        if key in capture.expected_coverage:
+            report[key]["expected_coverage"] = capture.expected_coverage[key]
         if key in capture.benchmark_scans:
             report[key]["benchmark_scans"] = capture.benchmark_scans[key]
         if key in capture.registry_traces:

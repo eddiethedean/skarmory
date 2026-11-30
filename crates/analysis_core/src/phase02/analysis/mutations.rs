@@ -3240,6 +3240,13 @@ impl<'a> Graph<'a> {
             || self.mutations.modules.contains_key(module)
     }
 
+    pub(super) fn has_module_global_store(&self, file: ScopeId, name: &str) -> bool {
+        self.mutations
+            .module_globals
+            .get(&file)
+            .is_some_and(|members| members.contains_key(name))
+    }
+
     pub(super) fn property_global_read(
         &mut self,
         scope: ScopeId,

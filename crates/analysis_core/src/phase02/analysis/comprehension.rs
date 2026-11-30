@@ -13,7 +13,7 @@ struct Evaluation<'a> {
     remaining: usize,
 }
 
-impl Graph<'_> {
+impl<'a> Graph<'a> {
     pub(super) fn fresh_instance_comprehension(
         &mut self,
         scope: ScopeId,
@@ -81,6 +81,129 @@ impl Graph<'_> {
                 .class_member_at(class, "__del__", 0, Some(access))
                 .is_none())
         .then(|| vec![Value::Instance(class); items.len()])
+    }
+
+    pub(super) fn fresh_scalar_comprehension(
+        &mut self,
+        scope: ScopeId,
+        expression: &Expression,
+        before: Location,
+    ) -> Option<Vec<Value>> {
+        let ExpressionKind::Comprehension {
+            form: ComprehensionForm::List,
+            iterators,
+            elements,
+        } = &expression.kind
+        else {
+            return None;
+        };
+        let [iterator] = iterators.as_slice() else {
+            return None;
+        };
+        let ExpressionKind::Sequence { items, .. } = &iterator.iterable.kind else {
+            return None;
+        };
+        let [element] = elements.as_slice() else {
+            return None;
+        };
+        if !iterator.unpacked_targets.is_empty()
+            || !iterator.filters.is_empty()
+            || items.len() > MAX_COMPREHENSION_STEPS
+            || !items.iter().all(|item| {
+                matches!(
+                    item.kind,
+                    ExpressionKind::None
+                        | ExpressionKind::Bool(_)
+                        | ExpressionKind::Scalar(_)
+                        | ExpressionKind::Text(_)
+                )
+            })
+            || !matches!(
+                element.kind,
+                ExpressionKind::IterationVariable(binding)
+                    if position(binding) == position(iterator.target)
+            )
+        {
+            return None;
+        }
+        let mut values = Vec::with_capacity(items.len());
+        for item in items {
+            let value = match &item.kind {
+                ExpressionKind::None => Value::None,
+                ExpressionKind::Bool(value) => Value::Bool(*value),
+                ExpressionKind::Scalar(_) => Value::Scalar,
+                ExpressionKind::Text(value) => Value::Text(value.clone()),
+                _ => return None,
+            };
+            self.iteration_locals
+                .push((position(iterator.target), value));
+            let element = self.identity(scope, element, before, 0);
+            self.iteration_locals.pop();
+            if !element.is_builtin_scalar() {
+                return None;
+            }
+            values.push(element);
+        }
+        Some(values)
+    }
+
+    pub(super) fn fresh_text_strip_comprehension(
+        &mut self,
+        scope: ScopeId,
+        expression: &Expression,
+        before: Location,
+    ) -> Option<Vec<Value>> {
+        let ExpressionKind::Comprehension {
+            form: ComprehensionForm::List,
+            iterators,
+            elements,
+        } = &expression.kind
+        else {
+            return None;
+        };
+        let [iterator] = iterators.as_slice() else {
+            return None;
+        };
+        if !iterator.unpacked_targets.is_empty()
+            || iterator.filters.iter().any(|filter| {
+                !matches!(filter.kind, ExpressionKind::IterationVariable(binding)
+                    if position(binding) == position(iterator.target))
+            })
+            || !matches!(
+                self.identity(scope, &iterator.iterable, before, 0),
+                Value::TextLines
+            )
+        {
+            return None;
+        }
+        let [element] = elements.as_slice() else {
+            return None;
+        };
+        let ExpressionKind::Call {
+            function,
+            arguments,
+            keywords,
+        } = &element.kind
+        else {
+            return None;
+        };
+        if !arguments.is_empty() || !keywords.is_empty() {
+            return None;
+        }
+        let ExpressionKind::Member(receiver, method) = &function.kind else {
+            return None;
+        };
+        if method != "strip"
+            || !matches!(receiver.kind, ExpressionKind::IterationVariable(binding)
+                if position(binding) == position(iterator.target))
+        {
+            return None;
+        }
+        self.iteration_locals
+            .push((position(iterator.target), Value::UnknownText));
+        let value = self.identity(scope, element, before, 0);
+        self.iteration_locals.pop();
+        value.is_builtin_scalar().then(|| vec![value])
     }
 
     pub(super) fn scalar_callback_comprehension(
@@ -218,6 +341,229 @@ impl Graph<'_> {
         self.scalar_callback_comprehension(body, expression, *at, depth)
     }
 
+    fn generator_return(&self, owner: SymbolId) -> Option<(ScopeId, Location, &'a Expression)> {
+        let Binding::Definition(definition, scope) = self.symbols[owner].binding else {
+            return None;
+        };
+        if definition.kind != DefinitionKind::Function
+            || definition.is_generator
+            || !definition.parameters.is_empty()
+            || !definition.defaults.is_empty()
+            || !definition.decorators.is_empty()
+            || !definition.annotations.is_empty()
+        {
+            return None;
+        }
+        let (
+            Statement {
+                at,
+                kind: StatementKind::Return(Some(expression)),
+            },
+            prefix,
+        ) = body_without_docstring(definition).split_last()?
+        else {
+            return None;
+        };
+        let quiet_prefix = prefix.iter().all(|statement| match &statement.kind {
+            StatementKind::Assign {
+                names,
+                value: Some(value),
+                annotation: None,
+            } if names.len() == 1 => {
+                closures::inert_default(value)
+                    || matches!(&value.kind,
+                        ExpressionKind::Call { function, arguments, keywords }
+                            if arguments.is_empty() && keywords.is_empty()
+                                && matches!(&function.kind, ExpressionKind::Name(name)
+                                    if name == "object"
+                                        && self.local(scope, "object", statement.at).is_none()
+                                        && self.module_member_write("builtins", "object", (scope, statement.at)).is_none()))
+            }
+            _ => false,
+        });
+        (quiet_prefix
+            && matches!(
+                expression.kind,
+                ExpressionKind::Comprehension {
+                    form: ComprehensionForm::Generator,
+                    ..
+                }
+            ))
+        .then_some((scope, *at, expression))
+    }
+
+    fn bounded_consumed_generator(
+        &mut self,
+        scope: ScopeId,
+        expression: &Expression,
+        before: Location,
+    ) -> bool {
+        let ExpressionKind::Comprehension {
+            form: ComprehensionForm::Generator,
+            iterators,
+            elements,
+        } = &expression.kind
+        else {
+            return false;
+        };
+        let [iterator] = iterators.as_slice() else {
+            return false;
+        };
+        if !iterator.unpacked_targets.is_empty()
+            || !iterator.filters.is_empty()
+            || elements.len() != 1
+        {
+            return false;
+        }
+        match &iterator.iterable.kind {
+            ExpressionKind::Sequence { items, .. } => {
+                items.len() <= MAX_COMPREHENSION_STEPS
+                    && items.iter().all(|item| {
+                        matches!(
+                            item.kind,
+                            ExpressionKind::None
+                                | ExpressionKind::Bool(_)
+                                | ExpressionKind::Scalar(_)
+                                | ExpressionKind::Text(_)
+                        )
+                    })
+            }
+            ExpressionKind::Call {
+                function,
+                arguments,
+                keywords,
+            } if matches!(
+                arguments.as_slice(),
+                [Expression {
+                    kind: ExpressionKind::Scalar(Some(1)),
+                    ..
+                }]
+            ) && keywords.is_empty()
+                && matches!(self.call_target_identity(scope, function, before, 0),
+                    Value::Provider(provider) if provider == "builtins.range")
+                && self
+                    .module_member_write("builtins", "range", (scope, before))
+                    .is_none() =>
+            {
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn consumed_generator_call(
+        &mut self,
+        scope: ScopeId,
+        expression: &Expression,
+        before: Location,
+        expected: Option<SymbolId>,
+    ) -> Option<(SymbolId, ScopeId, Location, &'a Expression)> {
+        let ExpressionKind::Call {
+            function,
+            arguments,
+            keywords,
+        } = &expression.kind
+        else {
+            return None;
+        };
+        if !keywords.is_empty() || arguments.len() != 1 {
+            return None;
+        }
+        let Value::Provider(consumer) = self.call_target_identity(scope, function, before, 0)
+        else {
+            return None;
+        };
+        if !matches!(consumer.as_str(), "builtins.list" | "builtins.tuple")
+            || self
+                .module_member_write("builtins", consumer.rsplit('.').next()?, (scope, before))
+                .is_some()
+        {
+            return None;
+        }
+        let ExpressionKind::Call {
+            function: generator,
+            arguments: generator_arguments,
+            keywords: generator_keywords,
+        } = &arguments[0].kind
+        else {
+            return None;
+        };
+        if !generator_arguments.is_empty() || !generator_keywords.is_empty() {
+            return None;
+        }
+        let Value::Callable(invocation) = self.call_target_identity(scope, generator, before, 0)
+        else {
+            return None;
+        };
+        if !matches!(invocation.receiver, Receiver::Ordinary)
+            || expected.is_some_and(|owner| owner != invocation.target)
+        {
+            return None;
+        }
+        let (generator_scope, return_at, returned) = self.generator_return(invocation.target)?;
+        self.bounded_consumed_generator(generator_scope, returned, return_at)
+            .then_some((invocation.target, generator_scope, return_at, returned))
+    }
+
+    pub(super) fn generator_return_is_consumed(&mut self, owner: SymbolId) -> bool {
+        let Some((_, _, returned)) = self.generator_return(owner) else {
+            return false;
+        };
+        let file = self.scopes[self.symbols[owner].scope].file;
+        let body = self.scopes[file].body;
+        let calls: Vec<_> = body
+            .iter()
+            .filter_map(|statement| match &statement.kind {
+                StatementKind::Evaluate(expression) => Some((expression, statement.at)),
+                _ => None,
+            })
+            .collect();
+        calls.into_iter().any(|(expression, at)| {
+            self.consumed_generator_call(file, expression, at, Some(owner))
+                .is_some_and(|(_, _, _, candidate)| std::ptr::eq(candidate, returned))
+        })
+    }
+
+    pub(super) fn walk_bounded_generator_consumer(
+        &mut self,
+        scope: ScopeId,
+        expression: &Expression,
+        before: Location,
+    ) -> bool {
+        let Some((_, generator_scope, return_at, returned)) =
+            self.consumed_generator_call(scope, expression, before, None)
+        else {
+            return false;
+        };
+        let ExpressionKind::Call {
+            function,
+            arguments,
+            ..
+        } = &expression.kind
+        else {
+            unreachable!("a bounded generator consumer is a call expression");
+        };
+        self.walk_expression(scope, function, before, true);
+        self.walk(scope, &arguments[0], before);
+        let ExpressionKind::Comprehension {
+            iterators,
+            elements,
+            ..
+        } = &returned.kind
+        else {
+            unreachable!("a bounded generator return is a comprehension");
+        };
+        self.walk_comprehension(
+            generator_scope,
+            return_at,
+            returned.at,
+            ComprehensionForm::List,
+            iterators,
+            elements,
+        );
+        true
+    }
+
     pub(super) fn walk_comprehension(
         &mut self,
         scope: ScopeId,
@@ -325,7 +671,11 @@ impl Graph<'_> {
             self.report_unmodeled_deferred_value(evaluation.scope, iterable.at, &value);
         } else if !matches!(
             value,
-            Value::Sequence(_) | Value::Text(_) | Value::Range | Value::BuiltinIterable
+            Value::Sequence(_)
+                | Value::Text(_)
+                | Value::TextLines
+                | Value::Range
+                | Value::BuiltinIterable
         ) && (self.has_iteration_hooks || matches!(value, Value::Instance(_)))
         {
             self.scope_issue(
@@ -359,6 +709,7 @@ impl Graph<'_> {
                 .take(evaluation.remaining + 1)
                 .map(|item| Value::Text(item.to_string()))
                 .collect(),
+            Value::TextLines => vec![Value::UnknownText],
             _ => {
                 self.branch_depth += 1;
                 self.walk_comprehension_iteration(evaluation, iterator, rest, Value::Unknown);
@@ -398,6 +749,7 @@ impl Graph<'_> {
         }
         evaluation.remaining -= 1;
         let before_filters = self.branch_depth;
+        self.comprehension_depth += 1;
         self.iteration_locals
             .push((position(iterator.target), item));
         let mut reached = true;
@@ -427,6 +779,7 @@ impl Graph<'_> {
             self.walk_comprehension_iterators(evaluation, rest);
         }
         self.iteration_locals.pop();
+        self.comprehension_depth -= 1;
         self.branch_depth = before_filters;
     }
 
