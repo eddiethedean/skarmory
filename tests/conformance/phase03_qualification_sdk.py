@@ -230,6 +230,23 @@ def verify_class_binding_evidence(case, report):
             raise ValueError("The source-owned class creation hook did not execute")
 
 
+def verify_rebound_executor(target, options, scan):
+    source = (target / "app.py").read_bytes()
+    boundary = b"    def run(self):\n"
+    if source.count(boundary) != 1:
+        raise ValueError("The pinned executor method no longer has a unique control location")
+    with TemporaryDirectory(prefix="skarmory-rebound-executor-") as directory:
+        project = Path(directory)
+        (project / "app.py").write_bytes(source.replace(boundary, boundary + b"        self._executor = None\n"))
+        report = scan(project, options)
+        _exact_coverage(project, report, require_complete=False)
+        if report["coverage"]["status"] != "incomplete" or any(
+            row.get("declaration") == "future_callback_attachment" for row in report["definitions"].values()
+        ):
+            raise ValueError("A rebound executor supplied a native Future callback")
+        verify_cache_and_workers(project, options, report, scan)
+
+
 def _exact_coverage(target, report, *, require_complete=True):
     if target.is_dir():
         sources = sorted(path.relative_to(target).as_posix() for path in target.rglob("*.py") if path.is_file())
@@ -312,6 +329,8 @@ def qualification_report(case, path, options, report, scan=None):
     if case["source"] in {_CTYPES_SOURCE, _FUTURE_SOURCE, _TYPING_SOURCE}:
         verify_class_binding_evidence(case, report)
         verify_cache_and_workers(target, options, report, scan)
+        if key.endswith("::test_executor_member_submit_preserves_registered_callback"):
+            verify_rebound_executor(target, options, scan)
     if DISPATCH_PROOF in case.get("prerequisites", ()):
         verify_dispatch(case, target, options, report, scan)
     if key in TYPE_SDK_CASES:

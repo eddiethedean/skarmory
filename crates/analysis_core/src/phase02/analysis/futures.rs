@@ -21,6 +21,7 @@ pub(super) struct DefaultExecutor<'a> {
     consumer: ScopeId,
     consumer_receiver: SymbolId,
     member: &'a str,
+    submission: Location,
     stores: [Location; 2],
 }
 
@@ -144,6 +145,58 @@ impl<'a> Graph<'a> {
             return None;
         }
         let parameter = &consumer.parameters[0];
+        let [submission, callbacks @ ..] = body_without_docstring(consumer) else {
+            return None;
+        };
+        let StatementKind::Assign {
+            names,
+            value: Some(value),
+            ..
+        } = &submission.kind
+        else {
+            return None;
+        };
+        let [future_binding] = names.as_slice() else {
+            return None;
+        };
+        if !matches!(&value.kind, ExpressionKind::Call { function, .. }
+            if matches!(&function.kind, ExpressionKind::Member(executor, method)
+                if method == "submit" && matches!(&executor.kind, ExpressionKind::Member(receiver, field)
+                    if field == member && matches!(&receiver.kind, ExpressionKind::Name(name)
+                        if name == &parameter.text))))
+        {
+            return None;
+        }
+        let mut registrations = 0;
+        for statement in callbacks {
+            let StatementKind::Define(callback) = &statement.kind else {
+                return None;
+            };
+            if callback.kind != DefinitionKind::Function
+                || !callback.defaults.is_empty()
+                || !callback.annotations.is_empty()
+            {
+                return None;
+            }
+            match callback.decorators.as_slice() {
+                [] => {}
+                [
+                    Expression {
+                        kind: ExpressionKind::Member(receiver, method),
+                        ..
+                    },
+                ] if method == "add_done_callback"
+                    && matches!(&receiver.kind,
+                        ExpressionKind::Name(name) if name == &future_binding.text) =>
+                {
+                    registrations += 1;
+                }
+                _ => return None,
+            }
+        }
+        if registrations != 1 {
+            return None;
+        }
         Some(DefaultExecutor {
             default_parameter: *self.by_location.get(&(
                 initializer_scope,
@@ -158,6 +211,7 @@ impl<'a> Graph<'a> {
                 parameter.at.column,
             ))?,
             member,
+            submission: submission.at,
             stores: [external.at, default.at],
         })
     }
@@ -178,6 +232,7 @@ impl<'a> Graph<'a> {
         self.default_executor.as_ref().is_some_and(|plan| {
             plan.consumer == scope
                 && plan.member == member
+                && position(plan.submission) == position(at)
                 && matches!(&receiver.kind, ExpressionKind::Name(name)
                 if self.lexical(scope, name, at) == Some(plan.consumer_receiver))
         })
