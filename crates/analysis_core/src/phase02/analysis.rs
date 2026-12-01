@@ -14628,12 +14628,17 @@ impl<'a> Graph<'a> {
                     // module. Treat each resolvable binding as a possible
                     // API root so that it and its callees cannot be reported
                     // dead while retaining findings in unrelated modules.
-                    let names: Vec<_> = self.scopes[file]
-                        .names
-                        .keys()
-                        .filter(|name| **name != "__all__")
-                        .map(|name| (*name).to_owned())
-                        .collect();
+                    let names: Vec<_> = self
+                        .opaque_runtime_all_candidate_names(file, all)
+                        .map(|names| names.into_iter().collect())
+                        .unwrap_or_else(|| {
+                            self.scopes[file]
+                                .names
+                                .keys()
+                                .filter(|name| **name != "__all__")
+                                .map(|name| (*name).to_owned())
+                                .collect()
+                        });
                     for name in names {
                         if let Some(binding) = self.local(file, &name, END)
                             && matches!(

@@ -1862,6 +1862,54 @@ impl<'a> Graph<'a> {
         collect_runtime_all_names_in_order(&value, &mut names).then_some(names)
     }
 
+    pub(super) fn opaque_runtime_all_candidate_names(
+        &mut self,
+        file: ScopeId,
+        all: SymbolId,
+    ) -> Option<BTreeSet<String>> {
+        self.imported_runtime_all_candidate_names(file, all, &mut BTreeSet::new())
+    }
+
+    fn imported_runtime_all_candidate_names(
+        &mut self,
+        file: ScopeId,
+        all: SymbolId,
+        visited: &mut BTreeSet<ScopeId>,
+    ) -> Option<BTreeSet<String>> {
+        if !visited.insert(file) || self.exposed_export_lists.contains(&file) {
+            return None;
+        }
+        let Binding::Import(import) = self.symbols[all].binding else {
+            return None;
+        };
+        if import.local.text != "__all__"
+            || import.member.as_deref() != Some("__all__")
+            || import.wildcard_member
+        {
+            return None;
+        }
+        let import_at = self.symbols[all].name.at;
+        if self.scopes[file].body.iter().any(|statement| {
+            let is_current_import = matches!(
+                &statement.kind,
+                StatementKind::Import(candidate)
+                    if position(candidate.local.at) == position(import_at)
+                        && candidate.local.text == "__all__"
+            );
+            !is_current_import && statement_mentions_name(statement, "__all__")
+        }) {
+            return None;
+        }
+        let target_module = self.import_module(file, import)?;
+        let target_file = *self.modules.get(target_module.as_str())?;
+        let target_all = self.runtime_all_binding(target_file)?;
+        if self.runtime_all_storage_is_stable(target_file) {
+            self.runtime_all_names_from_binding(target_file, target_all, END)
+        } else {
+            self.imported_runtime_all_candidate_names(target_file, target_all, visited)
+        }
+    }
+
     fn runtime_all_names_from_binding(
         &mut self,
         file: ScopeId,
@@ -3459,6 +3507,48 @@ mod tests {
                     .any(|finding| finding.full_name == "other.independent_dead")
             );
         }
+    }
+
+    #[test]
+    fn opaque_imported_exports_keep_only_names_from_a_stable_local_list() {
+        let project = tempfile::tempdir().unwrap();
+        let report = analyze_public_api_fixture(
+            &project,
+            &[
+                ("lib/__init__.py", ""),
+                (
+                    "lib/impl.py",
+                    "from .exports import __all__\ndef visible():\n    return helper()\ndef helper():\n    return 1\nHIDDEN_URL = 'https://example.invalid/private'\n\"\"\"Documented but excluded.\"\"\"\n",
+                ),
+                ("lib/exports.py", "__all__ = ['visible']\n"),
+            ],
+        );
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| { issue.kind == "opaque_exports" && issue.path == "lib/impl.py" })
+        );
+        assert!(
+            report.issues.iter().any(|issue| {
+                issue.kind == "unresolved_export" && issue.path == "lib/exports.py"
+            })
+        );
+        assert!(
+            !report.findings.iter().any(|finding| {
+                matches!(
+                    finding.full_name.as_str(),
+                    "lib.impl.visible" | "lib.impl.helper"
+                )
+            }),
+            "a listed name and its callee must remain possible exports"
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| { finding.full_name == "lib.impl.HIDDEN_URL" })
+        );
     }
 
     #[test]
