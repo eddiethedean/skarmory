@@ -470,7 +470,7 @@ def qualification_report(case, path, options, report, scan=None, *, allow_incomp
         report["analysis_summary"]["grep_verify"]["enabled"] is not options["grep_verify"]
     ):
         raise ValueError("Native scan did not preserve the pinned grep setting")
-    if IMPORT_BINDING_CACHE_WORKER in case["prerequisites"] and scan is not None:
+    if IMPORT_BINDING_CACHE_WORKER in case.get("prerequisites", ()) and scan is not None:
         verify_cache_worker_replay()
 
     if key.startswith(REGISTRY_SDK_PREFIX):
@@ -543,7 +543,7 @@ def qualification_report(case, path, options, report, scan=None, *, allow_incomp
         report = {**report, "unused_imports": imports}
     if case["source"] == MODULE_LOADER_SOURCE:
         _verify_module_loader_ownership(key, report)
-        if IMPORT_BINDING_CACHE_WORKER in case["prerequisites"]:
+        if IMPORT_BINDING_CACHE_WORKER in case.get("prerequisites", ()):
             verify_cache_worker_replay()
     if key == PROJECT_VENV_REPORT_CASE:
         _verify_project_venv_report(target, report)
