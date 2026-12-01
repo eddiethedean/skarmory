@@ -53,6 +53,81 @@ struct ProjectEntryPipeline {
     files: Vec<ScopeId>,
 }
 
+fn module_initialization_can_fail(body: &[Statement]) -> bool {
+    body.iter().any(|statement| match &statement.kind {
+        StatementKind::Raise(_) => true,
+        StatementKind::If {
+            test,
+            body,
+            otherwise,
+        } => {
+            expression_may_raise_import_error(test)
+                || match static_bool(test) {
+                    Some(true) => module_initialization_can_fail(body),
+                    Some(false) => module_initialization_can_fail(otherwise),
+                    None => {
+                        module_initialization_can_fail(body)
+                            || module_initialization_can_fail(otherwise)
+                    }
+                }
+        }
+        StatementKind::TryImportError {
+            body,
+            handler,
+            otherwise,
+            ..
+        } => {
+            module_initialization_can_fail(body)
+                || module_initialization_can_fail(handler)
+                || module_initialization_can_fail(otherwise)
+        }
+        StatementKind::Define(definition) => {
+            definition
+                .decorators
+                .iter()
+                .chain(&definition.defaults)
+                .chain(&definition.annotations)
+                .chain(&definition.bases)
+                .chain(&definition.metaclass)
+                .any(expression_may_raise_import_error)
+                || definition.kind == DefinitionKind::Class
+                    && module_initialization_can_fail(&definition.body)
+        }
+        StatementKind::Assign {
+            value, annotation, ..
+        } => value
+            .iter()
+            .chain(annotation.iter())
+            .any(expression_may_raise_import_error),
+        StatementKind::AssignUnpack { value, .. }
+        | StatementKind::GuardedLazyUnpack { value, .. }
+        | StatementKind::DjangoSettingsGlobalCall(value)
+        | StatementKind::DiscardedComprehension(value)
+        | StatementKind::Evaluate(value)
+        | StatementKind::Assert(value)
+        | StatementKind::SetGlobalName { value, .. }
+        | StatementKind::SetClassGlobal { value, .. }
+        | StatementKind::SetNonlocalName { value, .. } => expression_may_raise_import_error(value),
+        StatementKind::AssignDjangoSettings { environment, value } => {
+            expression_may_raise_import_error(environment)
+                || expression_may_raise_import_error(value)
+        }
+        StatementKind::With { items, body } => {
+            items
+                .iter()
+                .any(|(value, _)| expression_may_raise_import_error(value))
+                || module_initialization_can_fail(body)
+        }
+        StatementKind::Import(_)
+        | StatementKind::ProviderWildcardImport(_)
+        | StatementKind::ProjectWildcardImport { .. }
+        | StatementKind::DeleteName(_)
+        | StatementKind::RegistryBreak
+        | StatementKind::RegistryContinue => false,
+        _ => true,
+    })
+}
+
 impl Graph<'_> {
     pub(super) fn walk_module_subclass_discovery(&mut self, scope: ScopeId) -> Option<()> {
         let owner = self.scopes[scope].owner?;
@@ -257,7 +332,8 @@ impl Graph<'_> {
             || !self
                 .class_discovery_writes(base_class.target, scope)
                 .is_empty()
-            || !matches!(&result_function.kind, ExpressionKind::Name(name) if name == "print")
+            || !matches!(self.probe_identity(scope, result_function, result.at),
+                Value::Provider(provider) if provider == "builtins.print")
             || !matches!(result_arguments.as_slice(), [Expression {
                     kind: ExpressionKind::Name(name), ..
                 }] if name == &target.text)
@@ -315,13 +391,43 @@ impl Graph<'_> {
             self.read.insert(*id);
         }
         for module_file in modules {
-            let declarations = self.scopes[module_file]
-                .names
-                .values()
-                .flatten()
-                .copied()
-                .filter(|&id| self.is_class(id))
-                .collect::<Vec<_>>();
+            if module_initialization_can_fail(self.scopes[module_file].body) {
+                return None;
+            }
+            let mut declarations = Vec::new();
+            for (name, bindings) in &self.scopes[module_file].names {
+                let Some(active) = bindings
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&id| !self.type_only_imports.contains(&id))
+                else {
+                    continue;
+                };
+                let candidates = if self.conditional_groups.contains_key(&active) {
+                    let possible = self.finite_conditional_bindings(active, END)?;
+                    if possible.has_unbound_path {
+                        // The module namespace may contain this class on a
+                        // successful initialization path, but this model does
+                        // not know which declarations are present together.
+                        return None;
+                    }
+                    possible.selected
+                } else {
+                    BTreeSet::from([active])
+                };
+                let active_at_end = self.local(module_file, name, END);
+                if active_at_end != Some(active) {
+                    return None;
+                }
+                declarations.extend(
+                    candidates
+                        .into_iter()
+                        .filter(|&id| self.is_class(id) && !self.dormant_classes.contains(&id)),
+                );
+            }
+            declarations.sort_unstable();
+            declarations.dedup();
             for class in declarations {
                 let class_scope = self.symbols[class].scope;
                 let class_at = self.symbols[class].name.at;

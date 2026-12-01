@@ -12,6 +12,7 @@ from xml.etree import ElementTree
 
 from phase03_fastapi import import_scope_report, verify_wheels
 from phase03_qualification_controls import EMPTY_SCOPE
+from phase03_qualification_benchmarks import manifest_case_failure
 from run_phase03_seed import (
     CHANGED_FILE_SCOPE,
     CORPUS_SOURCE,
@@ -118,6 +119,25 @@ class DiagnosticPortTests(unittest.TestCase):
         self.assertIn(f"{binding}::test_attribute_reads_that_may_reach_the_variable_keep_it", release)
         self.assertEqual(set(diagnostics), {diagnostic_case})
         self.assertFalse(release.keys() & diagnostics.keys())
+
+    def test_manifest_scan_failure_is_a_scoped_blocked_receipt_row(self):
+        fixture_hashes = {"transit.py": "a" * 64}
+        failure = manifest_case_failure(
+            "candidate",
+            ValueError("native benchmark scan requires complete coverage: incomplete"),
+            ["installed-sdk", "exact fixture tree"],
+            fixture_hashes,
+            {"status": "incomplete", "issues": [{"kind": "unresolved_call"}]},
+        )
+        self.assertEqual(failure["status"], "blocked")
+        self.assertEqual(failure["assertions"], [])
+        self.assertEqual(
+            failure["prerequisites"],
+            {"installed-sdk": "blocked", "exact fixture tree": "blocked"},
+        )
+        self.assertEqual(failure["fixture_sha256"], fixture_hashes)
+        self.assertEqual(failure["manifest_failure"]["stage"], "native-coverage")
+        self.assertEqual(failure["manifest_failure"]["coverage"]["status"], "incomplete")
 
 
     def test_candidate_proof_requires_a_registered_case_and_matching_prerequisite(self):

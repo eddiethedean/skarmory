@@ -342,6 +342,7 @@ def run_manifest_cases(args, cases, scan_candidate):
 
         frozen_analyze = module.analyze
         calls = 0
+        candidate_coverage = None
         registry = None
         dispatch = None
         parameter_contracts = None
@@ -359,6 +360,7 @@ def run_manifest_cases(args, cases, scan_candidate):
         def analyze(path, **options):
             nonlocal calls, registry, dispatch, parameter_contracts, class_protocol
             nonlocal cache_workers_verified, original_native, scan_options
+            nonlocal candidate_coverage
             calls += 1
             if _fixture_files(Path(path)) != expected_files:
                 raise ValueError("staged benchmark files differ from the pinned fixture tree")
@@ -366,6 +368,7 @@ def run_manifest_cases(args, cases, scan_candidate):
             if args.mode == "candidate":
                 raw = scan_candidate(args.sdk_python, path, native_options)
                 report = json.loads(raw)
+                candidate_coverage = report.get("coverage")
                 if replacement:
                     _verify_native_scope(report, paths, native_options)
                     original_native = report if case_id == unnamed_receiver.BENCHMARK else summarize(report)
@@ -409,8 +412,18 @@ def run_manifest_cases(args, cases, scan_candidate):
             return raw
 
         extra = {} if corpus else {"scanner": "skylos", "strict_labels": False}
-        with patch.object(module, "analyze", analyze):
-            summary = module.run_manifest(manifest, selected_cases={name}, **extra)
+        try:
+            with patch.object(module, "analyze", analyze):
+                summary = module.run_manifest(manifest, selected_cases={name}, **extra)
+        except Exception as error:
+            results[case_id] = manifest_case_failure(
+                args.mode,
+                error,
+                case["prerequisites"],
+                fixture_hashes,
+                candidate_coverage,
+            )
+            continue
         outcome, = summary["cases"]
         if calls != 1 or outcome["id"] != name or summary.get("skipped_cases"):
             raise ValueError(f"{case_id}: pinned scorer did not run exactly once")
@@ -492,6 +505,23 @@ def run_manifest_cases(args, cases, scan_candidate):
         if registry is not None:
             results[case_id]["registry_proof"] = registry
     return results
+
+
+def manifest_case_failure(mode, error, prerequisites, fixture_hashes, coverage=None):
+    """Keep a rejected manifest case local to its receipt row."""
+    incomplete = mode == "candidate" and isinstance(coverage, dict) and coverage.get("status") == "incomplete"
+    return {
+        "status": "blocked" if incomplete else "error",
+        "assertions": [],
+        "prerequisites": {name: "blocked" for name in prerequisites},
+        "fixture_sha256": fixture_hashes,
+        "manifest_failure": {
+            "mode": mode,
+            "stage": "native-coverage" if incomplete else "case-runner",
+            "message": str(error),
+            "coverage": coverage,
+        },
+    }
 
 
 def verify_parameter_contracts(report):

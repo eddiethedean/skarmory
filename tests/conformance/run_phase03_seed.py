@@ -1520,6 +1520,10 @@ def write_receipt(args):
                 "prerequisites", dict.fromkeys(case["prerequisites"], "blocked")
             ),
         }
+        if "manifest_failure" in reference:
+            result["reference_failure"] = reference["manifest_failure"]
+        if "manifest_failure" in candidate:
+            result["candidate_failure"] = candidate["manifest_failure"]
         if "completed_combined_assertion" in reference:
             result["reference_completed_combined_assertion"] = reference["completed_combined_assertion"]
         if args.diagnostics:
