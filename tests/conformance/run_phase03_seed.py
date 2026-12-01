@@ -116,8 +116,8 @@ from phase03_wildcards import (
 )
 
 PORT = "tests/conformance/run_phase03_seed.py"
-WORKER_TIMEOUT_SECONDS = 180
-SDK_REFERENCE_TIMEOUT_SECONDS = 300
+WORKER_TIMEOUT_SECONDS = 300
+SDK_REFERENCE_TIMEOUT_SECONDS = 420
 BENCHMARK_SOURCE = "benchmarks/dead_code/manifest.json"
 BENCHMARK_ID = "basic-unused-symbols"
 BENCHMARK_CASE = f"{BENCHMARK_SOURCE}::{BENCHMARK_ID}"

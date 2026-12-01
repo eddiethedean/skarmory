@@ -23,6 +23,8 @@ from run_phase03_seed import (
     METHOD_CACHE_CASE,
     PORT,
     ROOT,
+    SDK_REFERENCE_TIMEOUT_SECONDS,
+    WORKER_TIMEOUT_SECONDS,
     AssertionTrace,
     FactCacheReplay,
     benchmark_assertions,
@@ -538,7 +540,10 @@ class CorpusReceiptTests(unittest.TestCase):
 
                 def run_worker(command, *, timeout, **_kwargs):
                     reference = command[-3] == "reference"
-                    self.assertEqual(timeout, 300 if reference else 180)
+                    self.assertEqual(
+                        timeout,
+                        SDK_REFERENCE_TIMEOUT_SECONDS if reference else WORKER_TIMEOUT_SECONDS,
+                    )
                     if reference and reference_times_out:
                         raise subprocess.TimeoutExpired(command, timeout)
                     result = {"status": "passed", "assertions": assertions, "prerequisites": {}}
@@ -570,7 +575,8 @@ class CorpusReceiptTests(unittest.TestCase):
                 if reference_times_out:
                     self.assertEqual(result["reference_status"], "error")
                     self.assertTrue(any(
-                        error.startswith("reference:") and "timed out after 300" in error
+                        error.startswith("reference:")
+                        and f"timed out after {SDK_REFERENCE_TIMEOUT_SECONDS}" in error
                         for error in receipt["runner_errors"]
                     ))
 
