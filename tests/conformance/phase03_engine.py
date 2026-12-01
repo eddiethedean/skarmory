@@ -146,6 +146,96 @@ EXTERNAL_CASES = {
         [f"{EXTERNAL_CLASS_SOURCE}:25"],
     ),
 }
+MODULE_LOADER_SOURCE = "test/test_module_loader_proofs.py"
+MODULE_LOADER_PREREQUISITE = (
+    "Generated loader and plugin projects or original inline Python AST, preserving loader ordering, "
+    "implementation binding and retained target controls."
+)
+MODULE_LOADER_PREREQUISITES = [MODULE_LOADER_PREREQUISITE, "native-file-loader-discovery-controls"]
+MODULE_LOADER_TEST = "phase02::analysis::tests::pinned_module_loader_analysis"
+MODULE_LOADER_CASES = {
+    f"{MODULE_LOADER_SOURCE}::test_actual_file_loader_joins_path_spec_and_module": [
+        f"{MODULE_LOADER_SOURCE}:41"
+    ],
+    f"{MODULE_LOADER_SOURCE}::test_early_conditional_return_is_not_unconditional_execution": [
+        f"{MODULE_LOADER_SOURCE}:83"
+    ],
+    **{
+        f"{MODULE_LOADER_SOURCE}::test_escaped_or_replaced_spec_is_not_a_contract[{mutation}]": [
+            f"{MODULE_LOADER_SOURCE}:58"
+        ]
+        for mutation in (
+            "opaque(module=module)",
+            'opaque(payload={"spec": spec})',
+            "opaque(spec=spec)",
+            "spec.loader = external_loader",
+        )
+    },
+    f"{MODULE_LOADER_SOURCE}::test_execution_uses_the_module_created_from_that_spec": [
+        f"{MODULE_LOADER_SOURCE}:68"
+    ],
+    f"{MODULE_LOADER_SOURCE}::test_first_return_controls_the_returned_module_proof": [
+        f"{MODULE_LOADER_SOURCE}:76"
+    ],
+    f"{MODULE_LOADER_SOURCE}::test_metadata_without_execution_is_not_a_load": [
+        f"{MODULE_LOADER_SOURCE}:62"
+    ],
+    f"{MODULE_LOADER_SOURCE}::test_missing_required_argument_is_not_a_source_invocation": [
+        f"{MODULE_LOADER_SOURCE}:96", f"{MODULE_LOADER_SOURCE}:97"
+    ],
+    f"{MODULE_LOADER_SOURCE}::test_parameter_shadowing_a_closure_variable_is_not_a_bound_receiver": [
+        f"{MODULE_LOADER_SOURCE}:108"
+    ],
+    f"{MODULE_LOADER_SOURCE}::test_provider_escape_before_execution_invalidates_contract": [
+        f"{MODULE_LOADER_SOURCE}:90"
+    ],
+    f"{MODULE_LOADER_SOURCE}::test_targeted_loader_query_is_not_starved_by_previous_startup_work": [
+        f"{MODULE_LOADER_SOURCE}:151"
+    ],
+}
+PROJECT_VENV_SOURCE = "test/test_project_venv_sources.py"
+PROJECT_VENV_REQUIREMENT = (
+    "Create exact fake local site-packages trees and stale/host sibling controls. "
+    "prove a directory symlink in the symlink case. Layout parameters use synthetic paths on the same OS."
+)
+PROJECT_VENV_CASES = {
+    f"{PROJECT_VENV_SOURCE}::test_arbitrary_site_packages_under_environment_name_stays_vendored":
+        [f"{PROJECT_VENV_SOURCE}:159"],
+    f"{PROJECT_VENV_SOURCE}::test_empty_preferred_environment_falls_back_to_installed_environment":
+        [f"{PROJECT_VENV_SOURCE}:63"],
+    f"{PROJECT_VENV_SOURCE}::test_environment_sites_have_stable_order":
+        [f"{PROJECT_VENV_SOURCE}:74"],
+    f"{PROJECT_VENV_SOURCE}::test_project_environment_is_authoritative_over_scanner_and_stale_environments":
+        [f"{PROJECT_VENV_SOURCE}:{line}" for line in (110, 111, 112, 113, 114, 115, 118)],
+    **{
+        f"{PROJECT_VENV_SOURCE}::test_project_environment_priority_uses_only_one_environment"
+        f"[environments{index}-{environment}]": [
+            f"{PROJECT_VENV_SOURCE}:43",
+            *([f"{PROJECT_VENV_SOURCE}:46"] if index < 3 else []),
+        ]
+        for index, environment in enumerate((".venv", "venv", "env", ".env"))
+    },
+    **{
+        f"{PROJECT_VENV_SOURCE}::test_project_environment_supports_posix_and_windows_layouts[{layout}]":
+            [f"{PROJECT_VENV_SOURCE}:56"]
+        for layout in ("Lib/site-packages", "lib/python3.11/site-packages", "lib/site-packages")
+    },
+    f"{PROJECT_VENV_SOURCE}::test_project_environment_symlink_keeps_dependency_sources": [
+        f"{PROJECT_VENV_SOURCE}:148", f"{PROJECT_VENV_SOURCE}:149",
+    ],
+    f"{PROJECT_VENV_SOURCE}::test_project_root_environment_precedes_nested_module_environment":
+        [f"{PROJECT_VENV_SOURCE}:128", f"{PROJECT_VENV_SOURCE}:129"],
+}
+PROJECT_VENV_SYMLINK = f"{PROJECT_VENV_SOURCE}::test_project_environment_symlink_keeps_dependency_sources"
+PROJECT_VENV_AUTHORITY = (
+    f"{PROJECT_VENV_SOURCE}::test_project_environment_is_authoritative_over_scanner_and_stale_environments"
+)
+PROJECT_VENV_NESTED = f"{PROJECT_VENV_SOURCE}::test_project_root_environment_precedes_nested_module_environment"
+for _key, _assertions in PROJECT_VENV_CASES.items():
+    _prerequisites = [PROJECT_VENV_REQUIREMENT, "native-project-venv-source-selection"]
+    if _key == PROJECT_VENV_SYMLINK:
+        _prerequisites.insert(0, f"{PROJECT_VENV_SOURCE}:139")
+    EXTERNAL_CASES[_key] = (PROJECT_VENV_SOURCE, _assertions, _prerequisites)
 LAZY_SOURCE = "test/test_dead_code_proof_regressions.py"
 LAZY_GUARD_FUNCTION = "test_lazy_guard_proof_returns_the_actual_target"
 LAZY_SHADOW_FUNCTION = "test_local_importlib_provider_does_not_prove_lazy_export"
@@ -207,7 +297,7 @@ WILDCARD_FACTORY_CASES = {
 TRACED_ENGINE_CASES = {
     *INCLUDE_CASES, *TRUTH_CASES, *EXTERNAL_CASES, *LAZY_CASES, *DEPRECATION_CASES,
     BUDGET_CASE, CLICK_CASE, ENTRYPOINT_CASE, WILDCARD_INDEX_CASE, *WILDCARD_FACTORY_CASES,
-    *REGISTRY_CASES, *TYPE_ENGINE_CASES, *DISPATCH_ENGINE_CASES,
+    *REGISTRY_CASES, *TYPE_ENGINE_CASES, *DISPATCH_ENGINE_CASES, *MODULE_LOADER_CASES,
 }
 ENGINE_CASES = {CASE, IMPORT_ROOT_CASE, *TRACED_ENGINE_CASES, *EXCEPTION_CONTROLS}
 ROOT = Path(__file__).resolve().parents[2]
@@ -513,7 +603,7 @@ def replay_external_classes(key, source, fixture, argv, env, trace):
         return report
 
     def search_dirs(projects):
-        if len(projects) != 1:
+        if len(projects) != 1 and key != PROJECT_VENV_NESTED:
             raise ValueError("the original case must select exactly one project")
         return [Path(root) for root in build(projects[0], sys.path, [])["roots"]]
 
@@ -522,6 +612,13 @@ def replay_external_classes(key, source, fixture, argv, env, trace):
             targets = ["fakelib.HTMLRenderer"]
             if key == EXTERNAL_INDEX:
                 targets.extend(["aliased.Renderer", "cyclic.Loop", "not_installed.Thing"])
+            elif key == PROJECT_VENV_SYMLINK:
+                targets = ["symlink_contract.Hooks"]
+            elif key == PROJECT_VENV_AUTHORITY:
+                targets = [
+                    "skylos_venv_contract_lib.hooks.Hooks",
+                    "skylos_venv_contract_lib.missing.Missing",
+                ]
             self.classes = build(None, paths, targets)["classes"]
 
         def defining_class(self, target, member):
@@ -531,6 +628,7 @@ def replay_external_classes(key, source, fixture, argv, env, trace):
             return self.classes[target]
 
     _, function = key.split("::", 1)
+    function = function.split("[", 1)[0]
     original = source[function]
     previous_trace = sys.gettrace()
     failure = None
@@ -540,21 +638,210 @@ def replay_external_classes(key, source, fixture, argv, env, trace):
                 "default_search_dirs": search_dirs, "ExternalClassIndex": Index,
             }):
                 sys.settrace(trace)
-                if key == EXTERNAL_INSIDE:
-                    original(fixture, monkeypatch)
-                else:
-                    original(fixture)
+                values = {
+                    "tmp_path": fixture,
+                    "monkeypatch": monkeypatch,
+                    **_pytest_case_arguments(source, function, key),
+                }
+                parameters = original.__code__.co_varnames[:original.__code__.co_argcount]
+                original(*(values[name] for name in parameters))
     except (AssertionError, ValueError, OSError) as error:
         failure = str(error)
     finally:
         sys.settrace(previous_trace)
     if not reports:
         raise ValueError("the original dependency fixture did not use native metadata")
-    if not failure and len(reports) != (3 if key == EXTERNAL_INSIDE else 1):
+    expected_uses = 3 if key == EXTERNAL_INSIDE else (
+        2 if key in {PROJECT_VENV_SYMLINK, PROJECT_VENV_AUTHORITY} else 1
+    )
+    if not failure and len(reports) != expected_uses:
         raise ValueError("the original dependency fixture must use the expected native metadata operations")
     outcome, fixtures, _report = reports[-1]
     return outcome, fixtures, {
         "metadata": [report for _, _, report in reports], "assertion_error": failure,
+    }
+
+
+def _pytest_case_arguments(source, function_name, case_id):
+    suffix = case_id.partition("[")[2].removesuffix("]")
+    if not suffix:
+        return {}
+    tree = ast.parse(Path(source["__file__"]).read_bytes())
+    function = next(
+        node for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == function_name
+    )
+    for decorator in function.decorator_list:
+        if not isinstance(decorator, ast.Call) or ast.unparse(decorator.func) != "pytest.mark.parametrize":
+            continue
+        names = ast.literal_eval(decorator.args[0])
+        names = (names,) if isinstance(names, str) else tuple(names)
+        choices = ast.literal_eval(decorator.args[1])
+        if names == ("environments", "chosen"):
+            match = re.fullmatch(r"environments(\d+)-(.+)", suffix)
+            if match is None:
+                raise ValueError(f"cannot select the pinned project environment parameter: {case_id}")
+            row = choices[int(match.group(1))]
+            if row[1] != match.group(2):
+                raise ValueError(f"project environment parameter ID changed: {case_id}")
+            return dict(zip(names, row, strict=True))
+        if len(names) == 1:
+            for choice in choices:
+                if choice == suffix:
+                    return {names[0]: choice}
+        raise ValueError(f"cannot bind the pinned parameter values for {case_id}")
+    raise ValueError(f"parameterized candidate has no matching pinned parameters: {case_id}")
+
+
+def replay_module_loader(key, source, fixture, argv, env, trace):
+    """Run the pinned loader assertions against observations from the Rust graph."""
+    import pytest
+
+    stages = []
+
+    def run_native(files):
+        stage_root = fixture / f"module-loader-{len(stages)}"
+        stage_root.mkdir()
+        hashes = {}
+        for relative, text in files.items():
+            path = stage_root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            content = text.encode("utf-8")
+            path.write_bytes(content)
+            hashes[relative] = hashlib.sha256(content).hexdigest()
+        report_path = fixture / f"module-loader-{len(stages)}.json"
+        outcome = subprocess.run(
+            argv,
+            env={
+                **env,
+                "SKARMORY_PHASE03_MODULE_LOADER_FIXTURE": str(stage_root),
+                "SKARMORY_PHASE03_MODULE_LOADER_REPORT": str(report_path),
+            },
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        if not passed_exact_test(outcome, MODULE_LOADER_TEST):
+            stages.append((outcome, hashes, None))
+            raise ValueError("the named native module loader test failed")
+        observation = json.loads(report_path.read_text(encoding="utf-8"))
+        stages.append((outcome, hashes, observation))
+        return observation
+
+    def contract(source_text):
+        files = {
+            "loader.py": source_text,
+            "app.py": (
+                "from pathlib import Path\n"
+                "from loader import load\n"
+                "load(Path(__file__).parent / 'plugins' / 'active.py')\n"
+            ),
+            "plugins/active.py": "class Active:\n    pass\n",
+        }
+        observation = run_native(files)
+        matches = [
+            row for row in observation["module_loader_contracts"]
+            if row[0] == "loader.load"
+        ]
+        if not matches:
+            return None
+        if len(matches) != 1:
+            raise ValueError("the native graph must report one strict loader contract")
+        return "path", matches[0][2]
+
+    def supplied_arguments(function, args, kwargs):
+        function_source = ast.unparse(function.node) + "\n"
+        rendered = [ast.unparse(ast.Constant(value)) for value in args]
+        rendered.extend(f"{name}={ast.unparse(ast.Constant(value))}" for name, value in kwargs.items())
+        files = {
+            "loader.py": function_source,
+            "app.py": "from loader import load\nload(" + ", ".join(rendered) + ")\n",
+        }
+        observation = run_native(files)
+        matches = [
+            row for row in observation["direct_argument_audit"]
+            if row[0] == "loader.load"
+        ]
+        if len(matches) != 1:
+            raise ValueError("the native graph must audit one direct loader call")
+        _, bound, values = matches[0]
+        if not bound:
+            return None
+        result = {}
+        for name, description in values.items():
+            if description.startswith("text:"):
+                result[name] = description.removeprefix("text:")
+            elif description.startswith("path:"):
+                result[name] = Path(description.removeprefix("path:"))
+            else:
+                raise ValueError(f"unsupported pinned loader argument value: {description!r}")
+        return result
+
+    class NativeModuleExecutionProof:
+        def __init__(self, report):
+            self.report = report
+            self.index = SimpleNamespace(total_steps=0, contexts=lambda: iter(()))
+            self.loaded = set()
+
+        def collect(self, keys):
+            if keys != {"app.discover"} or self.index.total_steps <= 1_000_000:
+                raise ValueError("the pinned targeted loader query must retain its exhausted startup budget")
+            if tuple(self.index.contexts()):
+                raise ValueError("the pinned targeted loader query must not replay startup contexts")
+            root = Path(self.report.project_root).resolve()
+            files = {}
+            for module_path, module in self.report.index.modules.items():
+                path = Path(module_path).resolve()
+                relative = path.relative_to(root).as_posix()
+                files[relative] = ast.unparse(module.tree) + "\n"
+            app = files.get("app.py")
+            if app is None or "def discover" not in app:
+                raise ValueError("the pinned targeted loader fixture must retain app.discover")
+            files["app.py"] = app + "\ndiscover()\n"
+            native_root = fixture / f"module-loader-{len(stages)}"
+            observation = run_native(files)
+            public = observation
+            if public["coverage"]["status"] != "complete":
+                raise ValueError("the targeted loader scan must report complete coverage")
+            if public["selected_paths"] != ["app.py", "loader.py", "plugins/active.py"]:
+                raise ValueError("the targeted loader scan changed its selected source scope")
+            targets = {
+                (caller, path)
+                for caller, path in public.get("module_loader_targets", ())
+            }
+            if targets != {("app.discover", "plugins/active.py")}:
+                raise ValueError(f"the targeted loader query selected unexpected files: {targets}")
+            self.loaded = {
+                (root / path).resolve()
+                for caller, path in targets if caller == "app.discover"
+            }
+
+    function_name = key.split("::", 1)[1].split("[", 1)[0]
+    original = source[function_name]
+    previous_trace = sys.gettrace()
+    failure = None
+    try:
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            with patch.dict(original.__globals__, {
+                "_contract": contract,
+                "_supplied_arguments": supplied_arguments,
+                "ModuleExecutionProof": NativeModuleExecutionProof,
+            }):
+                sys.settrace(trace)
+                values = _pytest_case_arguments(source, function_name, key)
+                parameters = original.__code__.co_varnames[:original.__code__.co_argcount]
+                if function_name == "test_targeted_loader_query_is_not_starved_by_previous_startup_work":
+                    values.update(tmp_path=fixture, monkeypatch=monkeypatch)
+                original(*(values[name] for name in parameters))
+    except (AssertionError, ValueError, OSError) as error:
+        failure = str(error)
+    finally:
+        sys.settrace(previous_trace)
+    if not stages:
+        raise ValueError(f"the pinned module loader assertion did not call the native graph: {failure}")
+    outcome, hashes, observation = stages[-1]
+    return outcome, hashes, {
+        "module_loader": observation,
+        "native_replays": len(stages),
+        "assertion_error": failure,
     }
 
 
@@ -1055,6 +1342,11 @@ def engine_case(args, key, case, env, trace=None):
     elif key in EXTERNAL_CASES:
         source_file, assertions, prerequisites = EXTERNAL_CASES[key]
         test = EXTERNAL_TEST
+    elif key in MODULE_LOADER_CASES:
+        source_file, assertions, prerequisites, test = (
+            MODULE_LOADER_SOURCE, MODULE_LOADER_CASES[key], MODULE_LOADER_PREREQUISITES,
+            MODULE_LOADER_TEST,
+        )
     elif key in LAZY_CASES:
         _, _, line, prerequisites = LAZY_CASES[key]
         source_file, assertions, test = LAZY_SOURCE, [f"{LAZY_SOURCE}:{line}"], LAZY_TEST
@@ -1115,7 +1407,9 @@ def engine_case(args, key, case, env, trace=None):
     with TemporaryDirectory(prefix="skarmory-pinned-engine-") as workspace:
         fixture = Path(workspace).resolve()
         details = {}
-        if key in INCLUDE_CASES:
+        if key in MODULE_LOADER_CASES:
+            outcome, fixtures, details = replay_module_loader(key, source, fixture, argv, env, trace)
+        elif key in INCLUDE_CASES:
             outcome, fixtures, details = replay_include_graph(key, source, fixture, argv, env, trace)
         elif key in TRUTH_CASES:
             outcome, fixtures, details = replay_truth_chain(key, source, fixture, argv, env, trace)

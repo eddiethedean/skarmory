@@ -57,8 +57,7 @@ impl Graph<'_> {
         };
         let file = self.scopes[scope].file;
         let source = &self.files[file];
-        if scope != file
-            || !keywords.is_empty()
+        if !keywords.is_empty()
             || !matches!(&argument.kind, ExpressionKind::Name(name) if name == "__file__")
             || self.local(scope, "__file__", before).is_some()
             || self.scopes[scope].open_wildcard

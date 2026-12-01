@@ -2411,6 +2411,9 @@ fn expression_mentions_all(expression: &Expression) -> bool {
 pub(super) fn expression_mentions_name(expression: &Expression, wanted: &str) -> bool {
     match &expression.kind {
         ExpressionKind::Name(name) => name == wanted,
+        ExpressionKind::NamedAssignment { name, value } => {
+            name.text == wanted || expression_mentions_name(value, wanted)
+        }
         ExpressionKind::Member(value, _) => expression_mentions_name(value, wanted),
         ExpressionKind::Call {
             function,
@@ -2768,6 +2771,12 @@ pub(super) fn statement_mentions_name(statement: &Statement, wanted: &str) -> bo
             body,
             otherwise,
         } => mentions(test) || suite_mentions(body) || suite_mentions(otherwise),
+        StatementKind::TryImportError {
+            body,
+            handler,
+            otherwise,
+            ..
+        } => suite_mentions(body) || suite_mentions(handler) || suite_mentions(otherwise),
         StatementKind::With { items, body } => {
             items.iter().any(|(item, target)| {
                 mentions(item) || target.as_ref().is_some_and(|n| n.text == wanted)

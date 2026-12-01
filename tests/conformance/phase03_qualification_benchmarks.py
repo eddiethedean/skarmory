@@ -29,6 +29,7 @@ PROTOCOL_FIELD_CASES = frozenset(
 )
 BASE_PROTOCOL_CORPUS = f"{CORPUS_SOURCE}::python-base-class-protocol-members"
 CLASS_PROTOCOL_PROOF = "native-class-protocol-evidence-and-cache"
+IMPORT_BINDING_CACHE_WORKER = "installed-sdk-import-binding-cache-worker-equivalence"
 FINITE_REGISTRY_PROOF = "native-finite-registry-targets-and-cache"
 FINITE_REGISTRY_CASES = {
     f"{BENCHMARK_SOURCE}::decorator-factory-registry": {
@@ -41,7 +42,10 @@ FINITE_REGISTRY_CASES = {
 }
 CORPUS_CASES = frozenset(
     f"{CORPUS_SOURCE}::{name}"
-    for name in ("python-public-api-exports", "python-pyproject-entrypoint", "python-type-checking-imports", "python-dotted-path-registry")
+    for name in (
+        "python-public-api-exports", "python-pyproject-entrypoint", "python-type-checking-imports",
+        "python-dotted-path-registry", "python-local-import-binding",
+    )
 ) | {BASE_PROTOCOL_CORPUS}
 DISPATCH_BENCHMARKS = {
     "finite-globals-dispatch": {("app.scale_a", "app.transform")},
@@ -68,7 +72,7 @@ BENCHMARK_CASES = frozenset(
     for name in ("annotation-metadata-import-scope", "celery-task-entrypoints", "fastapi-route-used",
                  "package-entrypoints", "dynamic-registry-used", "local-registration-decorator-entrypoints", "decorator-factory-registry",
                  *_DEFAULT_CONFIDENCE_CASES, "string-named-backend-dispatch",
-                 "explicit-same-name-reexports")
+                 "explicit-same-name-reexports", "importlib-plugin-loading")
 )
 MANIFEST_CASES = CORPUS_CASES | BENCHMARK_CASES | TYPE_REGISTRY_CASES | MIXED_REGISTRY_CASES | PROTOCOL_FIELD_CASES
 
@@ -342,6 +346,7 @@ def run_manifest_cases(args, cases, scan_candidate):
         dispatch = None
         parameter_contracts = None
         class_protocol = None
+        cache_workers_verified = False
         original_native = None
         scan_options = None
         replacement = (case_id in MIXED_REGISTRY_CASES or case_id == unnamed_receiver.BENCHMARK) and "reviewed_replacement" in case
@@ -352,7 +357,8 @@ def run_manifest_cases(args, cases, scan_candidate):
             return mixed_registry.unscored_original(case_id, outcome)
 
         def analyze(path, **options):
-            nonlocal calls, registry, dispatch, parameter_contracts, class_protocol, original_native, scan_options
+            nonlocal calls, registry, dispatch, parameter_contracts, class_protocol
+            nonlocal cache_workers_verified, original_native, scan_options
             calls += 1
             if _fixture_files(Path(path)) != expected_files:
                 raise ValueError("staged benchmark files differ from the pinned fixture tree")
@@ -391,6 +397,11 @@ def run_manifest_cases(args, cases, scan_candidate):
                     verify_cache_and_workers(path, native_options, report, lambda project, settings: json.loads(
                         scan_candidate(args.sdk_python, project, settings)
                     ))
+                if IMPORT_BINDING_CACHE_WORKER in case["prerequisites"]:
+                    verify_cache_and_workers(path, native_options, report, lambda project, settings: json.loads(
+                        scan_candidate(args.sdk_python, project, settings)
+                    ))
+                    cache_workers_verified = True
                 return raw
             raw = frozen_analyze(path, **options)
             if json.loads(raw)["analysis_summary"]["total_files"] != len(paths):
@@ -428,6 +439,7 @@ def run_manifest_cases(args, cases, scan_candidate):
             DISPATCH_PROOF: dispatch is not None,
             PARAMETER_PROOF: parameter_contracts is not None,
             CLASS_PROTOCOL_PROOF: class_protocol is not None,
+            IMPORT_BINDING_CACHE_WORKER: cache_workers_verified,
             "present and absent corpus categories, exact location ranges for object labels": corpus and passed,
             "simple kind/file/symbol match, strict_labels=false, original max_seconds when specified": (
                 not corpus and (passed or replacement and unscored_original(outcome))

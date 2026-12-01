@@ -32,6 +32,30 @@ _PROPERTY_SOURCE = "test/test_python_property_factory_kinds.py"
 _CTYPES_SOURCE = "test/test_nested_ctypes_layout.py"
 _FUTURE_SOURCE = "test/test_future_callback_decorators.py"
 _TYPING_SOURCE = "test/test_typing_protocol_binding_identity.py"
+MODULE_LOADER_SOURCE = "test/test_module_loader_proofs.py"
+MODULE_LOADER_CASE_PREFIX = f"{MODULE_LOADER_SOURCE}::"
+MODULE_LOADER_PROGRESS_PREFIX = (
+    f"{MODULE_LOADER_SOURCE}::test_progress_iterator_preserves_only_the_real_provider["
+)
+MODULE_LOADER_TARGET_OWNERSHIP = "installed-sdk-loader-target-ownership"
+IMPORT_BINDING_CACHE_WORKER = "installed-sdk-import-binding-cache-worker-equivalence"
+PROJECT_VENV_REPORT_SOURCE = "test/test_project_venv_sources.py"
+PROJECT_VENV_REPORT_CASE = (
+    f"{PROJECT_VENV_REPORT_SOURCE}::test_virtualenv_selection_preserves_hooks_and_reports_stale_members"
+)
+PROJECT_VENV_REPORT_PROOF = "installed-sdk-project-venv-report"
+BRANCH_IMPORT_FIXTURE = (
+    "Generated pkg provider and consumer project. confidence 0. original grep options and no-analysis-errors control."
+)
+TYPE_CHECKING_IMPORT_FIXTURE = (
+    "Generated Python files, including separate providers where specified. original grep toggle and cache disabled."
+)
+MODULE_LOADER_FIXTURE_PREREQUISITE = (
+    "Generated loader and plugin projects or original inline Python AST, preserving loader ordering, implementation binding and retained target controls."
+)
+PROJECT_VENV_FIXTURE_PREREQUISITE = (
+    "Create exact fake local site-packages trees and stale/host sibling controls. prove a directory symlink in the symlink case. Layout parameters use synthetic paths on the same OS."
+)
 _IGNORE_CASE = (
     "test/test_analyzer.py::TestIgnorePragmas::"
     "test_config_ignore_turns_off_exactly_the_named_rule[SKY-UC001-unreachable]"
@@ -272,8 +296,10 @@ def verify_ctypes_conversion_boundary(target, options, scan):
         verify_cache_and_workers(project, options, report, scan)
 
 
-def _exact_coverage(target, report, *, require_complete=True):
-    if target.is_dir():
+def _exact_coverage(target, report, *, require_complete=True, expected_sources=None):
+    if expected_sources is not None:
+        sources = sorted(expected_sources)
+    elif target.is_dir():
         sources = sorted(path.relative_to(target).as_posix() for path in target.rglob("*.py") if path.is_file())
     elif target.is_file() and target.suffix == ".py":
         sources = [target.name]
@@ -333,31 +359,132 @@ def _verify_rule_scope(target, options, report, scan):
             raise ValueError("The pinned SKY-UC001 ignore changed unrelated dead-code findings")
 
 
+def _module_loader_expected_active_live(key):
+    if key.startswith(f"{MODULE_LOADER_SOURCE}::test_imported_source_loader_reaches_only_its_enumerated_folder["):
+        return key.endswith("[True]")
+    if key.startswith(f"{MODULE_LOADER_SOURCE}::test_nested_registrar_gets_only_the_module_the_loader_returns["):
+        return key.endswith("[module]")
+    if key.startswith(f"{MODULE_LOADER_SOURCE}::test_discovery_requires_the_loader_call_before_it["):
+        return key.endswith("[True]")
+    if key.startswith(MODULE_LOADER_PROGRESS_PREFIX):
+        return key.endswith("-True]")
+    if key == f"{MODULE_LOADER_SOURCE}::test_an_unrelated_reachable_loader_does_not_supply_discovery":
+        return False
+    raise ValueError(f"No module-loader ownership expectation for {key}")
+
+
+def _verify_module_loader_ownership(key, report):
+    active_live = _module_loader_expected_active_live(key)
+    incomplete_expected = module_loader_case_requires_incomplete(key)
+    coverage = report["coverage"]
+    if incomplete_expected:
+        if (
+            coverage["status"] != "incomplete"
+            or not coverage["issues"]
+            or any(
+                issue["path"] != "app.py"
+                or issue["kind"] not in {
+                    "unresolved_call", "unresolved_attribute_write", "unsupported_construct",
+                }
+                for issue in coverage["issues"]
+            )
+        ):
+            raise ValueError("An unproven progress provider must retain its bounded incomplete coverage")
+    elif coverage["status"] != "complete" or coverage["issues"]:
+        raise ValueError("A proven progress provider must preserve complete source coverage")
+    unused = {row["full_name"] for row in report["unused_classes"]}
+    has_unrelated = key.startswith((
+        f"{MODULE_LOADER_SOURCE}::test_imported_source_loader_reaches_only_its_enumerated_folder[",
+        f"{MODULE_LOADER_SOURCE}::test_nested_registrar_gets_only_the_module_the_loader_returns[",
+        MODULE_LOADER_PROGRESS_PREFIX,
+    ))
+    expected = {"elsewhere.unused.Unused"} if has_unrelated else set()
+    if not active_live:
+        expected.add("plugins.active.Active")
+    if unused != expected:
+        raise ValueError(f"Native source loader ownership differs from the pinned case: {unused}")
+    active = {
+        row["qualified_name"]: row
+        for row in report["dead_code_evidence"]["symbols"]
+        if row["qualified_name"] == "plugins.active.Active"
+    }
+    active_discovery = any(
+        event.get("kind") == "subclass_discovery"
+        for row in active.values()
+        for event in row["evidence"]
+    )
+    if active_live and (len(active) != 1 or not active_discovery):
+        raise ValueError("The selected plugin class has no native live evidence")
+    if not active_live and active_discovery:
+        raise ValueError("An unexecuted or unrelated plugin loader supplied live class evidence")
+
+
+def module_loader_case_requires_incomplete(key):
+    return key.startswith(MODULE_LOADER_PROGRESS_PREFIX) and key.endswith("-False]")
+
+
+def _verify_project_venv_report(target, report):
+    expected_site = (target / ".venv/lib/python3.11/site-packages").resolve()
+    stale_site = (target / "venv/lib/python3.11/site-packages").resolve()
+    roots = {Path(path).resolve() for path in report.get("external_dependency_roots", ())}
+    unused = {row["full_name"] for row in report["unused_functions"]}
+    coverage = report["coverage"]
+    issues = coverage.get("issues", ())
+    if (
+        report["selected_paths"] != ["app.py"]
+        or roots != {expected_site}
+        or stale_site in roots
+        or unused != {"app.Handler.removed_hook", "app.Handler.orphan"}
+        or coverage["status"] != "incomplete"
+        or len(issues) != 1
+        or issues[0].get("kind") != "unresolved_subclass_hook"
+        or issues[0].get("path") != "app.py"
+        or issues[0].get("line") != 3
+        or issues[0].get("message")
+        != "external package initializer is outside the bounded class model"
+    ):
+        raise ValueError("The installed SDK report did not preserve project venv ownership and uncertainty")
+
+
 def qualification_report(case, path, options, report, scan=None, *, allow_incomplete=False):
     """Prove admission of the exact pinned inputs and project only the required report fields."""
     target = Path(path).resolve()
     key = case["id"]
+    cache_worker_verified = False
+
+    def verify_cache_worker_replay():
+        nonlocal cache_worker_verified
+        if not cache_worker_verified:
+            if scan is None:
+                raise ValueError("Cache/worker qualification requires the replay scanner")
+            verify_cache_and_workers(target, options, report, scan)
+            cache_worker_verified = True
+
     _exact_coverage(
         target, report,
         require_complete=not allow_incomplete and key not in TYPE_SDK_ABSTENTIONS
         and key != UNRESOLVED_RECEIVER,
+        expected_sources=["app.py"] if key == PROJECT_VENV_REPORT_CASE else None,
     )
     if "grep_verify" in options and (
         report["analysis_summary"]["grep_verify"]["enabled"] is not options["grep_verify"]
     ):
         raise ValueError("Native scan did not preserve the pinned grep setting")
+    if IMPORT_BINDING_CACHE_WORKER in case["prerequisites"] and scan is not None:
+        verify_cache_worker_replay()
 
     if key.startswith(REGISTRY_SDK_PREFIX):
         verify_sdk_registry(key, target, options, report, scan)
+        cache_worker_verified = True
     if key.startswith(_HOOK_CASES) or case["source"] == _PROPERTY_SOURCE:
         if key.startswith(_HOOK_CASES):
             verify_constructor_evidence(key, report)
         else:
             verify_class_binding_evidence(case, report)
-        verify_cache_and_workers(target, options, report, scan)
+        verify_cache_worker_replay()
     if case["source"] in {_CTYPES_SOURCE, _FUTURE_SOURCE, _TYPING_SOURCE}:
         verify_class_binding_evidence(case, report)
-        verify_cache_and_workers(target, options, report, scan)
+        verify_cache_worker_replay()
         if key.endswith("::test_executor_member_submit_preserves_registered_callback"):
             verify_rebound_executor(target, options, scan)
         if key.endswith("::test_function_local_fields_inside_a_native_class_remain_reported"):
@@ -368,7 +495,7 @@ def qualification_report(case, path, options, report, scan=None, *, allow_incomp
         if report["selected_paths"] != ["app.py", "routes.py"]:
             raise ValueError("Type registry replay changed the original two selected sources")
         verify_type_evidence(report, TYPE_SDK_CASES[key])
-        verify_cache_and_workers(target, options, report, scan)
+        verify_cache_worker_replay()
     if key in TYPE_SDK_ABSTENTIONS:
         if (
             report["selected_paths"] != ["app.py", "routes.py"]
@@ -376,7 +503,7 @@ def qualification_report(case, path, options, report, scan=None, *, allow_incomp
             or not type_abstentions(report)
         ):
             raise ValueError("Unknown type registry effects require explicit native abstention")
-        verify_cache_and_workers(target, options, report, scan)
+        verify_cache_worker_replay()
     if key == _RUST_CASE and (
         report["selected_paths"] != ["app.py"]
         or not (target / "Cargo.toml").is_file()
@@ -414,4 +541,93 @@ def qualification_report(case, path, options, report, scan=None, *, allow_incomp
                 raise ValueError(f"Pinned import location is outside the native source scope: {filename!r}")
             imports.append({**row, "file": str(target / filename)})
         report = {**report, "unused_imports": imports}
+    if case["source"] == MODULE_LOADER_SOURCE:
+        _verify_module_loader_ownership(key, report)
+        if IMPORT_BINDING_CACHE_WORKER in case["prerequisites"]:
+            verify_cache_worker_replay()
+    if key == PROJECT_VENV_REPORT_CASE:
+        _verify_project_venv_report(target, report)
+        verify_cache_worker_replay()
     return json.dumps(report)
+
+
+def generated_import_fixture_prerequisite(case, path, options, report):
+    """Verify the generated import fixtures and the original scan settings."""
+    source = case["source"]
+    if source not in {
+        "test/test_python_branch_import_reads.py",
+        "test/test_type_checking_import_bindings.py",
+    }:
+        return set()
+    target = Path(path).resolve()
+    if not target.is_dir() or options.get("conf") != 0:
+        raise ValueError("Import-binding fixtures require their original confidence-zero project scan")
+    sources = sorted(file.relative_to(target).as_posix() for file in target.rglob("*.py") if file.is_file())
+    if (
+        report["coverage"]["status"] != "complete"
+        or report["coverage"]["issues"]
+        or report["analysis_errors"]
+        or sorted(report["selected_paths"]) != sources
+    ):
+        raise ValueError("Import-binding fixtures require complete coverage of every generated Python source")
+
+    if source == "test/test_python_branch_import_reads.py":
+        expected = {
+            "main.py",
+            "pkg/__init__.py",
+            "pkg/consumer.py",
+            "pkg/left.py",
+            "pkg/right.py",
+        }
+        if (
+            set(sources) != expected
+            or (target / "pkg/__init__.py").read_bytes() != b""
+            or (target / "main.py").read_text(encoding="utf-8") != "from pkg.consumer import use\nuse()\n"
+            or (target / "pkg/left.py").read_text(encoding="utf-8") != "def convert(value):\n    return value\n"
+            or (target / "pkg/right.py").read_text(encoding="utf-8") != "def convert(value):\n    return value + 1\n"
+            or options.get("grep_verify") is not False
+            or report["analysis_summary"]["grep_verify"]["enabled"] is not False
+        ):
+            raise ValueError("Branch-import qualification changed the generated provider or scanner controls")
+        consumer = ast.parse((target / "pkg/consumer.py").read_bytes())
+        providers = {
+            node.module
+            for node in ast.walk(consumer)
+            if isinstance(node, ast.ImportFrom) and node.level == 0
+        }
+        if not providers.intersection({"pkg.left", "pkg.right"}):
+            raise ValueError("Branch-import qualification has no generated local provider import")
+        return {BRANCH_IMPORT_FIXTURE}
+
+    if source == "test/test_type_checking_import_bindings.py":
+        if (
+            "app.py" not in sources
+            or options.get("grep_cache") is not False
+            or options.get("grep_verify") not in {True, False}
+            or report["analysis_summary"]["grep_verify"]["enabled"] is not options["grep_verify"]
+        ):
+            raise ValueError("Type-only import qualification changed the generated sources or scanner controls")
+        app = ast.parse((target / "app.py").read_bytes())
+        typing_aliases = {
+            alias.asname or alias.name
+            for node in ast.walk(app)
+            if isinstance(node, ast.ImportFrom) and node.module == "typing"
+            for alias in node.names
+            if alias.name == "TYPE_CHECKING"
+        }
+        guarded_import = any(
+            isinstance(node, ast.If)
+            and isinstance(node.test, ast.Name)
+            and node.test.id in typing_aliases
+            and any(
+                isinstance(child, ast.ImportFrom) and child.level == 0
+                for statement in node.body
+                for child in ast.walk(statement)
+            )
+            for node in ast.walk(app)
+        )
+        if not typing_aliases or not guarded_import:
+            raise ValueError("Type-only import qualification has no generated TYPE_CHECKING import")
+        return {TYPE_CHECKING_IMPORT_FIXTURE}
+
+    raise ValueError(f"Unsupported import-binding fixture source {source!r}")

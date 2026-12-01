@@ -198,6 +198,8 @@ struct Analysis {
     fastapi_initializer_evidence: FastapiInitializerEvidence,
     issues: Vec<Issue>,
     uncertainties: Vec<Issue>,
+    non_crediting_loader_files: BTreeSet<String>,
+    non_crediting_external_class_files: BTreeSet<String>,
     verification: Vec<VerificationEvidence>,
     rescued_count: usize,
     runtime_evidence: Vec<runtime_evidence::Evidence>,
@@ -206,6 +208,12 @@ struct Analysis {
     public_api_targets: BTreeSet<String>,
     #[cfg(test)]
     public_api_export_names: BTreeMap<String, Vec<String>>,
+    #[cfg(test)]
+    module_loader_contracts: Vec<(String, bool, bool)>,
+    #[cfg(test)]
+    direct_argument_audit: Vec<(String, bool, BTreeMap<String, String>)>,
+    #[cfg(test)]
+    module_loader_targets: Vec<(String, String)>,
 }
 
 #[cfg(test)]
@@ -284,6 +292,8 @@ struct Diagnostic {
     #[serde(skip_serializing_if = "Option::is_none")]
     confidence_factors: Option<[&'static str; 1]>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    references: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     category: Option<&'static str>,
@@ -357,6 +367,7 @@ impl Diagnostic {
             confidence_factors: javascript_file
                 .then_some([finding.reason])
                 .or_else(|| finding.deprecated_api.then_some(["deprecated_api"])),
+            references: (finding.category == Category::Import).then_some(0),
             message,
             category: file.then_some("DEAD_CODE"),
             rule_id: finding.rule_id,
@@ -366,11 +377,13 @@ impl Diagnostic {
             dead_code_disposition: disposition,
             dead_code_classification: None,
             change_status: None,
-            listing: (phase03 && disposition == "reported").then_some(ListingDecision {
-                version: LISTING_POLICY_VERSION,
-                listed: true,
-                reason: "finding",
-            }),
+            listing: ((phase03 || finding.category == Category::Import)
+                && disposition == "reported")
+                .then_some(ListingDecision {
+                    version: LISTING_POLICY_VERSION,
+                    listed: true,
+                    reason: "finding",
+                }),
             report_scope: None,
             identity_name: finding.identity_name,
             method_owner: finding.method_owner,
@@ -776,6 +789,9 @@ pub struct Report {
     gate: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     analysis_coverage: Option<workflow::Assessment>,
+    #[cfg(test)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    module_loader_targets: Vec<(String, String)>,
     #[serde(skip)]
     gate_policy: config::Gate,
     #[serde(flatten)]
@@ -1594,10 +1610,41 @@ fn scan_selected(
     // findings supported by independent bindings. Other uncertainty, including
     // package metadata, can change roots across files and withholds findings.
     let project_wide_uncertainty = issues.iter().any(|issue| !is_local_public_api_issue(issue));
+    let non_crediting_loader_findings_valid = !analysis.non_crediting_loader_files.is_empty()
+        && issues.iter().all(|issue| {
+            is_local_public_api_issue(issue)
+                || analysis.non_crediting_loader_files.contains(&issue.path)
+                    && matches!(
+                        (issue.kind, issue.message.as_str()),
+                        (
+                            "unsupported_construct",
+                            "registry iteration requires a closed receiver and sequence"
+                        ) | (
+                            "unresolved_call",
+                            "subclass lookup requires a known receiver and module initialization order"
+                        ) | (
+                            "unresolved_attribute_write",
+                            "attribute mutation is outside the bounded framework model"
+                        )
+                    )
+        });
+    let non_crediting_external_class_findings_valid =
+        !analysis.non_crediting_external_class_files.is_empty()
+            && issues.iter().all(|issue| {
+                is_local_public_api_issue(issue)
+                    || analysis
+                        .non_crediting_external_class_files
+                        .contains(&issue.path)
+                        && issue.kind == "unresolved_subclass_hook"
+                        && issue.message
+                            == "external package initializer is outside the bounded class model"
+            });
     let static_findings_valid = analysis_ran
         && source_snapshot_valid
         && configuration_unchanged
-        && !project_wide_uncertainty;
+        && (!project_wide_uncertainty
+            || non_crediting_loader_findings_valid
+            || non_crediting_external_class_findings_valid);
     if javascript_complete {
         analysis.findings.append(&mut javascript_analysis.findings);
         analysis.evidence.append(&mut javascript_analysis.evidence);
@@ -1942,6 +1989,8 @@ fn scan_selected(
         categories,
         gate: None,
         analysis_coverage: None,
+        #[cfg(test)]
+        module_loader_targets: analysis.module_loader_targets.clone(),
         gate_policy: config.gate,
     })
 }

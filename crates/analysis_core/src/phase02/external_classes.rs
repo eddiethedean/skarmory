@@ -37,9 +37,15 @@ pub(super) fn search_roots(project: &Path, supplied: &[PathBuf]) -> Vec<PathBuf>
     };
     for name in ENVIRONMENT_NAMES {
         let environment = project.join(name);
-        if !fs::symlink_metadata(&environment).is_ok_and(|meta| meta.is_dir()) {
+        let Ok(metadata) = fs::metadata(&environment) else {
+            continue;
+        };
+        if !metadata.is_dir() {
             continue;
         }
+        let Ok(environment) = environment.canonicalize() else {
+            continue;
+        };
         let mut candidates = Vec::new();
         if let Ok(entries) = fs::read_dir(environment.join("lib")) {
             candidates.extend(entries.filter_map(Result::ok).filter_map(|entry| {
@@ -134,6 +140,20 @@ impl ExternalClassIndex {
     pub(super) fn class_with_bounded_initializers(&self, name: &str) -> Option<Class> {
         let (module, _) = name.rsplit_once('.')?;
         let class = self.class(name)?;
+        self.initializers_bounded(module).then_some(class)
+    }
+
+    /// Read the class declaration while keeping package-initializer certainty
+    /// separate. Callers may use the source members as non-crediting context,
+    /// but must retain an incomplete-coverage issue when initialization is not
+    /// bounded.
+    pub(super) fn class_with_initializer_status(&self, name: &str) -> Option<(Class, bool)> {
+        let (module, _) = name.rsplit_once('.')?;
+        let class = self.class(name)?;
+        Some((class, self.initializers_bounded(module)))
+    }
+
+    fn initializers_bounded(&self, module: &str) -> bool {
         let mut active = BTreeSet::new();
         let mut complete = BTreeSet::new();
         for end in module
@@ -142,10 +162,10 @@ impl ExternalClassIndex {
             .chain(std::iter::once(module.len()))
         {
             if !self.initializer(&module[..end], &mut active, &mut complete) {
-                return None;
+                return false;
             }
         }
-        Some(class)
+        true
     }
 
     fn initializer(
@@ -702,6 +722,22 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn project_venv_symlink_keeps_dependency_sources() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("project");
+        let environment = directory.path().join("external/environment");
+        let site = environment.join("lib/python3.11/site-packages");
+        fs::create_dir_all(&site).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        symlink(&environment, project.join(".venv")).unwrap();
+
+        assert_eq!(search_roots(&project, &[]), [site.canonicalize().unwrap()]);
+    }
+
     #[test]
     fn reads_exported_class_members_without_executing_initializers_and_detects_edits() {
         let directory = tempfile::tempdir().unwrap();
@@ -856,6 +892,78 @@ mod tests {
                 "{report}"
             );
         }
+    }
+
+    #[test]
+    fn unbounded_project_venv_initializer_keeps_source_override_context_uncertain() {
+        use super::super::{Options, Profile, scan};
+
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path();
+        let site = project.join(".venv/lib/python3.11/site-packages");
+        write(
+            project,
+            "app.py",
+            concat!(
+                "from contract_hooks.core import FrameworkBase\n",
+                "class Handler(FrameworkBase):\n",
+                "    def expected_hook(self): return None\n",
+                "    def removed_hook(self): return None\n",
+                "    def orphan(self): return None\n",
+                "HANDLER = Handler()\n",
+            ),
+        );
+        write(
+            &site,
+            "contract_hooks/__init__.py",
+            "raise RuntimeError('never import')\n",
+        );
+        write(
+            &site,
+            "contract_hooks/core.py",
+            "class FrameworkBase:\n    def expected_hook(self): return None\n",
+        );
+        write(
+            project,
+            "venv/lib/python3.11/site-packages/contract_hooks/__init__.py",
+            "",
+        );
+        write(
+            project,
+            "venv/lib/python3.11/site-packages/contract_hooks/core.py",
+            "class FrameworkBase:\n    def removed_hook(self): return None\n",
+        );
+        let options = Options {
+            profile: Profile::SkylosPhase03,
+            grep_verify: Some(false),
+            ..Options::default()
+        };
+        let output = scan(project, &options).unwrap().to_json().unwrap();
+        let report: serde_json::Value = serde_json::from_str(&output).unwrap();
+        let unused = report["unused_functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["full_name"].as_str().unwrap())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            unused,
+            BTreeSet::from(["app.Handler.orphan", "app.Handler.removed_hook"])
+        );
+        assert_eq!(report["coverage"]["status"], "incomplete");
+        assert_eq!(report["coverage"]["issues"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            report["coverage"]["issues"][0]["kind"],
+            "unresolved_subclass_hook"
+        );
+        assert_eq!(
+            report["coverage"]["issues"][0]["message"],
+            "external package initializer is outside the bounded class model"
+        );
+        assert_eq!(
+            report["external_dependency_roots"],
+            json!([site.canonicalize().unwrap().to_string_lossy()])
+        );
     }
 
     #[derive(Deserialize)]

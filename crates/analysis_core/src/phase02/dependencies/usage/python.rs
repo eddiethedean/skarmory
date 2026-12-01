@@ -60,6 +60,26 @@ struct Python<'a> {
 
 type Bindings<'a> = BTreeMap<&'a str, Option<String>>;
 
+fn body_always_raises_import_error(body: &[Statement]) -> bool {
+    body.last().is_some_and(|statement| {
+        matches!(
+            &statement.kind,
+            Stmt::Raise(Some(Expression {
+                kind: Expr::Call {
+                    function,
+                    arguments,
+                    keywords,
+                },
+                ..
+            })) if matches!(&function.kind, Expr::Name(name) if name == "ImportError")
+                && arguments.is_empty()
+                && keywords.is_empty()
+        )
+    }) && body[..body.len() - 1]
+        .iter()
+        .all(|statement| !matches!(statement.kind, Stmt::Return(_) | Stmt::Raise(_)))
+}
+
 impl<'a> Python<'a> {
     fn suite(&mut self, body: &'a [Statement], inherited: &Bindings<'a>) -> Bindings<'a> {
         let mut bindings = inherited.clone();
@@ -120,6 +140,28 @@ impl<'a> Python<'a> {
                         let success = self.suite(otherwise, &success);
                         let fallback = self.suite(fallback, &bindings);
                         bindings = merge_bindings(success, fallback);
+                    }
+                }
+                Stmt::TryImportError {
+                    body,
+                    handler,
+                    otherwise,
+                    body_may_raise,
+                } => {
+                    let entry = bindings.clone();
+                    let body_after = self.suite(body, &entry);
+                    if body_always_raises_import_error(body) {
+                        // The body still executes, so keep dependency evidence
+                        // from its imports, but only the handler's bindings
+                        // can reach the following statements.
+                        bindings = self.suite(handler, &entry);
+                    } else if *body_may_raise {
+                        let success = self.suite(otherwise, &body_after);
+                        let failure_start = merge_bindings(entry, body_after);
+                        let failure = self.suite(handler, &failure_start);
+                        bindings = merge_bindings(success, failure);
+                    } else {
+                        bindings = self.suite(otherwise, &body_after);
                     }
                 }
                 Stmt::GuardedEventLoopRun { run, handler } => {

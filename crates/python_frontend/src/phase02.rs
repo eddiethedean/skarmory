@@ -186,6 +186,12 @@ pub enum StatementKind {
         fallback: Vec<Statement>,
         otherwise: Vec<Statement>,
     },
+    TryImportError {
+        body: Vec<Statement>,
+        handler: Vec<Statement>,
+        otherwise: Vec<Statement>,
+        body_may_raise: bool,
+    },
     GuardedEventLoopRun {
         run: Expression,
         handler: Expression,
@@ -649,6 +655,31 @@ fn guarded_project_import(node: &StmtTry) -> Option<(&Stmt, bool, &[Stmt])> {
     Some((statement, raises, &handler.body))
 }
 
+fn import_error_try(node: &StmtTry) -> Option<(&[Stmt], &[Stmt], &[Stmt])> {
+    let [ExceptHandler::ExceptHandler(handler)] = node.handlers.as_slice() else {
+        return None;
+    };
+    (!node.is_star
+        && node.finalbody.is_empty()
+        && handler.name.is_none()
+        && matches!(handler.type_.as_deref(), Some(Expr::Name(name)) if name.id.as_str() == "ImportError"))
+    .then_some((&node.body, &handler.body, &node.orelse))
+}
+
+fn try_body_may_raise_import_error(body: &[Stmt]) -> bool {
+    body.iter().any(|statement| match statement {
+        Stmt::Assign(node) => !matches!(
+            node.value.as_ref(),
+            Expr::NoneLiteral(_)
+                | Expr::BooleanLiteral(_)
+                | Expr::NumberLiteral(_)
+                | Expr::StringLiteral(_)
+                | Expr::BytesLiteral(_)
+        ),
+        _ => true,
+    })
+}
+
 fn guarded_stdlib_frame_import(node: &StmtTry) -> Option<&Stmt> {
     let [statement @ Stmt::ImportFrom(import)] = node.body.as_slice() else {
         return None;
@@ -700,6 +731,10 @@ pub struct Expression {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ExpressionKind {
     Name(String),
+    NamedAssignment {
+        name: Name,
+        value: Box<Expression>,
+    },
     IterationVariable(Location),
     Member(Box<Expression>, String),
     Call {
@@ -2906,6 +2941,17 @@ impl Lowering<'_> {
                 }
                 Stmt::Try(node)
                     if self.4
+                        && let Some((body, handler, otherwise)) = import_error_try(node) =>
+                {
+                    StatementKind::TryImportError {
+                        body: self.suite(body, next, in_loop)?,
+                        handler: self.suite(handler, next, in_loop)?,
+                        otherwise: self.suite(otherwise, next, in_loop)?,
+                        body_may_raise: try_body_may_raise_import_error(body),
+                    }
+                }
+                Stmt::Try(node)
+                    if self.4
                         && matches!(self.1, SyntaxScope::Function | SyntaxScope::AsyncFunction)
                         && !node.is_star
                         && node.handlers.is_empty()
@@ -3108,6 +3154,17 @@ impl Lowering<'_> {
                 || ExpressionKind::Name(node.id.to_string()),
                 |&target| ExpressionKind::IterationVariable(target),
             ),
+            Expr::Named(node) if self.4 => {
+                let Expr::Name(target) = node.target.as_ref() else {
+                    return Err(self
+                        .0
+                        .unsupported(node, "assignment expression target must be a simple name"));
+                };
+                ExpressionKind::NamedAssignment {
+                    name: self.binding_name(target.id.as_str(), target)?,
+                    value: Box::new(lower(&node.value)?),
+                }
+            }
             Expr::Attribute(node) => {
                 ExpressionKind::Member(
                     Box::new(lower(&node.value)?),
@@ -3737,15 +3794,27 @@ fn module_subclass_loop(node: &ruff_python_ast::StmtFor) -> Option<ModuleSubclas
     let [Stmt::Expr(collect)] = row.body.as_slice() else {
         return None;
     };
-    let Expr::Call(append) = collect.value.as_ref() else {
-        return None;
-    };
-    let Expr::Attribute(append_method) = append.func.as_ref() else {
-        return None;
-    };
-    let [Expr::Name(appended)] = append.arguments.args.as_ref() else {
-        return None;
-    };
+    let result = match collect.value.as_ref() {
+        Expr::Call(append)
+            if matches!(append.func.as_ref(), Expr::Attribute(method) if method.attr.as_str() == "append")
+                && append.arguments.args.len() == 1
+                && matches!(append.arguments.args.first(), Some(Expr::Name(appended)) if appended.id == target.id)
+                && append.arguments.keywords.is_empty() =>
+        {
+            let Expr::Attribute(method) = append.func.as_ref() else {
+                unreachable!("append was checked above")
+            };
+            Some(method.value.as_ref())
+        }
+        Expr::Call(call)
+            if call.arguments.args.len() == 1
+                && matches!(call.arguments.args.first(), Some(Expr::Name(argument)) if argument.id == target.id)
+                && call.arguments.keywords.is_empty() =>
+        {
+            Some(collect.value.as_ref())
+        }
+        _ => None,
+    }?;
     (!node.is_async
         && node.orelse.is_empty()
         && row.elif_else_clauses.is_empty()
@@ -3758,18 +3827,14 @@ fn module_subclass_loop(node: &ruff_python_ast::StmtFor) -> Option<ModuleSubclas
         && class_arg.id == target.id
         && subclass_arg.id == target.id
         && class.arguments.keywords.is_empty()
-        && subclass.arguments.keywords.is_empty()
-        && append_method.attr.as_str() == "append"
-        && matches!(append_method.value.as_ref(), Expr::Name(_))
-        && append.arguments.keywords.is_empty()
-        && appended.id == target.id)
-        .then_some(ModuleSubclassFilter {
-            module: &dictionary.value,
-            class_test: &class.func,
-            subclass_test: &subclass.func,
-            base,
-            result: &append_method.value,
-        })
+        && subclass.arguments.keywords.is_empty())
+    .then_some(ModuleSubclassFilter {
+        module: &dictionary.value,
+        class_test: &class.func,
+        subclass_test: &subclass.func,
+        base,
+        result,
+    })
 }
 
 fn module_subclass_yield(

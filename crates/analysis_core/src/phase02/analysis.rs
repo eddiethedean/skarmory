@@ -129,6 +129,7 @@ enum Value {
     TypingTypeVariable,
     TypingGenericAlias,
     WarningPrintReplacement,
+    WarningsContext,
     StdlibLogger,
     StdlibLoggerInfo,
     Object(Object, ObjectKind),
@@ -558,6 +559,153 @@ struct ConditionalBindings {
     has_unbound_path: bool,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ImportErrorFlow {
+    Never,
+    Possible,
+    Always,
+}
+
+fn expression_may_raise_import_error(expression: &Expression) -> bool {
+    match &expression.kind {
+        ExpressionKind::Call { .. }
+        | ExpressionKind::SingleArgumentExpansion { .. }
+        | ExpressionKind::KeywordMappingCall { .. }
+        | ExpressionKind::RepeatedKeywordCall { .. }
+        | ExpressionKind::ForwardingCall { .. } => true,
+        ExpressionKind::Member(receiver, _)
+        | ExpressionKind::Not(receiver)
+        | ExpressionKind::Await(receiver)
+        | ExpressionKind::IdentityDefaultLambda(receiver)
+        | ExpressionKind::DeferredLambda(receiver) => expression_may_raise_import_error(receiver),
+        ExpressionKind::IntegerHexFormat { value, .. } => expression_may_raise_import_error(value),
+        ExpressionKind::Boolean { values, .. }
+        | ExpressionKind::Addition(values)
+        | ExpressionKind::Divide(values)
+        | ExpressionKind::RegistryProduct(values)
+        | ExpressionKind::BitwiseUnion(values)
+        | ExpressionKind::PercentFormat(values)
+        | ExpressionKind::SuffixSlice(values)
+        | ExpressionKind::PrefixSlice(values)
+        | ExpressionKind::Operands(values)
+        | ExpressionKind::Sequence { items: values, .. }
+        | ExpressionKind::Dictionary(values)
+        | ExpressionKind::FormattedString(values) => {
+            values.iter().any(expression_may_raise_import_error)
+        }
+        ExpressionKind::Compare { left, right, .. }
+        | ExpressionKind::OrderingComparison { left, right }
+        | ExpressionKind::Subscript {
+            value: left,
+            index: right,
+        }
+        | ExpressionKind::Membership {
+            element: left,
+            container: right,
+            ..
+        } => expression_may_raise_import_error(left) || expression_may_raise_import_error(right),
+        ExpressionKind::Conditional {
+            test,
+            body,
+            otherwise,
+        } => {
+            expression_may_raise_import_error(test)
+                || expression_may_raise_import_error(body)
+                || expression_may_raise_import_error(otherwise)
+        }
+        ExpressionKind::NamedAssignment { value, .. } => expression_may_raise_import_error(value),
+        ExpressionKind::Comprehension { .. } => true,
+        ExpressionKind::Text(_)
+        | ExpressionKind::Name(_)
+        | ExpressionKind::IterationVariable(_)
+        | ExpressionKind::Bool(_)
+        | ExpressionKind::Scalar(_)
+        | ExpressionKind::None
+        | ExpressionKind::ConstantLambda
+        | ExpressionKind::NullaryConstantLambda
+        | ExpressionKind::DeferredBoolLambda
+        | ExpressionKind::RegistryDeferredLambda
+        | ExpressionKind::LiteralTextSet(_)
+        | ExpressionKind::DeferredCallbackLambda
+        | ExpressionKind::IdentityLambda
+        | ExpressionKind::SecondArgumentIdentityLambda
+        | ExpressionKind::VariadicIdentityFactoryLambda
+        | ExpressionKind::EmptyListComprehension
+        | ExpressionKind::IdentityDecoratorLambda => false,
+    }
+}
+
+fn import_error_flow(body: &[Statement], body_may_raise: bool) -> ImportErrorFlow {
+    fn statement_may_raise(statement: &Statement) -> bool {
+        match &statement.kind {
+            StatementKind::Import(_)
+            | StatementKind::ProviderWildcardImport(_)
+            | StatementKind::ProjectWildcardImport { .. }
+            | StatementKind::GuardedProjectImport { .. }
+            | StatementKind::TryImportError { .. }
+            | StatementKind::GuardedLazyUnpack { .. }
+            | StatementKind::With { .. } => true,
+            StatementKind::Define(definition) => {
+                definition
+                    .decorators
+                    .iter()
+                    .any(expression_may_raise_import_error)
+                    || definition
+                        .defaults
+                        .iter()
+                        .any(expression_may_raise_import_error)
+            }
+            StatementKind::Assign {
+                value, annotation, ..
+            } => value
+                .iter()
+                .chain(annotation.iter())
+                .any(expression_may_raise_import_error),
+            StatementKind::AssignUnpack { value, .. }
+            | StatementKind::DjangoSettingsGlobalCall(value)
+            | StatementKind::DiscardedComprehension(value)
+            | StatementKind::Evaluate(value)
+            | StatementKind::Assert(value) => expression_may_raise_import_error(value),
+            StatementKind::AssignDjangoSettings { environment, value } => {
+                expression_may_raise_import_error(environment)
+                    || expression_may_raise_import_error(value)
+            }
+            StatementKind::If {
+                test,
+                body,
+                otherwise,
+            } => {
+                expression_may_raise_import_error(test)
+                    || body.iter().any(statement_may_raise)
+                    || otherwise.iter().any(statement_may_raise)
+            }
+            StatementKind::Return(value) | StatementKind::Raise(value) => {
+                value.iter().any(expression_may_raise_import_error)
+            }
+            _ => false,
+        }
+    }
+
+    if body.last().is_some_and(|statement| {
+        matches!(&statement.kind, StatementKind::Raise(Some(Expression {
+            kind: ExpressionKind::Call { function, arguments, keywords }, ..
+        })) if matches!(function.kind, ExpressionKind::Name(ref name) if name == "ImportError")
+            && arguments.is_empty() && keywords.is_empty())
+    }) && body[..body.len() - 1].iter().all(|statement| {
+        !matches!(
+            statement.kind,
+            StatementKind::Return(_) | StatementKind::Raise(_)
+        )
+    }) {
+        return ImportErrorFlow::Always;
+    }
+    if body_may_raise || body.iter().any(statement_may_raise) {
+        ImportErrorFlow::Possible
+    } else {
+        ImportErrorFlow::Never
+    }
+}
+
 struct Symbol<'a> {
     scope: ScopeId,
     name: &'a Name,
@@ -612,6 +760,14 @@ struct DirectArguments {
     verified: bool,
     conditional: bool,
     arguments_bound: bool,
+}
+
+struct PassiveParameterCall {
+    owner: SymbolId,
+    parameter: String,
+    expected: String,
+    scope: ScopeId,
+    at: Location,
 }
 
 #[derive(Clone, Copy)]
@@ -871,6 +1027,9 @@ pub(super) fn analyze_with_verification(
         by_location: BTreeMap::new(),
         conditional_frame_calls: BTreeSet::new(),
         read: BTreeSet::new(),
+        returned_callable_imports: BTreeSet::new(),
+        called_imports: BTreeSet::new(),
+        nonnull_bindings: Vec::new(),
         expression_reader: None,
         wildcard_import_path: Vec::new(),
         wildcard_reads: BTreeSet::new(),
@@ -886,6 +1045,8 @@ pub(super) fn analyze_with_verification(
         direct: BTreeSet::new(),
         conditional: BTreeMap::new(),
         conditional_groups: BTreeMap::new(),
+        conditional_test_groups: BTreeMap::new(),
+        conditional_outcomes: BTreeMap::new(),
         next_conditional_group: 0,
         evaluated_module_booleans: BTreeMap::new(),
         branch_depth: 0,
@@ -893,6 +1054,12 @@ pub(super) fn analyze_with_verification(
         transparent_guarded_definitions: BTreeSet::new(),
         subclassed: BTreeSet::new(),
         subclass_lookups: Vec::new(),
+        project_loader_targets: BTreeMap::new(),
+        project_loader_calls: BTreeMap::new(),
+        non_crediting_loader_files: BTreeSet::new(),
+        non_crediting_external_class_files: BTreeSet::new(),
+        #[cfg(test)]
+        module_loader_target_audit: BTreeMap::new(),
         caller_frame_reads: Vec::new(),
         literal_global_reads: Vec::new(),
         local_stdlib_wrappers: local_stdlib::Wrappers::default(),
@@ -921,9 +1088,15 @@ pub(super) fn analyze_with_verification(
         check_dormant_declarations: false,
         nested_lazy_imports: Vec::new(),
         lazy_type_imports: BTreeSet::new(),
+        type_only_imports: BTreeSet::new(),
         uncertainties: Vec::new(),
         fixtures: BTreeMap::new(),
         direct_arguments: BTreeMap::new(),
+        passive_parameter_calls: Vec::new(),
+        #[cfg(test)]
+        module_loader_contracts: Vec::new(),
+        #[cfg(test)]
+        direct_argument_audit: Vec::new(),
         executor_arguments: BTreeMap::new(),
         parameter_calls: Vec::new(),
         text_parameter_calls: Vec::new(),
@@ -1235,6 +1408,9 @@ struct Graph<'a> {
     by_location: BTreeMap<(ScopeId, usize, usize), SymbolId>,
     conditional_frame_calls: BTreeSet<(ScopeId, [usize; 2])>,
     read: BTreeSet<SymbolId>,
+    returned_callable_imports: BTreeSet<SymbolId>,
+    called_imports: BTreeSet<SymbolId>,
+    nonnull_bindings: Vec<BTreeSet<SymbolId>>,
     namespace_exports: BTreeMap<ScopeId, Vec<Export>>,
     #[cfg(test)]
     public_api_targets: BTreeSet<String>,
@@ -1247,6 +1423,8 @@ struct Graph<'a> {
     direct: BTreeSet<SymbolId>,
     conditional: BTreeMap<SymbolId, Vec<RangeInclusive<[usize; 2]>>>,
     conditional_groups: BTreeMap<SymbolId, Vec<(usize, bool)>>,
+    conditional_test_groups: BTreeMap<(ScopeId, [usize; 2]), usize>,
+    conditional_outcomes: BTreeMap<usize, BTreeSet<bool>>,
     next_conditional_group: usize,
     evaluated_module_booleans: BTreeMap<SymbolId, bool>,
     branch_depth: usize,
@@ -1254,6 +1432,13 @@ struct Graph<'a> {
     transparent_guarded_definitions: BTreeSet<SymbolId>,
     subclassed: BTreeSet<SymbolId>,
     subclass_lookups: Vec<subclass_discovery::Lookup>,
+    project_loader_targets: BTreeMap<ScopeId, BTreeMap<ScopeId, SymbolId>>,
+    project_loader_calls:
+        BTreeMap<ScopeId, BTreeMap<ScopeId, (Location, Location, SymbolId, SymbolId)>>,
+    non_crediting_loader_files: BTreeSet<usize>,
+    non_crediting_external_class_files: BTreeSet<usize>,
+    #[cfg(test)]
+    module_loader_target_audit: BTreeMap<ScopeId, BTreeSet<ScopeId>>,
     caller_frame_reads: Vec<frame_locals::Read>,
     literal_global_reads: Vec<local_namespaces::GlobalRead>,
     local_stdlib_wrappers: local_stdlib::Wrappers,
@@ -1282,9 +1467,15 @@ struct Graph<'a> {
     check_dormant_declarations: bool,
     nested_lazy_imports: Vec<(ScopeId, &'a [Statement])>,
     lazy_type_imports: BTreeSet<SymbolId>,
+    type_only_imports: BTreeSet<SymbolId>,
     uncertainties: Vec<Issue>,
     fixtures: BTreeMap<SymbolId, PytestFixture>,
     direct_arguments: BTreeMap<SymbolId, Vec<DirectArguments>>,
+    passive_parameter_calls: Vec<PassiveParameterCall>,
+    #[cfg(test)]
+    module_loader_contracts: Vec<(String, bool, bool)>,
+    #[cfg(test)]
+    direct_argument_audit: Vec<(String, bool, BTreeMap<String, String>)>,
     executor_arguments: BTreeMap<SymbolId, Vec<DirectArguments>>,
     parameter_calls: Vec<ParameterCall>,
     text_parameter_calls: Vec<ParameterCall>,
@@ -1529,6 +1720,9 @@ impl<'a> Graph<'a> {
                     {
                         continue;
                     }
+                    if let Some(value) = value {
+                        self.index_named_expression_bindings(scope, value);
+                    }
                     for name in names {
                         self.bind(scope, name, Binding::Variable(value.as_ref(), statement.at));
                     }
@@ -1627,11 +1821,57 @@ impl<'a> Graph<'a> {
                     }
                     self.index(scope, body);
                 }
+                StatementKind::TryImportError {
+                    body,
+                    handler,
+                    otherwise,
+                    body_may_raise,
+                } => match import_error_flow(body, *body_may_raise) {
+                    ImportErrorFlow::Never => {
+                        self.index(scope, body);
+                        self.index_dormant(scope, handler);
+                        self.index(scope, otherwise);
+                    }
+                    ImportErrorFlow::Always => {
+                        self.index_dormant(scope, body);
+                        self.index(scope, handler);
+                        self.index_dormant(scope, otherwise);
+                    }
+                    ImportErrorFlow::Possible => {
+                        let group = self.next_conditional_group;
+                        self.next_conditional_group += 1;
+
+                        let first_symbol = self.symbols.len();
+                        self.index(scope, body);
+                        self.mark_conditional(scope, first_symbol, body, group, true);
+
+                        let first_symbol = self.symbols.len();
+                        self.index(scope, otherwise);
+                        self.mark_conditional(scope, first_symbol, otherwise, group, true);
+
+                        let first_symbol = self.symbols.len();
+                        self.index(scope, handler);
+                        self.mark_conditional(scope, first_symbol, handler, group, false);
+                    }
+                },
                 StatementKind::If {
                     test,
                     body,
                     otherwise,
                 } => {
+                    if self.phase03
+                        && self.lazy_provider_member(
+                            scope,
+                            test,
+                            statement.at,
+                            "typing",
+                            "TYPE_CHECKING",
+                        )
+                    {
+                        self.index_type_only_imports(scope, body);
+                        self.index(scope, otherwise);
+                        continue;
+                    }
                     if let Some(enabled) = static_bool(test) {
                         self.index(scope, if enabled { body } else { otherwise });
                         continue;
@@ -1649,6 +1889,8 @@ impl<'a> Graph<'a> {
                         None => {
                             let group = self.next_conditional_group;
                             self.next_conditional_group += 1;
+                            self.conditional_test_groups
+                                .insert((scope, position(statement.at)), group);
                             self.index(scope, body);
                             self.mark_conditional(scope, first_symbol, body, group, true);
                             let first_symbol = self.symbols.len();
@@ -1659,6 +1901,132 @@ impl<'a> Graph<'a> {
                 }
                 _ => {}
             }
+        }
+    }
+
+    fn index_named_expression_bindings(&mut self, scope: ScopeId, expression: &'a Expression) {
+        match &expression.kind {
+            ExpressionKind::NamedAssignment { name, value } => {
+                self.bind(scope, name, Binding::Variable(None, name.at));
+                self.index_named_expression_bindings(scope, value);
+            }
+            ExpressionKind::Member(value, _)
+            | ExpressionKind::IdentityDefaultLambda(value)
+            | ExpressionKind::IntegerHexFormat { value, .. } => {
+                self.index_named_expression_bindings(scope, value)
+            }
+            ExpressionKind::Call {
+                function,
+                arguments,
+                keywords,
+            }
+            | ExpressionKind::SingleArgumentExpansion {
+                function,
+                arguments,
+                keywords,
+            } => {
+                self.index_named_expression_bindings(scope, function);
+                for value in arguments
+                    .iter()
+                    .chain(keywords.iter().map(|(_, value)| value))
+                {
+                    self.index_named_expression_bindings(scope, value);
+                }
+            }
+            ExpressionKind::ForwardingCall {
+                function,
+                positional,
+                keywords,
+            } => {
+                for value in [function.as_ref(), positional.as_ref(), keywords.as_ref()] {
+                    self.index_named_expression_bindings(scope, value);
+                }
+            }
+            ExpressionKind::KeywordMappingCall {
+                function,
+                arguments,
+                mapping,
+            } => {
+                self.index_named_expression_bindings(scope, function);
+                for value in arguments {
+                    self.index_named_expression_bindings(scope, value);
+                }
+                self.index_named_expression_bindings(scope, mapping);
+            }
+            ExpressionKind::RepeatedKeywordCall {
+                function,
+                arguments,
+            } => {
+                self.index_named_expression_bindings(scope, function);
+                for value in arguments {
+                    self.index_named_expression_bindings(scope, value);
+                }
+            }
+            ExpressionKind::FormattedString(values)
+            | ExpressionKind::Sequence { items: values, .. }
+            | ExpressionKind::Dictionary(values)
+            | ExpressionKind::Boolean { values, .. }
+            | ExpressionKind::Addition(values)
+            | ExpressionKind::Divide(values)
+            | ExpressionKind::RegistryProduct(values)
+            | ExpressionKind::BitwiseUnion(values)
+            | ExpressionKind::PercentFormat(values)
+            | ExpressionKind::Operands(values) => {
+                for value in values {
+                    self.index_named_expression_bindings(scope, value);
+                }
+            }
+            ExpressionKind::Comprehension {
+                iterators,
+                elements,
+                ..
+            } => {
+                for iterator in iterators {
+                    self.index_named_expression_bindings(scope, &iterator.iterable);
+                    for filter in &iterator.filters {
+                        self.index_named_expression_bindings(scope, filter);
+                    }
+                }
+                for element in elements {
+                    self.index_named_expression_bindings(scope, element);
+                }
+            }
+            ExpressionKind::Subscript { value, index }
+            | ExpressionKind::Membership {
+                element: value,
+                container: index,
+                ..
+            }
+            | ExpressionKind::Compare {
+                left: value,
+                right: index,
+                ..
+            } => {
+                self.index_named_expression_bindings(scope, value);
+                self.index_named_expression_bindings(scope, index);
+            }
+            ExpressionKind::Conditional {
+                test,
+                body,
+                otherwise,
+            } => {
+                for value in [test.as_ref(), body.as_ref(), otherwise.as_ref()] {
+                    self.index_named_expression_bindings(scope, value);
+                }
+            }
+            ExpressionKind::OrderingComparison { left, right } => {
+                self.index_named_expression_bindings(scope, left);
+                self.index_named_expression_bindings(scope, right);
+            }
+            ExpressionKind::Not(value) | ExpressionKind::Await(value) => {
+                self.index_named_expression_bindings(scope, value)
+            }
+            ExpressionKind::SuffixSlice(values) | ExpressionKind::PrefixSlice(values) => {
+                for value in values {
+                    self.index_named_expression_bindings(scope, value);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1778,6 +2146,15 @@ impl<'a> Graph<'a> {
         }
     }
 
+    fn index_type_only_imports(&mut self, scope: ScopeId, body: &'a [Statement]) {
+        for statement in body {
+            if let StatementKind::Import(import) = &statement.kind {
+                let binding = self.bind(scope, &import.local, Binding::Import(import));
+                self.type_only_imports.insert(binding);
+            }
+        }
+    }
+
     fn mark_conditional(
         &mut self,
         scope: ScopeId,
@@ -1871,15 +2248,26 @@ impl<'a> Graph<'a> {
     }
 
     fn local_raw(&self, scope: ScopeId, name: &str, before: Location) -> Option<SymbolId> {
-        self.scopes[scope]
-            .names
-            .get(name)?
+        let candidates = self.scopes[scope].names.get(name)?;
+        candidates
             .iter()
-            .copied()
             .rev()
-            .find(|&id| {
+            .find(|&&id| {
                 let at = self.symbols[id].name.at;
                 (at.line, at.column) < (before.line, before.column)
+                    && !self.type_only_imports.contains(&id)
+            })
+            .copied()
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .rev()
+                    .find(|&&id| {
+                        let at = self.symbols[id].name.at;
+                        (at.line, at.column) < (before.line, before.column)
+                            && self.type_only_imports.contains(&id)
+                    })
+                    .copied()
             })
     }
 
@@ -1958,6 +2346,179 @@ impl<'a> Graph<'a> {
         match self.lexical_binding(scope, name, before, false) {
             LexicalBinding::Found(id) => Some(id),
             LexicalBinding::UnboundLocal | LexicalBinding::Missing => None,
+        }
+    }
+
+    fn bounded_external_imported_constructor(
+        &mut self,
+        scope: ScopeId,
+        function: &Expression,
+        before: Location,
+        arguments: &[Expression],
+        keywords: &[(String, Expression)],
+    ) -> bool {
+        if !self.phase03 || !arguments.is_empty() || !keywords.is_empty() {
+            return false;
+        }
+        let ExpressionKind::Name(name) = &function.kind else {
+            return false;
+        };
+        let Some(id) = self.lexical(scope, name, before) else {
+            return false;
+        };
+        let Binding::Import(import) = self.symbols[id].binding else {
+            return false;
+        };
+        let Some(member) = import.member.as_deref() else {
+            return false;
+        };
+        if !member.chars().next().is_some_and(char::is_uppercase) {
+            return false;
+        }
+        let Some(module) = self.import_module(self.scopes[scope].file, import) else {
+            return false;
+        };
+        if !self.modules.contains_key(module.as_str()) {
+            return self.discovery.is_none_or(|project| {
+                matches!(
+                    project.lookup(module.split('.').next().unwrap_or(&module)),
+                    Err(crate::preview_source::LookupError::Missing)
+                )
+            });
+        }
+        // A project module may re-export an external class from a
+        // TYPE_CHECKING-only import. Accept that zero-argument constructor
+        // only after the source binding resolves back to an unavailable
+        // external provider; project-owned classes stay in the native model.
+        matches!(self.binding_value(id, 0), Value::Provider(provider)
+        if !self.modules.contains_key(provider.split('.').next().unwrap_or(&provider))
+            && self.discovery.is_none_or(|project| matches!(
+                project.lookup(provider.split('.').next().unwrap_or(&provider)),
+                Err(crate::preview_source::LookupError::Missing)
+            )))
+    }
+
+    fn name_binding_candidates(
+        &self,
+        scope: ScopeId,
+        name: &str,
+        before: Location,
+    ) -> Option<BTreeSet<SymbolId>> {
+        let id = self.lexical(scope, name, before)?;
+        if self.binding_depends_on_branch(id, before) {
+            self.finite_conditional_bindings(id, before)
+                .map(|bindings| bindings.selected)
+        } else {
+            Some(BTreeSet::from([id]))
+        }
+    }
+
+    fn record_direct_import_call(
+        &mut self,
+        scope: ScopeId,
+        function: &Expression,
+        before: Location,
+    ) {
+        let ExpressionKind::Name(name) = &function.kind else {
+            return;
+        };
+        if let Some(candidates) = self.name_binding_candidates(scope, name, before) {
+            self.called_imports.extend(
+                candidates
+                    .into_iter()
+                    .filter(|&id| matches!(self.symbols[id].binding, Binding::Import(_))),
+            );
+        }
+    }
+
+    fn retain_readline_import_for_input(&mut self, scope: ScopeId, before: Location) {
+        let Some(id) = self.lexical(scope, "readline", before) else {
+            return;
+        };
+        if self.binding_depends_on_branch(id, before)
+            || !matches!(self.symbols[id].binding, Binding::Import(import)
+                if import.level == 0 && import.module == "readline")
+        {
+            return;
+        }
+        // Importing readline installs the hook used by the built-in input().
+        self.mark_binding_read(id);
+    }
+
+    fn record_returned_import_callable(
+        &mut self,
+        scope: ScopeId,
+        value: &Expression,
+        before: Location,
+        result: &Value,
+    ) {
+        fn has_callable(value: &Value) -> bool {
+            match value {
+                Value::Callable(_) => true,
+                Value::Alternatives(values) => values.iter().any(has_callable),
+                _ => false,
+            }
+        }
+        if !has_callable(result) {
+            return;
+        }
+        let ExpressionKind::Name(name) = &value.kind else {
+            return;
+        };
+        if let Some(candidates) = self.name_binding_candidates(scope, name, before) {
+            self.returned_callable_imports.extend(
+                candidates
+                    .into_iter()
+                    .filter(|&id| matches!(self.symbols[id].binding, Binding::Import(_))),
+            );
+        }
+    }
+
+    fn nonnull_guard_binding(
+        &self,
+        scope: ScopeId,
+        test: &Expression,
+        before: Location,
+    ) -> Option<BTreeSet<SymbolId>> {
+        let ExpressionKind::Compare {
+            left,
+            right,
+            equal: false,
+            identity: true,
+        } = &test.kind
+        else {
+            return None;
+        };
+        let name = match (&left.kind, &right.kind) {
+            (ExpressionKind::Name(name), ExpressionKind::None)
+            | (ExpressionKind::None, ExpressionKind::Name(name)) => name,
+            _ => return None,
+        };
+        self.name_binding_candidates(scope, name, before)
+    }
+
+    fn narrow_nonnull_binding(&self, id: SymbolId, value: Value) -> Value {
+        if !self
+            .nonnull_bindings
+            .iter()
+            .any(|bindings| bindings.contains(&id))
+        {
+            return value;
+        }
+        match value {
+            Value::None => Value::Unknown,
+            Value::Alternatives(values) => {
+                let values: Vec<_> = values
+                    .into_iter()
+                    .filter(|value| !matches!(value, Value::None))
+                    .collect();
+                match values.as_slice() {
+                    [] => Value::Unknown,
+                    [value] => value.clone(),
+                    _ => Value::alternatives(values),
+                }
+            }
+            value => value,
         }
     }
 
@@ -2577,7 +3138,7 @@ impl<'a> Graph<'a> {
             .get(&(source_scope, import.local.at.line, import.local.at.column))
             .copied();
         if let Some(id) = binding {
-            if self.lazy_type_imports.contains(&id) {
+            if self.lazy_type_imports.contains(&id) || self.type_only_imports.contains(&id) {
                 return None;
             }
             // A selected lazy branch evaluates its imports in the caller's
@@ -3000,7 +3561,7 @@ impl<'a> Graph<'a> {
         self.mark_binding_read(id);
         if self.binding_depends_on_branch(id, before) {
             if let Some(value) = self.finite_conditional_value(id, before, depth + 1) {
-                return value;
+                return self.narrow_nonnull_binding(id, value);
             }
             self.scope_issue(
                 scope,
@@ -3010,7 +3571,8 @@ impl<'a> Graph<'a> {
             );
             return Value::Unknown;
         }
-        self.binding_value(id, depth)
+        let value = self.binding_value(id, depth);
+        self.narrow_nonnull_binding(id, value)
     }
 
     fn finite_conditional_value(
@@ -3080,6 +3642,13 @@ impl<'a> Graph<'a> {
             .flatten()
             .map(|(group, _)| *group)
             .collect::<BTreeSet<_>>();
+        let fixed_outcomes = groups
+            .iter()
+            .filter_map(|group| {
+                let outcomes = self.conditional_outcomes.get(group)?;
+                (outcomes.len() == 1).then(|| (*group, *outcomes.iter().next().unwrap()))
+            })
+            .collect::<BTreeMap<_, _>>();
         let group_bits = groups
             .into_iter()
             .enumerate()
@@ -3092,6 +3661,12 @@ impl<'a> Graph<'a> {
         let mut selected = BTreeSet::new();
         let mut has_unbound_path = false;
         for state in 0..states {
+            if fixed_outcomes.iter().any(|(group, branch)| {
+                let bit = group_bits[group];
+                ((state >> bit) & 1 == 1) != *branch
+            }) {
+                continue;
+            }
             let candidate = eligible.iter().rev().copied().find(|candidate| {
                 self.conditional_groups
                     .get(candidate)
@@ -3251,6 +3826,11 @@ impl<'a> Graph<'a> {
                     && !self.closure_reads_own_binding(scope, closure)
                 {
                     return Value::Instance(class);
+                }
+                if self.phase03
+                    && let Some(value) = self.bounded_direct_parameter_value(id)
+                {
+                    return value;
                 }
                 Value::Unknown
             }
@@ -4930,6 +5510,14 @@ impl<'a> Graph<'a> {
     }
 
     fn dependency_class(&self, provider: &str) -> Option<external_classes::Class> {
+        self.external_class_index(provider)?
+            .class_with_bounded_initializers(provider)
+    }
+
+    fn external_class_index(
+        &self,
+        provider: &str,
+    ) -> Option<&external_classes::ExternalClassIndex> {
         let index = self.external_classes?;
         let top = provider.split('.').next()?;
         // Selected, ambiguous, and namespace project modules retain priority.
@@ -4943,7 +5531,20 @@ impl<'a> Graph<'a> {
         {
             return None;
         }
-        index.class_with_bounded_initializers(provider)
+        Some(index)
+    }
+
+    fn dependency_class_with_initializer_status(
+        &self,
+        provider: &str,
+    ) -> Option<(external_classes::Class, bool)> {
+        self.external_class_index(provider)?
+            .class_with_initializer_status(provider)
+    }
+
+    fn dependency_class_metadata(&self, provider: &str) -> Option<external_classes::Class> {
+        self.dependency_class_with_initializer_status(provider)
+            .map(|(class, _)| class)
     }
 
     fn dependency_ancestor(
@@ -4971,7 +5572,7 @@ impl<'a> Graph<'a> {
             Value::Callable(Invocation { target, .. }) if self.is_class(target) => {
                 self.dependency_ancestor(target, depth + 1)
             }
-            Value::Provider(provider) => self.dependency_class(&provider),
+            Value::Provider(provider) => self.dependency_class_metadata(&provider),
             _ => None,
         }
     }
@@ -5394,16 +5995,18 @@ impl<'a> Graph<'a> {
                 Value::Provider(provider)
                     if self.phase03
                         && matches!(name, "__new__" | "__init__" | "__init_subclass__")
-                        && self.dependency_class(&provider).is_some_and(|class| {
-                            !class.members.contains_key(name)
-                                && self
-                                    .module_member_write(
-                                        &provider,
-                                        name,
-                                        access.unwrap_or((decl_scope, definition.name.at)),
-                                    )
-                                    .is_none()
-                        }) =>
+                        && self
+                            .dependency_class_metadata(&provider)
+                            .is_some_and(|class| {
+                                !class.members.contains_key(name)
+                                    && self
+                                        .module_member_write(
+                                            &provider,
+                                            name,
+                                            access.unwrap_or((decl_scope, definition.name.at)),
+                                        )
+                                        .is_none()
+                            }) =>
                 {
                     None
                 }
@@ -5496,6 +6099,21 @@ impl<'a> Graph<'a> {
 
     fn subclass_hook(&mut self, scope: ScopeId, base: Value, at: Location, subclass: &Definition) {
         let single_base = subclass.bases.len() == 1;
+        if self.phase03
+            && single_base
+            && let Value::Provider(provider) = &base
+            && let Some((_, false)) = self.dependency_class_with_initializer_status(provider)
+        {
+            self.non_crediting_external_class_files
+                .insert(self.scopes[scope].file);
+            self.scope_issue(
+                scope,
+                at,
+                "unresolved_subclass_hook",
+                "external package initializer is outside the bounded class model",
+            );
+            return;
+        }
         if self.phase03
             && self.is_ctypes_structure_base(&base)
             && (!single_base || !self.bounded_ctypes_layout(scope, subclass))
@@ -5672,6 +6290,81 @@ impl<'a> Graph<'a> {
         } else {
             value
         }
+    }
+
+    fn bounded_tqdm_iterator(
+        &mut self,
+        scope: ScopeId,
+        function: &Expression,
+        arguments: &[Expression],
+        keywords: &[(String, Expression)],
+        before: Location,
+        depth: usize,
+    ) -> Option<Value> {
+        let [iterable] = arguments else {
+            return None;
+        };
+        if !keywords.is_empty()
+            || !matches!(
+                self.probe_identity(scope, function, before),
+                Value::Provider(provider)
+                    if matches!(provider.as_str(), "tqdm.tqdm" | "tqdm.auto.tqdm")
+            )
+        {
+            return None;
+        }
+        Some(self.identity(scope, iterable, before, depth + 1))
+    }
+
+    fn walk_proven_project_iterator(
+        &mut self,
+        scope: ScopeId,
+        sequence: &Expression,
+        at: Location,
+    ) -> bool {
+        let ExpressionKind::Call {
+            function,
+            arguments,
+            keywords,
+        } = &sequence.kind
+        else {
+            return false;
+        };
+        if let [
+            Expression {
+                kind: ExpressionKind::Text(pattern),
+                ..
+            },
+        ] = arguments.as_slice()
+            && keywords.is_empty()
+            && pattern == "*.py"
+            && let ExpressionKind::Member(directory, member) = &function.kind
+            && member == "glob"
+            && matches!(
+                self.identity(scope, directory, at, 1),
+                Value::ProjectPath(_)
+            )
+        {
+            // The enclosing loop proof enumerated the selected files in this
+            // exact pathlib glob. Walk its path producer and pattern, while
+            // leaving the external glob method to the bounded model.
+            self.walk(scope, directory, at);
+            self.walk(scope, &arguments[0], at);
+            return true;
+        }
+        if let [iterable] = arguments.as_slice()
+            && keywords.is_empty()
+            && matches!(self.probe_identity(scope, function, at),
+                Value::Provider(provider) if matches!(provider.as_str(), "tqdm.tqdm" | "tqdm.auto.tqdm"))
+        {
+            // The exact provider is an identity iterator for this closed
+            // source pipeline. Retain the import and iterable reads without
+            // treating the provider call as an unknown project call.
+            self.walk_expression(scope, function, at, true);
+            self.walk(scope, iterable, at);
+            return true;
+        }
+        false
     }
 
     fn expression_value(
@@ -5899,6 +6592,13 @@ impl<'a> Graph<'a> {
                     if self.unresolved_loop_target(scope, binding_scope, name, expression.at) {
                         return Value::Unknown;
                     }
+                    if self.phase03
+                        && !lazy
+                        && binding_scope == scope
+                        && self.nonlocal_none_overwrite(scope, name, before)
+                    {
+                        return Value::None;
+                    }
                     if !lazy && let Some(write) = self.closure_cell_read(scope, expression) {
                         self.read.insert(id);
                         let replacement = self.identity(
@@ -5927,11 +6627,28 @@ impl<'a> Graph<'a> {
                     } else {
                         let names = &self.scopes[binding_scope].names;
                         let key = self.lexical_binding_key(scope, name);
-                        let primary = names.get(key.as_ref()).map_or(0, Vec::len);
+                        let runtime_count = |candidates: Option<&Vec<SymbolId>>| {
+                            candidates.map_or(0, |candidates| {
+                                candidates
+                                    .iter()
+                                    .filter(|&&candidate| {
+                                        !self.type_only_imports.contains(&candidate)
+                                    })
+                                    .count()
+                            })
+                        };
+                        let primary = runtime_count(names.get(key.as_ref()));
                         let private = self
                             .private_binding_spelling(binding_scope, &key)
                             .and_then(|name| names.get(name))
-                            .map_or(0, Vec::len);
+                            .map_or(0, |candidates| {
+                                candidates
+                                    .iter()
+                                    .filter(|&&candidate| {
+                                        !self.type_only_imports.contains(&candidate)
+                                    })
+                                    .count()
+                            });
                         if primary + private > 1 {
                             if self.phase03
                                 && !lazy
@@ -5940,7 +6657,16 @@ impl<'a> Graph<'a> {
                                 && let Some(value) = self
                                     .settled_module_import_read(scope, expression, name, id, depth)
                             {
-                                return value;
+                                return self.narrow_nonnull_binding(id, value);
+                            }
+                            if self.phase03
+                                && !lazy
+                                && private == 0
+                                && binding_scope == self.scopes[scope].file
+                                && let Some(value) =
+                                    self.finite_conditional_value(id, before, depth + 1)
+                            {
+                                return self.narrow_nonnull_binding(id, value);
                             }
                             self.scope_issue(scope, expression.at, "ambiguous_binding",
                                 "an enclosing name has multiple bindings and the active version is unresolved");
@@ -6018,7 +6744,7 @@ impl<'a> Graph<'a> {
                 if ((self.resolve_dynamic_calls || self.phase03 || lazy) && name == "getattr"
                     || self.read_only_registries && matches!(name.as_str(), "getattr" | "hasattr")
                     || self.phase03 && matches!(name.as_str(), "setattr" | "delattr")
-                    || name == "input" && self.is_wildcard_module(self.scopes[scope].file)
+                    || name == "input" && self.lexical(scope, "__builtins__", before).is_none()
                     || matches!(
                         name.as_str(),
                         "print"
@@ -6040,6 +6766,7 @@ impl<'a> Graph<'a> {
                             | "AttributeError"
                             | "TypeError"
                             | "Exception"
+                            | "ImportError"
                             | "staticmethod"
                             | "classmethod"
                             | "property"
@@ -6144,6 +6871,16 @@ impl<'a> Graph<'a> {
                 },
                 depth,
             ) =>
+            {
+                value
+            }
+            ExpressionKind::Call {
+                function,
+                arguments,
+                keywords,
+            } if self.phase03
+                && let Some(value) = self
+                    .bounded_tqdm_iterator(scope, function, arguments, keywords, before, depth) =>
             {
                 value
             }
@@ -6309,6 +7046,19 @@ impl<'a> Graph<'a> {
                     }
                 }
                 Value::Callable(invocation) if self.phase03 => {
+                    if let Some(value) =
+                        self.loaded_file_module(invocation, scope, before, arguments, keywords)
+                    {
+                        return value;
+                    }
+                    if let Some(value) = self.passive_importlib_wrapper_return(
+                        invocation,
+                        arguments,
+                        keywords,
+                        depth + 1,
+                    ) {
+                        return value;
+                    }
                     if let Receiver::Bound(class) = invocation.receiver
                         && !invocation.verified
                         && keywords.is_empty()
@@ -6407,6 +7157,20 @@ impl<'a> Graph<'a> {
                     } else {
                         Value::Unknown
                     }
+                }
+                Value::Provider(name)
+                    if self.phase03
+                        && name == "warnings.catch_warnings"
+                        && arguments.is_empty()
+                        && keywords.is_empty()
+                        && self
+                            .module_member_write("warnings", "catch_warnings", (scope, before))
+                            .is_none()
+                        && self
+                            .imported_module_write("warnings", (scope, before))
+                            .is_none() =>
+                {
+                    Value::WarningsContext
                 }
                 Value::Provider(name)
                     if name == "logging.getLogger"
@@ -6972,13 +7736,16 @@ impl<'a> Graph<'a> {
                 _ => Value::Unknown,
             },
             ExpressionKind::Text(text) => Value::Text(text.clone()),
+            ExpressionKind::NamedAssignment { value, .. } => {
+                self.identity(scope, value, before, depth + 1)
+            }
             ExpressionKind::Bool(value) => Value::Bool(*value),
             ExpressionKind::None if self.phase03 => Value::None,
             ExpressionKind::Scalar(_) | ExpressionKind::None => Value::Scalar,
             ExpressionKind::ConstantLambda => Value::ConstantFunction,
             ExpressionKind::NullaryConstantLambda => Value::NullaryConstantFunction,
-            ExpressionKind::IdentityLambda
-            | ExpressionKind::SecondArgumentIdentityLambda
+            ExpressionKind::IdentityLambda => Value::IdentityFunction,
+            ExpressionKind::SecondArgumentIdentityLambda
             | ExpressionKind::VariadicIdentityFactoryLambda => Value::Unknown,
             ExpressionKind::IdentityDefaultLambda(default) => Value::IdentityDefaultFunction(
                 Box::new(self.identity(scope, default, default.at, depth + 1)),
@@ -8417,6 +9184,7 @@ impl<'a> Graph<'a> {
                 {
                     return;
                 }
+                self.record_direct_import_call(scope, function, before);
                 let callee = self.call_target_identity(scope, function, before, 0);
                 if matches!(callee, Value::WarningPrintReplacement) {
                     if !self.bounded_warning_print(CallArguments {
@@ -8456,8 +9224,21 @@ impl<'a> Graph<'a> {
                 }
                 match callee {
                     Value::Provider(name)
-                        if self.is_wildcard_module(self.scopes[scope].file) && name == "builtins.input"
-                            && arguments.is_empty() && keywords.is_empty() => {}
+                        if self.phase03
+                            && name == "warnings.catch_warnings"
+                            && arguments.is_empty()
+                            && keywords.is_empty()
+                            && self
+                                .module_member_write("warnings", "catch_warnings", (scope, before))
+                                .is_none() => {}
+                    Value::Provider(name)
+                        if self.phase03
+                            && name == "builtins.input"
+                            && arguments.len() <= 1
+                            && keywords.is_empty()
+                            && self
+                                .module_member_write("builtins", "input", (scope, before))
+                                .is_none() => self.retain_readline_import_for_input(scope, before),
                     Value::Provider(name)
                         if self.empty_flask_context_pop(&name, arguments, keywords) => {}
                     Value::Provider(name)
@@ -9651,6 +10432,15 @@ impl<'a> Graph<'a> {
                             return;
                         }
                         let parameter = self.parameter_binding(scope, function, before);
+                        if self.bounded_external_imported_constructor(
+                            scope,
+                            function,
+                            before,
+                            arguments,
+                            keywords,
+                        ) {
+                            return;
+                        }
                         if self.phase03 && arguments.is_empty() && keywords.is_empty()
                             && let ExpressionKind::Member(receiver, method) = &function.kind
                             && method == "shortDescription"
@@ -9894,11 +10684,25 @@ impl<'a> Graph<'a> {
                 body,
                 otherwise,
             } => match self.walk_if_test(scope, test, before) {
-                Some(true) => self.walk(scope, body, before),
+                Some(true) => {
+                    if let Some(bindings) = self.nonnull_guard_binding(scope, test, before) {
+                        self.nonnull_bindings.push(bindings);
+                        self.walk(scope, body, before);
+                        self.nonnull_bindings.pop();
+                    } else {
+                        self.walk(scope, body, before);
+                    }
+                }
                 Some(false) => self.walk(scope, otherwise, before),
                 None => {
                     self.branch_depth += 1;
-                    self.walk(scope, body, before);
+                    if let Some(bindings) = self.nonnull_guard_binding(scope, test, before) {
+                        self.nonnull_bindings.push(bindings);
+                        self.walk(scope, body, before);
+                        self.nonnull_bindings.pop();
+                    } else {
+                        self.walk(scope, body, before);
+                    }
                     self.walk(scope, otherwise, before);
                     self.branch_depth -= 1;
                 }
@@ -9947,6 +10751,7 @@ impl<'a> Graph<'a> {
                 }
                 self.record_class_reference(scope, &value);
             }
+            ExpressionKind::NamedAssignment { value, .. } => self.walk(scope, value, before),
             ExpressionKind::IdentityDefaultLambda(default) => self.walk(scope, default, default.at),
             ExpressionKind::ConstantLambda
             | ExpressionKind::NullaryConstantLambda
@@ -10165,6 +10970,15 @@ impl<'a> Graph<'a> {
                     "dependency superclass allocation requires a zero-argument constructor",
                 );
             } else if !self.phase03 || !self.framework_default_constructor(id, call, certainty) {
+                if self.phase03
+                    && let Some(Value::Callable(initializer)) = self.class_member(id, "__init__", 0)
+                {
+                    self.record_direct_arguments(
+                        initializer.bind_receiver(Receiver::Bound(id)),
+                        call,
+                        certainty,
+                    );
+                }
                 self.constructor(scope, id, kind, certainty, at);
             }
             if self.phase03 {
@@ -10211,9 +11025,10 @@ impl<'a> Graph<'a> {
         let method = self.phase03
             && (self.is_bound_source_provider_wrapper(callee)
                 || matches!(invocation.receiver, Receiver::Bound(_))
-                    && self.protocol_method_arguments(callee, call));
+                    && (self.receiver_parameter(callee).is_some()
+                        || self.protocol_method_arguments(callee, call)));
         let offset = usize::from(method && matches!(invocation.receiver, Receiver::Bound(_)));
-        let values = if method {
+        let mut values = if method {
             let Binding::Definition(definition, _) = self.symbols[callee].binding else {
                 unreachable!("the wrapper is a source method");
             };
@@ -10227,6 +11042,32 @@ impl<'a> Graph<'a> {
         } else {
             self.call_argument_values(caller, callee, before, args, keywords)
         };
+        if self.phase03
+            && !invocation.verified
+            && let Some(values) = values.as_mut()
+            && let Binding::Definition(definition, _) = self.symbols[callee].binding
+        {
+            for (parameter, argument) in definition.parameters.iter().zip(args) {
+                let ExpressionKind::Call {
+                    function,
+                    arguments,
+                    keywords,
+                } = &argument.kind
+                else {
+                    continue;
+                };
+                let Value::Callable(loader) =
+                    self.call_target_identity(caller, function, before, 0)
+                else {
+                    continue;
+                };
+                if let Some(value) =
+                    self.loaded_file_module(loader, caller, before, arguments, keywords)
+                {
+                    values.insert(parameter.text.clone(), value);
+                }
+            }
+        }
         if let Some(values) = values {
             let conditional = invocation.verified
                 || certainty != "certain"
@@ -10250,6 +11091,26 @@ impl<'a> Graph<'a> {
                 && keywords
                     .iter()
                     .all(|(name, _)| parameters.iter().any(|parameter| parameter.text == *name));
+            #[cfg(test)]
+            if self.phase03 {
+                let values = values
+                    .iter()
+                    .map(|(name, value)| {
+                        let description = match value {
+                            Value::Text(value) => format!("text:{value}"),
+                            Value::ProjectPath(path) => format!("path:{}", path.display()),
+                            Value::Module(file) => format!("module:{}", self.files[*file].path),
+                            Value::Provider(provider) => format!("provider:{provider}"),
+                            Value::None => "none".into(),
+                            Value::Unknown => "unknown".into(),
+                            _ => "other".into(),
+                        };
+                        (name.clone(), description)
+                    })
+                    .collect();
+                self.direct_argument_audit
+                    .push((self.full_name(callee), arguments_bound, values));
+            }
             if self.phase03 && arguments_bound {
                 if !invocation.verified && !invocation.implicit_descriptor_receiver {
                     self.record_fresh_class_field_read(callee, definition, call);
@@ -11233,6 +12094,7 @@ impl<'a> Graph<'a> {
         if full_phase03_body
             && (self.terminal_module_lookup_bodies.contains(&scope)
                 || self.walk_metadata_initializer(scope)
+                || self.walk_proven_file_loader(scope).is_some()
                 || self.record_caller_frame_read(scope)
                 || self.defer_source_registry_writer(scope)
                 || self.walk_module_subclass_discovery(scope).is_some())
@@ -11379,6 +12241,9 @@ impl<'a> Graph<'a> {
                             }
                         }
                         if valid_bases {
+                            if self.phase03 {
+                                self.retain_dependency_overrides(target);
+                            }
                             self.scopes[scope].class_bodies.push(definition_scope);
                             if self.phase03 {
                                 self.record_django_model_ordering(scope, target, definition, at);
@@ -11520,9 +12385,11 @@ impl<'a> Graph<'a> {
                 StatementKind::SetClassGlobal { value, .. } => {
                     self.walk(scope, value, at);
                 }
-                StatementKind::SetNonlocalName { .. } => {
+                StatementKind::SetNonlocalName { value, .. } => {
                     if let Some(write) = self.proved_closure_cell_write(scope) {
                         self.walk(write.value_scope, write.value, write.value_before);
+                    } else if self.proved_nonlocal_none_setter(scope) {
+                        self.walk(scope, value, at);
                     } else {
                         self.scope_issue(
                             scope,
@@ -11720,6 +12587,7 @@ impl<'a> Graph<'a> {
                         self.walk(scope, value, at);
                         let result = self.identity(scope, value, at, 0);
                         if self.phase03 {
+                            self.record_returned_import_callable(scope, value, at, &result);
                             self.record_factory_return(scope, value, at, &result);
                         }
                         let consumed_generator = self.phase03
@@ -11770,7 +12638,9 @@ impl<'a> Graph<'a> {
                         }
                         continue;
                     }
-                    if !self.phase03
+                    if self.phase03 && self.bounded_project_loader_call(scope, value, at) {
+                        self.walk(scope, value, at);
+                    } else if !self.phase03
                         || !(self.discarded_generator_call(scope, value, at)
                             || self.walk_flask_globals_update(scope, value, at)
                             || self.walk_modeled_mock_start(scope, value, at)
@@ -11867,6 +12737,27 @@ impl<'a> Graph<'a> {
                         discarded_results,
                     });
                 }
+                StatementKind::RegistryLoop {
+                    targets,
+                    sequence,
+                    body,
+                    ..
+                } if self.phase03
+                    && (self.bounded_project_loader_loop(scope, targets, sequence, body, at)
+                        || self.bounded_tqdm_project_loader_loop(
+                            scope, targets, sequence, body, at,
+                        )
+                        || self.bounded_tqdm_entry_population_loop(
+                            scope, targets, sequence, body, at,
+                        )) =>
+                {
+                    // The loader proof already accounts for its exact project
+                    // source targets and import binding. The sequence still
+                    // runs at runtime, so retain its ordinary reads.
+                    if !self.walk_proven_project_iterator(scope, sequence, at) {
+                        self.walk(scope, sequence, at);
+                    }
+                }
                 StatementKind::RegistryLoop { .. }
                 | StatementKind::RegistryBreak
                 | StatementKind::RegistryContinue => self.scope_issue(
@@ -11880,6 +12771,8 @@ impl<'a> Graph<'a> {
                     self.scope_issue(scope, at, "unresolved_attribute_write",
                         "augmented attribute assignment requires a proven plain receiver and integer field");
                 }
+                StatementKind::ModuleSubclassLoop { .. }
+                    if self.phase03 && self.walk_loaded_module_registration_at(scope) => {}
                 StatementKind::ModuleSubclassLoop { .. }
                 | StatementKind::ModuleSubclassYield { .. } => self.scope_issue(
                     scope,
@@ -11910,18 +12803,105 @@ impl<'a> Graph<'a> {
                         );
                     }
                 }
+                StatementKind::TryImportError {
+                    body,
+                    handler,
+                    otherwise,
+                    body_may_raise,
+                } => {
+                    let stops = match import_error_flow(body, *body_may_raise) {
+                        ImportErrorFlow::Never => {
+                            let body_stops = self.suite(scope, body);
+                            if body_stops {
+                                true
+                            } else {
+                                self.suite(scope, otherwise)
+                            }
+                        }
+                        ImportErrorFlow::Always => {
+                            self.suite(scope, body);
+                            self.suite(scope, handler)
+                        }
+                        ImportErrorFlow::Possible => {
+                            let django_before = self.scopes[scope].django_settings.clone();
+                            self.branch_depth += 1;
+                            let body_stops = self.suite(scope, body);
+                            let body_settings = std::mem::replace(
+                                &mut self.scopes[scope].django_settings,
+                                django_before.clone(),
+                            );
+                            let (success_stops, success_settings) = if body_stops {
+                                (true, body_settings)
+                            } else {
+                                let else_stops = self.suite(scope, otherwise);
+                                (
+                                    else_stops,
+                                    std::mem::replace(
+                                        &mut self.scopes[scope].django_settings,
+                                        django_before.clone(),
+                                    ),
+                                )
+                            };
+                            let handler_stops = self.suite(scope, handler);
+                            let handler_settings = std::mem::replace(
+                                &mut self.scopes[scope].django_settings,
+                                django_before,
+                            );
+                            self.branch_depth -= 1;
+                            if handler_stops || handler_settings == success_settings {
+                                self.scopes[scope].django_settings = success_settings;
+                            } else if !success_stops {
+                                self.scopes[scope].django_settings = DjangoSettings::Unknown;
+                            } else {
+                                self.scopes[scope].django_settings = handler_settings;
+                            }
+                            success_stops && handler_stops
+                        }
+                    };
+                    if stops {
+                        return true;
+                    }
+                }
                 StatementKind::If {
                     test,
                     body,
                     otherwise,
                 } => {
+                    if self.phase03
+                        && self.lazy_provider_member(scope, test, at, "typing", "TYPE_CHECKING")
+                    {
+                        self.walk(scope, test, at);
+                        if self.suite(scope, otherwise) {
+                            return true;
+                        }
+                        continue;
+                    }
                     let test_value = self.walk_if_test(scope, test, at);
-                    let stop = match self.module_guard(scope, at).or(test_value) {
+                    let branch = self.module_guard(scope, at).or(test_value);
+                    if let (Some(group), Some(enabled)) = (
+                        self.conditional_test_groups
+                            .get(&(scope, position(at)))
+                            .copied(),
+                        branch,
+                    ) {
+                        self.conditional_outcomes
+                            .entry(group)
+                            .or_default()
+                            .insert(enabled);
+                    }
+                    let stop = match branch {
                         Some(true) => {
                             self.scopes[scope]
                                 .namespace_exclusions
                                 .extend(namespace_span(otherwise));
-                            self.suite(scope, body)
+                            if let Some(bindings) = self.nonnull_guard_binding(scope, test, at) {
+                                self.nonnull_bindings.push(bindings);
+                                let stops = self.suite(scope, body);
+                                self.nonnull_bindings.pop();
+                                stops
+                            } else {
+                                self.suite(scope, body)
+                            }
                         }
                         Some(false) => {
                             self.scopes[scope]
@@ -11932,7 +12912,16 @@ impl<'a> Graph<'a> {
                         None => {
                             let django_before = self.scopes[scope].django_settings.clone();
                             self.branch_depth += 1;
-                            let body_stops = self.suite(scope, body);
+                            let body_stops = if let Some(bindings) =
+                                self.nonnull_guard_binding(scope, test, at)
+                            {
+                                self.nonnull_bindings.push(bindings);
+                                let stops = self.suite(scope, body);
+                                self.nonnull_bindings.pop();
+                                stops
+                            } else {
+                                self.suite(scope, body)
+                            };
                             let django_body = std::mem::replace(
                                 &mut self.scopes[scope].django_settings,
                                 django_before,
@@ -11975,6 +12964,7 @@ impl<'a> Graph<'a> {
                             self.walk(scope, expression, at);
                             let context = self.identity(scope, expression, at, 0);
                             if !matches!(&context, Value::Executor(_))
+                                && !matches!(context, Value::WarningsContext)
                                 && !matches!(&context, Value::Provider(provider)
                                     if provider == "builtins.open.result")
                             {
@@ -14164,6 +15154,54 @@ impl<'a> Graph<'a> {
         ))
     }
 
+    fn bounded_direct_parameter_value(&mut self, parameter: SymbolId) -> Option<Value> {
+        let symbol = &self.symbols[parameter];
+        let owner = self.scopes[symbol.scope].owner?;
+        let name = symbol.name.text.clone();
+        let calls = self.direct_arguments.get(&owner)?;
+        if calls.is_empty()
+            || calls
+                .iter()
+                .any(|call| !call.arguments_bound || call.conditional || call.verified)
+        {
+            return None;
+        }
+        let supplied = calls
+            .iter()
+            .map(|call| call.values.get(&name).cloned())
+            .collect::<Vec<_>>();
+        let default = self.namespace_parameter_default(parameter);
+        let values = supplied
+            .into_iter()
+            .map(|value| value.or_else(|| default.clone()))
+            .collect::<Option<Vec<_>>>()?;
+        if values.iter().any(Value::contains_unknown) {
+            return None;
+        }
+        let first = values.first()?.clone();
+        if values
+            .iter()
+            .all(|value| Self::same_bounded_parameter_value(&first, value))
+        {
+            Some(first)
+        } else {
+            Some(Value::alternatives(values))
+        }
+    }
+
+    fn same_bounded_parameter_value(left: &Value, right: &Value) -> bool {
+        match (left, right) {
+            (Value::None, Value::None) | (Value::Scalar, Value::Scalar) => true,
+            (Value::Bool(left), Value::Bool(right)) => left == right,
+            (Value::Integer(left), Value::Integer(right)) => left == right,
+            (Value::Text(left), Value::Text(right)) => left == right,
+            (Value::Provider(left), Value::Provider(right)) => left == right,
+            (Value::ProjectPath(left), Value::ProjectPath(right))
+            | (Value::ResolveProjectPath(left), Value::ResolveProjectPath(right)) => left == right,
+            _ => false,
+        }
+    }
+
     fn exported_class_members(
         &mut self,
         class: SymbolId,
@@ -15656,6 +16694,36 @@ impl<'a> Graph<'a> {
             if def.kind == DefinitionKind::Function && def.decorators.is_empty())
     }
 
+    fn report_unvalidated_passive_parameter_calls(&mut self, reach: &Reachability) {
+        for pending in std::mem::take(&mut self.passive_parameter_calls) {
+            if !reach.scopes.contains(&pending.scope) {
+                continue;
+            }
+            let valid = self
+                .direct_arguments
+                .get(&pending.owner)
+                .is_some_and(|calls| {
+                    !calls.is_empty()
+                        && calls.iter().all(|call| {
+                            call.arguments_bound
+                                && match call.values.get(&pending.parameter) {
+                                    None => true,
+                                    Some(Value::Text(value)) => value == &pending.expected,
+                                    Some(_) => false,
+                                }
+                        })
+                });
+            if !valid {
+                self.scope_issue(
+                    pending.scope,
+                    pending.at,
+                    "unresolved_call",
+                    "a defaulted importlib module parameter has an unbounded caller value",
+                );
+            }
+        }
+    }
+
     fn finish(
         mut self,
         roots: Vec<Edge>,
@@ -15676,6 +16744,9 @@ impl<'a> Graph<'a> {
                 true
             }
         });
+        if self.phase03 {
+            self.resolve_loaded_module_registrations();
+        }
         self.resolve_class_invocations();
         self.resolve_django_global_signals(&roots, &possible_roots);
         let (mut reach, mut static_reach, mut verification, mut converged) =
@@ -15712,6 +16783,9 @@ impl<'a> Graph<'a> {
         }
         if !converged {
             self.issues.push(framework_limit());
+        }
+        if self.phase03 {
+            self.report_unvalidated_passive_parameter_calls(&reach);
         }
         let unresolved_receiver_calls = self.report_unbound_receiver_calls(&reach);
         self.report_unmodeled_registry_reads(&reach);
@@ -16140,7 +17214,11 @@ impl<'a> Graph<'a> {
                         reason,
                     )
                 }
-                Binding::Import(_) if !self.read.contains(&id) => {
+                Binding::Import(_)
+                    if !self.read.contains(&id)
+                        || self.returned_callable_imports.contains(&id)
+                            && !self.called_imports.contains(&id) =>
+                {
                     (Category::Import, "SKY-U002", 100, "binding_is_unread")
                 }
                 Binding::Variable(_, _) | Binding::UnpackItem { .. }
@@ -16320,6 +17398,32 @@ impl<'a> Graph<'a> {
             })
             .collect();
         fastapi_route_declarations.sort();
+        #[cfg(test)]
+        let module_loader_targets: Vec<_> = self
+            .module_loader_target_audit
+            .iter()
+            .flat_map(|(&scope, targets)| {
+                let caller = self.scopes[scope]
+                    .owner
+                    .map(|owner| self.full_name(owner))
+                    .unwrap_or_else(|| self.files[self.scopes[scope].file].module.clone());
+                targets
+                    .iter()
+                    .map(move |&target| (caller.clone(), self.files[target].path.clone()))
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let non_crediting_loader_files = self
+            .non_crediting_loader_files
+            .iter()
+            .map(|&file| self.files[file].path.clone())
+            .collect();
+        let non_crediting_external_class_files = self
+            .non_crediting_external_class_files
+            .iter()
+            .map(|&file| self.files[file].path.clone())
+            .collect();
         self.issues.extend(
             self.scope_issues
                 .into_iter()
@@ -16337,8 +17441,16 @@ impl<'a> Graph<'a> {
             fastapi_route_declarations,
             #[cfg(test)]
             fastapi_initializer_evidence,
+            #[cfg(test)]
+            module_loader_contracts: self.module_loader_contracts,
+            #[cfg(test)]
+            direct_argument_audit: self.direct_argument_audit,
+            #[cfg(test)]
+            module_loader_targets,
             issues: self.issues,
             uncertainties: self.uncertainties,
+            non_crediting_loader_files,
+            non_crediting_external_class_files,
             verification: verification.evidence,
             rescued_count: verification.rescued_count,
             ..Analysis::default()
@@ -16593,6 +17705,16 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
                 statements.extend(body);
                 statements.extend(otherwise);
             }
+            StatementKind::TryImportError {
+                body,
+                handler,
+                otherwise,
+                ..
+            } => {
+                statements.extend(body);
+                statements.extend(handler);
+                statements.extend(otherwise);
+            }
             StatementKind::With { items, body } => {
                 for (value, name) in items {
                     expressions.push(value);
@@ -16626,6 +17748,10 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
     let mut reads = BTreeSet::new();
     while let Some(expression) = expressions.pop() {
         match &expression.kind {
+            ExpressionKind::NamedAssignment { name, value } => {
+                assigned.insert(name.text.as_str());
+                expressions.push(value);
+            }
             ExpressionKind::Name(name) => {
                 reads.insert(name.as_str());
             }
@@ -16773,6 +17899,16 @@ fn suite_binds_name(body: &[Statement], name: &str) -> bool {
         StatementKind::If {
             body, otherwise, ..
         } => suite_binds_name(body, name) || suite_binds_name(otherwise, name),
+        StatementKind::TryImportError {
+            body,
+            handler,
+            otherwise,
+            ..
+        } => {
+            suite_binds_name(body, name)
+                || suite_binds_name(handler, name)
+                || suite_binds_name(otherwise, name)
+        }
         StatementKind::With { items, body } => {
             items
                 .iter()
@@ -16793,6 +17929,17 @@ fn suite_end(body: &[Statement]) -> [usize; 2] {
             body, otherwise, ..
         } => {
             end = end.max(suite_end(body)).max(suite_end(otherwise));
+        }
+        StatementKind::TryImportError {
+            body,
+            handler,
+            otherwise,
+            ..
+        } => {
+            end = end
+                .max(suite_end(body))
+                .max(suite_end(handler))
+                .max(suite_end(otherwise));
         }
         StatementKind::With { body, .. } => {
             end = end.max(suite_end(body));
@@ -17598,6 +18745,87 @@ mod tests {
         .unwrap();
         std::fs::write(output, serde_json::to_vec(&report).unwrap()).unwrap();
     }
+
+    #[test]
+    #[ignore = "requires the pinned module loader fixture"]
+    fn pinned_module_loader_analysis() {
+        let root =
+            PathBuf::from(std::env::var_os("SKARMORY_PHASE03_MODULE_LOADER_FIXTURE").unwrap());
+        let output =
+            PathBuf::from(std::env::var_os("SKARMORY_PHASE03_MODULE_LOADER_REPORT").unwrap());
+        let mut sources = Vec::new();
+        let mut pending = vec![root.clone()];
+        while let Some(directory) = pending.pop() {
+            let mut entries = std::fs::read_dir(&directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect::<Vec<_>>();
+            entries.sort();
+            for path in entries.into_iter().rev() {
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.extension().is_some_and(|extension| extension == "py") {
+                    let relative = path.strip_prefix(&root).unwrap();
+                    let label = relative.to_string_lossy().replace('\\', "/");
+                    let module_path = relative.with_extension("");
+                    let mut components = module_path
+                        .components()
+                        .filter_map(|component| component.as_os_str().to_str())
+                        .collect::<Vec<_>>();
+                    let is_package = relative
+                        .file_name()
+                        .is_some_and(|name| name == "__init__.py");
+                    if is_package {
+                        components.pop();
+                    }
+                    let module_name = components.join(".");
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    sources.push(AnalyzedFile {
+                        path: label,
+                        module: module_name,
+                        is_package,
+                        fastapi_router_mode: FastapiRouterMode::Auto,
+                        facts: skarmory_python::phase02::extract_with_project_wildcards(&source)
+                            .unwrap(),
+                    });
+                }
+            }
+        }
+        sources.sort_by(|left, right| left.path.cmp(&right.path));
+        let analysis = analyze_phase03(&sources, &[]);
+        let native = super::super::scan(
+            &root,
+            &super::super::Options {
+                profile: super::super::Profile::SkylosPhase03,
+                confidence: Some(0),
+                grep_verify: Some(false),
+                trace_file: super::super::EvidenceInput::Disabled,
+                coverage_file: super::super::EvidenceInput::Disabled,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let report: serde_json::Value = serde_json::from_str(&native.to_json().unwrap()).unwrap();
+        let observation = serde_json::json!({
+            "module_loader_contracts": analysis.module_loader_contracts,
+            "direct_argument_audit": analysis.direct_argument_audit,
+            "module_loader_targets": report["module_loader_targets"].as_array().cloned().unwrap_or_default(),
+            "analysis_unused_classes": analysis
+                .findings
+                .iter()
+                .filter(|finding| finding.category == Category::Class)
+                .map(|finding| finding.full_name.clone())
+                .collect::<Vec<_>>(),
+            "analysis_uncertainties": analysis.uncertainties,
+            "coverage": report["coverage"],
+            "selected_paths": report["selected_paths"],
+            "unused_classes": report["unused_classes"],
+            "unused_imports": report["unused_imports"],
+            "evidence": report["dead_code_evidence"],
+        });
+        std::fs::write(output, serde_json::to_vec(&observation).unwrap()).unwrap();
+    }
+
     fn module(path: &str, name: &str, text: &str) -> AnalyzedFile {
         AnalyzedFile {
             path: path.into(),

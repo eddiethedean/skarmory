@@ -87,7 +87,21 @@ from phase03_qualification_controls import (
     PackageIdentityCli,
     verify_reference_accelerator,
 )
-from phase03_qualification_sdk import SDK_SOURCE_ADMISSION, patch_sdk_analysis, qualification_report, validate_sdk_scope
+from phase03_qualification_sdk import (
+    IMPORT_BINDING_CACHE_WORKER,
+    MODULE_LOADER_SOURCE,
+    MODULE_LOADER_TARGET_OWNERSHIP,
+    MODULE_LOADER_FIXTURE_PREREQUISITE,
+    PROJECT_VENV_FIXTURE_PREREQUISITE,
+    PROJECT_VENV_REPORT_CASE,
+    PROJECT_VENV_REPORT_PROOF,
+    SDK_SOURCE_ADMISSION,
+    generated_import_fixture_prerequisite,
+    module_loader_case_requires_incomplete,
+    patch_sdk_analysis,
+    qualification_report,
+    validate_sdk_scope,
+)
 from phase03_dispatch import DISPATCH_PROOF, FINITE_FIXTURES, FINITE_SOURCE, UNRESOLVED_RECEIVER, dispatch_receipt
 from phase03_registry import (
     PINNED_INPUTS as REGISTRY_INPUTS, SDK_PREFIX as REGISTRY_PREFIX, SDK_PROOF as REGISTRY_PROOF,
@@ -937,6 +951,11 @@ def pytest_worker(args):
                     }
                     if expected is not None and observed == expected:
                         self.expected_coverage[key] = report["coverage"]
+                    elif module_loader_case_requires_incomplete(key) or key == PROJECT_VENV_REPORT_CASE:
+                        # These two source controls intentionally retain a
+                        # bounded abstention while still proving their exact
+                        # ownership or selected-environment findings below.
+                        self.expected_coverage[key] = report["coverage"]
                     elif key not in TYPE_SDK_ABSTENTIONS and key != UNRESOLVED_RECEIVER:
                         pytest.fail(f"candidate scan incomplete: {report['coverage']}")
                 if key == CONFIG_RECOVERY_CASE:
@@ -1044,9 +1063,22 @@ def pytest_worker(args):
                 if SDK_SOURCE_ADMISSION in case["prerequisites"]:
                     projected = qualification_report(
                         case, path, options, report, scan,
-                        allow_incomplete=key == property_provider.CASE and key in self.replacements,
+                        allow_incomplete=(
+                            key == property_provider.CASE and key in self.replacements
+                            or module_loader_case_requires_incomplete(key)
+                            or key == PROJECT_VENV_REPORT_CASE
+                        ),
                     )
                     qualification.add(SDK_SOURCE_ADMISSION)
+                    qualification.update(
+                        generated_import_fixture_prerequisite(case, path, options, report)
+                    )
+                    if IMPORT_BINDING_CACHE_WORKER in case["prerequisites"]:
+                        qualification.add(IMPORT_BINDING_CACHE_WORKER)
+                    if case["source"] == MODULE_LOADER_SOURCE:
+                        qualification.update((IMPORT_BINDING_CACHE_WORKER, MODULE_LOADER_TARGET_OWNERSHIP))
+                    if key == PROJECT_VENV_REPORT_CASE:
+                        qualification.update((IMPORT_BINDING_CACHE_WORKER, PROJECT_VENV_REPORT_PROOF))
                     if DISPATCH_PROOF in case["prerequisites"]:
                         qualification.add(DISPATCH_PROOF)
                         if case["source"] == FINITE_SOURCE:
@@ -1276,6 +1308,10 @@ def pytest_worker(args):
                 proven = key in capture.scans
             elif required == "shared-framework-fixture":
                 proven = key in capture.scans
+            elif required == MODULE_LOADER_FIXTURE_PREREQUISITE:
+                proven = MODULE_LOADER_TARGET_OWNERSHIP in capture.qualification_proofs.get(key, ())
+            elif required == PROJECT_VENV_FIXTURE_PREREQUISITE:
+                proven = PROJECT_VENV_REPORT_PROOF in capture.qualification_proofs.get(key, ())
             elif required == UNUSED_DEPENDENCY_PREREQUISITE:
                 proven = key in capture.scans
             elif required in DECLARATION_PREREQUISITES:

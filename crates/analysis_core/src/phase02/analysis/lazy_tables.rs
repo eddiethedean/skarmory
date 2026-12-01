@@ -29,6 +29,9 @@ fn lazy_table_read_only_expression(expression: &Expression, table: &str) -> bool
     };
     match &expression.kind {
         ExpressionKind::Name(name) => name != table,
+        ExpressionKind::NamedAssignment { name, value } => {
+            name.text != table && lazy_table_read_only_expression(value, table)
+        }
         ExpressionKind::Member(value, _)
         | ExpressionKind::Not(value)
         | ExpressionKind::Await(value) => lazy_table_read_only_expression(value, table),

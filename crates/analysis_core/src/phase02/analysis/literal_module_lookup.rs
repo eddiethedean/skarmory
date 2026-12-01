@@ -3,6 +3,92 @@
 use super::*;
 
 impl Graph<'_> {
+    pub(super) fn passive_importlib_wrapper_return(
+        &mut self,
+        invocation: Invocation,
+        arguments: &[Expression],
+        keywords: &[(String, Expression)],
+        depth: usize,
+    ) -> Option<Value> {
+        if !self.full_phase03_sources
+            || depth >= MAX_BINDING_CHAIN
+            || !arguments.is_empty()
+            || !keywords.is_empty()
+            || invocation.verified
+            || invocation.implicit_descriptor_receiver
+            || !matches!(invocation.receiver, Receiver::Ordinary)
+        {
+            return None;
+        }
+        let Binding::Definition(definition, body_scope) = self.symbols[invocation.target].binding
+        else {
+            return None;
+        };
+        if definition.kind != DefinitionKind::Function
+            || !definition.decorators.is_empty()
+            || definition.is_generator
+            || !definition.simple_positional_parameters
+            || definition.parameters.len() != 1
+            || definition.defaults.len() != 1
+        {
+            return None;
+        }
+        let [assignment, returned_statement] = body_without_docstring(&definition) else {
+            return None;
+        };
+        let StatementKind::Assign {
+            names,
+            value: Some(loader_expression),
+            annotation: None,
+        } = &assignment.kind
+        else {
+            return None;
+        };
+        let [module] = names.as_slice() else {
+            return None;
+        };
+        let ExpressionKind::Call {
+            function: loader,
+            arguments: loader_arguments,
+            keywords: loader_keywords,
+        } = &loader_expression.kind
+        else {
+            return None;
+        };
+        let [argument] = loader_arguments.as_slice() else {
+            return None;
+        };
+        let StatementKind::Return(Some(returned)) = &returned_statement.kind else {
+            return None;
+        };
+        let parameter_matches = matches!(&argument.kind, ExpressionKind::Name(parameter)
+            if parameter == &definition.parameters[0].text);
+        let returned_matches = matches!(&returned.kind, ExpressionKind::Member(receiver, member)
+            if member != "__dict__"
+                && matches!(&receiver.kind, ExpressionKind::Name(name) if name == &module.text));
+        let loader_value = self.identity(body_scope, loader, assignment.at, depth + 1);
+        if !loader_keywords.is_empty()
+            || !parameter_matches
+            || !returned_matches
+            || !matches!(loader_value, Value::Provider(provider) if provider == "importlib.import_module")
+        {
+            return None;
+        }
+        let value = self.identity(body_scope, returned, returned_statement.at, depth + 1);
+        match &value {
+            Value::Callable(_) => Some(value),
+            Value::Alternatives(values)
+                if !values.is_empty()
+                    && values
+                        .iter()
+                        .all(|value| matches!(value, Value::Callable(_))) =>
+            {
+                Some(value)
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn passive_importlib_lookup(
         &mut self,
         loader: &Expression,
@@ -23,17 +109,31 @@ impl Graph<'_> {
         {
             return None;
         }
-        let Value::Text(name) = self.identity(call.scope, name, call.before, depth + 1) else {
+        let name = match self.identity(call.scope, name, call.before, depth + 1) {
+            Value::Text(name) => name,
+            _ => self.passive_parameter_text(call.scope, name, call.before, call.at)?,
+        };
+        let Some(project) = self.discovery else {
             return None;
         };
-        let project = self.discovery?;
-        let &module = self.modules.get(name.as_str())?;
+        let Some(&module) = self.modules.get(name.as_str()) else {
+            return None;
+        };
+        let path = self.files[module].path.as_str();
+        let source_is_unambiguous = if let Some((package, child)) = name.rsplit_once('.') {
+            project.package_source_unambiguous(package, child, Some(path))
+                && package_initializers_are_empty(self, package)
+        } else {
+            skarmory_python::simple_name(&name) && project.root_flat_module_unambiguous(path, &name)
+        };
         let access = (call.scope, call.before);
         if self.scopes[call.scope].file == module
-            || !skarmory_python::simple_name(&name)
+            || name
+                .split('.')
+                .any(|component| !skarmory_python::simple_name(component))
             || super::super::wildcards::cpython_initial_module(&name)
             || !project.top_level_module_absent("importlib")
-            || !project.root_flat_module_unambiguous(&self.files[module].path, &name)
+            || !source_is_unambiguous
             || self.imported_module_write("importlib", access).is_some()
             || self.imported_module_write(&name, access).is_some()
             // Source can modify import search order or the module cache via
@@ -45,15 +145,55 @@ impl Graph<'_> {
         {
             return None;
         }
-        self.scopes[module]
-            .body
-            .iter()
-            .all(|statement| {
-                text_statement(statement) || matches!(&statement.kind, StatementKind::Define(definition)
-                if definition.kind == DefinitionKind::Function && !definition.name.text.starts_with("__")
+        let passive = self.scopes[module].body.iter().all(|statement| {
+            text_statement(statement)
+                || matches!(&statement.kind, StatementKind::Define(definition)
+                if !definition.name.text.starts_with("__")
                     && closures::passive_definition(definition))
+        });
+        passive.then_some(module)
+    }
+
+    fn passive_parameter_text(
+        &mut self,
+        scope: ScopeId,
+        expression: &Expression,
+        before: Location,
+        at: Location,
+    ) -> Option<String> {
+        let Some(parameter) = self.parameter_binding(scope, expression, before) else {
+            return None;
+        };
+        let symbol_scope = self.symbols[parameter].scope;
+        let name = self.symbols[parameter].name.text.clone();
+        let Some(owner) = self.scopes[symbol_scope].owner else {
+            return None;
+        };
+        let Some(Value::Text(default)) = self.namespace_parameter_default(parameter) else {
+            return None;
+        };
+        // Function bodies can be visited before their callers. Use a literal
+        // default as a tentative loader target, then validate it against the
+        // complete caller set once reachability is known. An explicit dynamic
+        // caller still makes the scope incomplete in that final check.
+        if self.direct_arguments.get(&owner).is_some_and(|calls| {
+            calls.iter().any(|call| {
+                !call.arguments_bound
+                    || call.values.get(&name).is_some_and(
+                        |value| !matches!(value, Value::Text(value) if value == &default),
+                    )
             })
-            .then_some(module)
+        }) {
+            return None;
+        }
+        self.passive_parameter_calls.push(PassiveParameterCall {
+            owner,
+            parameter: name,
+            expected: default.clone(),
+            scope,
+            at,
+        });
+        Some(default)
     }
 
     pub(super) fn passive_importlib_member(
@@ -225,6 +365,20 @@ impl Graph<'_> {
         }
         Some((target, parents))
     }
+}
+
+fn package_initializers_are_empty(graph: &Graph<'_>, package: &str) -> bool {
+    let mut prefix = String::new();
+    package.split('.').all(|component| {
+        if !prefix.is_empty() {
+            prefix.push('.');
+        }
+        prefix.push_str(component);
+        graph
+            .modules
+            .get(prefix.as_str())
+            .is_some_and(|&file| graph.scopes[file].body.is_empty())
+    })
 }
 
 struct Lookup<'a> {

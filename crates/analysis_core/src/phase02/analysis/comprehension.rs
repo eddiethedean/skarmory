@@ -106,6 +106,26 @@ impl<'a> Graph<'a> {
         let [element] = elements.as_slice() else {
             return None;
         };
+        match &element.kind {
+            ExpressionKind::IterationVariable(binding)
+                if position(*binding) == position(iterator.target) => {}
+            ExpressionKind::NamedAssignment { name, value }
+                if matches!(value.kind, ExpressionKind::IterationVariable(binding)
+                    if position(binding) == position(iterator.target)) =>
+            {
+                let target = self.scopes[scope]
+                    .names
+                    .get(name.text.as_str())?
+                    .iter()
+                    .copied()
+                    .find(|&id| position(self.symbols[id].name.at) == position(name.at))?;
+                let symbol = &self.symbols[target];
+                if symbol.scope != scope || !matches!(symbol.binding, Binding::Variable(None, _)) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
         if !iterator.unpacked_targets.is_empty()
             || !iterator.filters.is_empty()
             || items.len() > MAX_COMPREHENSION_STEPS
@@ -118,11 +138,6 @@ impl<'a> Graph<'a> {
                         | ExpressionKind::Text(_)
                 )
             })
-            || !matches!(
-                element.kind,
-                ExpressionKind::IterationVariable(binding)
-                    if position(binding) == position(iterator.target)
-            )
         {
             return None;
         }

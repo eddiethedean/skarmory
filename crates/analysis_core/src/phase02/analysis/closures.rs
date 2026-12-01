@@ -977,6 +977,152 @@ impl<'a> Graph<'a> {
         }
         None
     }
+
+    pub(super) fn nonlocal_none_overwrite(
+        &self,
+        frame: ScopeId,
+        name: &str,
+        before: Location,
+    ) -> bool {
+        self.direct_nonlocal_none_setter(frame, name, before)
+            .is_some()
+    }
+
+    pub(super) fn proved_nonlocal_none_setter(&self, setter: ScopeId) -> bool {
+        let Some(frame) = self.scopes[setter].parent else {
+            return false;
+        };
+        let [
+            Statement {
+                kind: StatementKind::SetNonlocalName { name, .. },
+                ..
+            },
+        ] = self.scopes[setter].body
+        else {
+            return false;
+        };
+        self.direct_nonlocal_none_setter(frame, &name.text, END) == Some(setter)
+    }
+
+    fn direct_nonlocal_none_setter(
+        &self,
+        frame: ScopeId,
+        name: &str,
+        before: Location,
+    ) -> Option<ScopeId> {
+        if !self.phase03 || !self.in_function(frame) {
+            return None;
+        }
+        let owner = self.scopes[frame].owner?;
+        let Binding::Definition(definition, body_scope) = self.symbols[owner].binding else {
+            return None;
+        };
+        if body_scope != frame {
+            return None;
+        }
+        let [
+            import_statement,
+            setter_statement,
+            call_statement,
+            return_statement,
+        ] = body_without_docstring(definition)
+        else {
+            return None;
+        };
+        let StatementKind::TryImportError {
+            body,
+            handler,
+            otherwise,
+            ..
+        } = &import_statement.kind
+        else {
+            return None;
+        };
+        let [
+            Statement {
+                kind: StatementKind::Import(import),
+                ..
+            },
+        ] = body.as_slice()
+        else {
+            return None;
+        };
+        let [
+            Statement {
+                kind:
+                    StatementKind::Assign {
+                        names,
+                        value,
+                        annotation: None,
+                    },
+                ..
+            },
+        ] = handler.as_slice()
+        else {
+            return None;
+        };
+        let [fallback] = names.as_slice() else {
+            return None;
+        };
+        if !matches!(
+            value.as_ref(),
+            Some(Expression {
+                kind: ExpressionKind::None,
+                ..
+            })
+        ) {
+            return None;
+        }
+        let StatementKind::Define(setter_definition) = &setter_statement.kind else {
+            return None;
+        };
+        let StatementKind::Evaluate(call) = &call_statement.kind else {
+            return None;
+        };
+        let StatementKind::Return(Some(Expression {
+            kind: ExpressionKind::Name(read),
+            ..
+        })) = &return_statement.kind
+        else {
+            return None;
+        };
+        let call_at = call_statement.at;
+        if import.local.text != name
+            || fallback.text != name
+            || read != name
+            || !otherwise.is_empty()
+            || position(call_at) >= position(before)
+            || !plain_nullary_function(setter_definition)
+            || !matches!(body_without_docstring(setter_definition), [Statement {
+                kind: StatementKind::SetNonlocalName {
+                    name: target,
+                    value: Expression { kind: ExpressionKind::None, .. },
+                },
+                ..
+            }] if target.text == name)
+            || !matches!(&call.kind, ExpressionKind::Call {
+                function,
+                arguments,
+                keywords,
+            } if arguments.is_empty() && keywords.is_empty()
+                && matches!(&function.kind, ExpressionKind::Name(callee)
+                    if callee == &setter_definition.name.text))
+        {
+            return None;
+        }
+        let setter = *self.by_location.get(&(
+            frame,
+            setter_definition.name.at.line,
+            setter_definition.name.at.column,
+        ))?;
+        matches!(self.symbols[setter].binding, Binding::Definition(found, _)
+            if std::ptr::eq(found, setter_definition)
+                && self.local(frame, &setter_definition.name.text, call_at) == Some(setter))
+        .then_some(match self.symbols[setter].binding {
+            Binding::Definition(_, scope) => scope,
+            _ => unreachable!(),
+        })
+    }
 }
 
 fn call_receiver(function: &Expression) -> &Expression {
