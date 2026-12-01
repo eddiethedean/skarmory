@@ -13,6 +13,7 @@ from phase03_replacement import (
     FASTAPI_FIXTURE,
     FASTAPI_TEST,
     IMPORT_CASE,
+    IMPORT_FIXTURE,
     contract,
     original_prerequisites,
     replacement_evidence,
@@ -20,6 +21,84 @@ from phase03_replacement import (
 
 
 class ReviewedReplacementTests(unittest.TestCase):
+    def test_import_subclass_replacement_requires_the_actual_incomplete_scope(self):
+        _, _, frozen, assertions = contract(IMPORT_CASE)
+        prerequisites = original_prerequisites(IMPORT_CASE)
+        case = {
+            "id": IMPORT_CASE,
+            "assertions": frozen,
+            "prerequisites": prerequisites,
+            "reviewed_replacement": {"assertions": assertions},
+        }
+        issues = [
+            ["unresolved_call", "app.py", 4, 5],
+            ["unresolved_call", "app.py", 5, 12],
+        ]
+        original = {
+            "selected_paths": ["app.py", "base.py", "extensions.py"],
+            "selected_files": 3,
+            "extracted_files": 3,
+            "coverage_status": "incomplete",
+            "coverage_issues": issues,
+            "public_errors": issues,
+            "grep_enabled": False,
+            "abstentions": [[
+                "unresolved_subclass_candidate", "extensions.py", 2, "extensions.Extension",
+            ]],
+            "evidence": {
+                "app.discover": [["direct_call", "certain"]],
+                "base.Plugin": [["base_class", "certain"], ["class_reference", "certain"]],
+            },
+            "unused_classes": [],
+            "unused_functions": [],
+        }
+        loaded = {
+            **original,
+            "coverage_status": "complete",
+            "coverage_issues": [],
+            "public_errors": [],
+            "abstentions": [],
+            "evidence": {
+                "base.Plugin": [["base_class", "certain"], ["class_reference", "certain"]],
+                "extensions.Extension": [["subclass_discovery", "possible"]],
+            },
+        }
+        unloaded = {
+            **original,
+            "coverage_status": "complete",
+            "coverage_issues": [],
+            "public_errors": [],
+            "abstentions": [],
+            "unused_classes": ["extensions.Extension"],
+            "evidence": {
+                "base.Plugin": [["base_class", "certain"], ["class_reference", "certain"]],
+            },
+        }
+        result = {
+            "reference_status": "passed",
+            "reference_assertions": frozen,
+            "status": "passed",
+            "assertions": assertions,
+            "prerequisites": dict.fromkeys(prerequisites, "passed"),
+            "original_candidate_status": "failed",
+            "original_candidate_assertions": [],
+            "candidate_failed_assertion": frozen[0],
+            "replacement_evidence": {
+                "fixture_sha256": IMPORT_FIXTURE,
+                "original": original,
+                "loaded": loaded,
+                "unloaded": unloaded,
+                "runtime": ["extensions.Extension"],
+            },
+        }
+
+        self.assertEqual(verify_preview_result(result, case), [])
+        changed = copy.deepcopy(result)
+        changed["replacement_evidence"]["original"]["coverage_issues"].append(
+            ["unresolved_call", "app.py", 6, 10],
+        )
+        self.assertTrue(verify_preview_result(changed, case))
+
     def test_property_provider_requires_frozen_failure_and_runtime_controls(self):
         case_id = property_provider.CASE
         _, _, frozen, replacement = contract(case_id)

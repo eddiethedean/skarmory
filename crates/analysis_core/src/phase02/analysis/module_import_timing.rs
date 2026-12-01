@@ -160,6 +160,12 @@ impl<'a> Graph<'a> {
         if *bindings.last()? != replacement || self.scopes[file].open_wildcard {
             return None;
         }
+        if let Some(value) =
+            self.settled_import_error_handler_value(file, name, replacement, bindings)
+        {
+            self.mark_binding_read(replacement);
+            return Some(value);
+        }
         let Binding::Definition(reader_def, _) = self.symbols[reader].binding else {
             return None;
         };
@@ -310,6 +316,68 @@ impl<'a> Graph<'a> {
             replacement,
             depth,
         )
+    }
+
+    fn settled_import_error_handler_value(
+        &self,
+        file: ScopeId,
+        name: &str,
+        replacement: SymbolId,
+        bindings: &[SymbolId],
+    ) -> Option<Value> {
+        let [import_id, assigned_id] = bindings else {
+            return None;
+        };
+        if *assigned_id != replacement {
+            return None;
+        }
+        let Binding::Import(import) = self.symbols[*import_id].binding else {
+            return None;
+        };
+        let Binding::Variable(Some(value), _) = self.symbols[replacement].binding else {
+            return None;
+        };
+        if !matches!(value.kind, ExpressionKind::None) {
+            return None;
+        }
+
+        let target_at = position(self.symbols[replacement].name.at);
+        self.scopes[file].body.iter().find_map(|statement| {
+            let StatementKind::TryImportError {
+                body,
+                handler,
+                otherwise,
+                body_may_raise,
+            } = &statement.kind
+            else {
+                return None;
+            };
+            if !otherwise.is_empty()
+                || import_error_flow(body, *body_may_raise) != ImportErrorFlow::Always
+                || !matches!(body.first().map(|statement| &statement.kind),
+                    Some(StatementKind::Import(actual)) if std::ptr::eq(actual, import))
+            {
+                return None;
+            }
+            let [statement] = handler.as_slice() else {
+                return None;
+            };
+            let StatementKind::Assign {
+                names,
+                value: Some(value),
+                annotation: None,
+            } = &statement.kind
+            else {
+                return None;
+            };
+            let [target] = names.as_slice() else {
+                return None;
+            };
+            if !matches!(value.kind, ExpressionKind::None) {
+                return None;
+            }
+            (target.text == name && position(target.at) == target_at).then_some(Value::None)
+        })
     }
 
     fn settled_initializer_call_read(

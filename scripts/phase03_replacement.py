@@ -308,7 +308,7 @@ def import_assertions(observed):
     loaded = observed["loaded"]
     unloaded = observed["unloaded"]
     candidate = "extensions.Extension"
-    issues = [("unresolved_call", "app.py", line, col) for line, col in ((4, 5), (5, 12), (6, 10))]
+    issues = [("unresolved_call", "app.py", line, col) for line, col in ((4, 5), (5, 12))]
     checks = [
         exact_coverage(original, IMPORT_FIXTURE, issues, False)
         and original["evidence"].get("app.discover") == [["direct_call", "certain"]],

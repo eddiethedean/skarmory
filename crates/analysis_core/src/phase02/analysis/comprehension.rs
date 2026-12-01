@@ -14,6 +14,101 @@ struct Evaluation<'a> {
 }
 
 impl<'a> Graph<'a> {
+    pub(super) fn scalar_comprehension_assignment_value(
+        &self,
+        scope: ScopeId,
+        name: &str,
+        binding: SymbolId,
+        before: Location,
+    ) -> Option<Value> {
+        let symbol = self.symbols.get(binding)?;
+        if symbol.scope != scope || symbol.name.text != name {
+            return None;
+        }
+        let Binding::Variable(Some(stored), _) = symbol.binding else {
+            return None;
+        };
+        let ExpressionKind::IterationVariable(stored_target) = stored.kind else {
+            return None;
+        };
+        let target_at = position(symbol.name.at);
+        self.scopes[scope]
+            .body
+            .iter()
+            .filter(|statement| position(statement.at) < position(before))
+            .find_map(|statement| {
+                let StatementKind::Assign {
+                    names,
+                    value: Some(value),
+                    annotation: None,
+                } = &statement.kind
+                else {
+                    return None;
+                };
+                if names.len() != 1 {
+                    return None;
+                }
+                let ExpressionKind::Comprehension {
+                    form: ComprehensionForm::List,
+                    iterators,
+                    elements,
+                } = &value.kind
+                else {
+                    return None;
+                };
+                let [iterator] = iterators.as_slice() else {
+                    return None;
+                };
+                let [element] = elements.as_slice() else {
+                    return None;
+                };
+                let ExpressionKind::NamedAssignment {
+                    name: assigned,
+                    value: assigned_value,
+                } = &element.kind
+                else {
+                    return None;
+                };
+                let ExpressionKind::IterationVariable(element_target) = assigned_value.kind else {
+                    return None;
+                };
+                if assigned.text != name
+                    || position(assigned.at) != target_at
+                    || !std::ptr::eq(assigned_value.as_ref(), stored)
+                    || position(stored_target) != position(iterator.target)
+                    || position(element_target) != position(iterator.target)
+                    || !iterator.unpacked_targets.is_empty()
+                    || !iterator.filters.is_empty()
+                {
+                    return None;
+                }
+                let ExpressionKind::Sequence { items, .. } = &iterator.iterable.kind else {
+                    return None;
+                };
+                if items.is_empty()
+                    || items.len() > MAX_COMPREHENSION_STEPS
+                    || !items.iter().all(|item| {
+                        matches!(
+                            item.kind,
+                            ExpressionKind::None
+                                | ExpressionKind::Bool(_)
+                                | ExpressionKind::Scalar(_)
+                                | ExpressionKind::Text(_)
+                        )
+                    })
+                {
+                    return None;
+                }
+                match &items.last()?.kind {
+                    ExpressionKind::None => Some(Value::None),
+                    ExpressionKind::Bool(value) => Some(Value::Bool(*value)),
+                    ExpressionKind::Scalar(_) => Some(Value::Scalar),
+                    ExpressionKind::Text(value) => Some(Value::Text(value.clone())),
+                    _ => None,
+                }
+            })
+    }
+
     pub(super) fn fresh_instance_comprehension(
         &mut self,
         scope: ScopeId,
@@ -120,7 +215,12 @@ impl<'a> Graph<'a> {
                     .copied()
                     .find(|&id| position(self.symbols[id].name.at) == position(name.at))?;
                 let symbol = &self.symbols[target];
-                if symbol.scope != scope || !matches!(symbol.binding, Binding::Variable(None, _)) {
+                let stores_iteration_value = match symbol.binding {
+                    Binding::Variable(None, _) => true,
+                    Binding::Variable(Some(stored), _) => std::ptr::eq(stored, value.as_ref()),
+                    _ => false,
+                };
+                if symbol.scope != scope || !stores_iteration_value {
                     return None;
                 }
             }

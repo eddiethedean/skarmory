@@ -6807,6 +6807,15 @@ impl<'a> Graph<'a> {
                     {
                         return Value::None;
                     }
+                    if self.phase03
+                        && !lazy
+                        && binding_scope == scope
+                        && let Some(value) =
+                            self.scalar_comprehension_assignment_value(scope, name, id, before)
+                    {
+                        self.mark_binding_read(id);
+                        return value;
+                    }
                     if !lazy && let Some(write) = self.closure_cell_read(scope, expression) {
                         self.read.insert(id);
                         let replacement = self.identity(
@@ -19978,6 +19987,43 @@ print(choose(True))
         );
         assert!(unreachable.issues.is_empty(), "{:?}", unreachable.issues);
         assert_eq!(names(&unreachable, Category::Import), ["math"]);
+    }
+
+    #[test]
+    fn unconditional_import_error_handler_rebinding_replaces_the_try_prefix_binding() {
+        let report = analyze_phase03(
+            &[
+                phase03_module("pkg/__init__.py", "pkg", ""),
+                phase03_module(
+                    "pkg/left.py",
+                    "pkg.left",
+                    "def convert(value): return value\n",
+                ),
+                phase03_module(
+                    "pkg/consumer.py",
+                    "pkg.consumer",
+                    "try:\n    from pkg.left import convert as active\n    raise ImportError()\nexcept ImportError:\n    active = None\ndef use():\n    return active\n",
+                ),
+                phase03_module("main.py", "main", "from pkg.consumer import use\nuse()\n"),
+            ],
+            &[],
+        );
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert_eq!(names(&report, Category::Import), ["convert"]);
+    }
+
+    #[test]
+    fn scalar_comprehension_walrus_keeps_the_outer_type_import_unread() {
+        let report = analyze_phase03(
+            &[phase03_module(
+                "app.py",
+                "app",
+                "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from library import Group\ndef values():\n    items = [(Group := item) for item in (1,)]\n    return Group, items\ndef make():\n    from library import Group\n    return Group()\nvalues()\nmake()\n",
+            )],
+            &[],
+        );
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert_eq!(names(&report, Category::Import), ["Group"]);
     }
 
     #[test]
