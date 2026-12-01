@@ -2204,7 +2204,11 @@ impl Graph<'_> {
                 || self.scopes[scope]
                     .owner
                     .is_some_and(|owner| self.conditional.contains_key(&owner));
-            let value = self.identity_with_dormant_declarations(scope, callback, before, 0);
+            let value = self
+                .django_autoreload_parameter_value(scope, callback, before)
+                .unwrap_or_else(|| {
+                    self.identity_with_dormant_declarations(scope, callback, before, 0)
+                });
             if let Some(invocation) = self.django_autoreload_invocation(value) {
                 let certainty = if conditional { "possible" } else { "certain" };
                 self.invoke(scope, invocation, "django_autoreload", certainty, at);

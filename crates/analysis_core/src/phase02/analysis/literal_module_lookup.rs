@@ -33,7 +33,7 @@ impl Graph<'_> {
         {
             return None;
         }
-        let [assignment, returned_statement] = body_without_docstring(&definition) else {
+        let [assignment, returned_statement] = body_without_docstring(definition) else {
             return None;
         };
         let StatementKind::Assign {
@@ -113,12 +113,8 @@ impl Graph<'_> {
             Value::Text(name) => name,
             _ => self.passive_parameter_text(call.scope, name, call.before, call.at)?,
         };
-        let Some(project) = self.discovery else {
-            return None;
-        };
-        let Some(&module) = self.modules.get(name.as_str()) else {
-            return None;
-        };
+        let project = self.discovery?;
+        let &module = self.modules.get(name.as_str())?;
         let path = self.files[module].path.as_str();
         let source_is_unambiguous = if let Some((package, child)) = name.rsplit_once('.') {
             project.package_source_unambiguous(package, child, Some(path))
@@ -161,14 +157,10 @@ impl Graph<'_> {
         before: Location,
         at: Location,
     ) -> Option<String> {
-        let Some(parameter) = self.parameter_binding(scope, expression, before) else {
-            return None;
-        };
+        let parameter = self.parameter_binding(scope, expression, before)?;
         let symbol_scope = self.symbols[parameter].scope;
         let name = self.symbols[parameter].name.text.clone();
-        let Some(owner) = self.scopes[symbol_scope].owner else {
-            return None;
-        };
+        let owner = self.scopes[symbol_scope].owner?;
         let Some(Value::Text(default)) = self.namespace_parameter_default(parameter) else {
             return None;
         };

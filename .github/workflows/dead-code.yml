@@ -110,6 +110,19 @@ jobs:
               --candidate-revision "$(git rev-parse HEAD)" \
               --diagnostics --output phase03-evidence/sdk-diagnostics.json
           fi
+      - name: Run the native engine conformance shard
+        run: |
+          cargo test --locked --release -p skarmory_core --lib --no-run --message-format=json \
+            > phase03-evidence/engine.build.json
+          engine=$(python tests/conformance/phase03_engine.py phase03-evidence/engine.build.json)
+          printf '%s\n' "$engine" > phase03-evidence/engine.path
+          phase03-skylos/.venv/bin/python tests/conformance/run_phase03_seed.py \
+            --upstream phase03-skylos \
+            --inventory tests/conformance/phase03-inventory.toml \
+            --variant "$DEAD_CODE_ENGINE_VARIANT" \
+            --artifact "$engine" \
+            --candidate-revision "$(git rev-parse HEAD)" \
+            --output phase03-evidence/engine.receipt.json
       - name: Record frozen Python reachability reference results
         working-directory: phase03-skylos-frozen
         env:
@@ -266,19 +279,6 @@ jobs:
             --artifact "${wheels[0]}" \
             --candidate-revision "$(git rev-parse HEAD)" \
             --output phase03-evidence/sdk-accelerator.receipt.json
-      - name: Run the native engine conformance shard
-        run: |
-          cargo test --locked --release -p skarmory_core --lib --no-run --message-format=json \
-            > phase03-evidence/engine.build.json
-          engine=$(python tests/conformance/phase03_engine.py phase03-evidence/engine.build.json)
-          printf '%s\n' "$engine" > phase03-evidence/engine.path
-          phase03-skylos/.venv/bin/python tests/conformance/run_phase03_seed.py \
-            --upstream phase03-skylos \
-            --inventory tests/conformance/phase03-inventory.toml \
-            --variant "$DEAD_CODE_ENGINE_VARIANT" \
-            --artifact "$engine" \
-            --candidate-revision "$(git rev-parse HEAD)" \
-            --output phase03-evidence/engine.receipt.json
       - name: Reconcile required case results
         if: ${{ !cancelled() }}
         shell: bash

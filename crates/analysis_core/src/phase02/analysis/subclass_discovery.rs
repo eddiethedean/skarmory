@@ -747,12 +747,7 @@ impl Graph<'_> {
 
         let project_loader_targets = self.project_loader_targets.get(&lookup.scope).cloned();
 
-        if self
-            .subclass_call_boundary(lookup.scope, lookup.at)
-            .is_none()
-        {
-            return None;
-        }
+        self.subclass_call_boundary(lookup.scope, lookup.at)?;
         let caller_positions = if lookup.scope == file {
             vec![lookup.at]
         } else {
@@ -789,9 +784,7 @@ impl Graph<'_> {
 
         let mut discovery = Discovery::default();
         for before in caller_positions {
-            let Some(boundary) = self.subclass_call_boundary(file, before) else {
-                return None;
-            };
+            let boundary = self.subclass_call_boundary(file, before)?;
             let mut pending = Vec::new();
             if !self.subclass_prefix_imports(file, self.scopes[file].body, boundary, &mut pending)
                 || (lookup.scope != file
@@ -920,7 +913,7 @@ impl Graph<'_> {
         definition: &Definition,
     ) -> Option<FileLoaderContract> {
         if definition.kind != DefinitionKind::Function
-            || definition.decorators.len() != 0
+            || !definition.decorators.is_empty()
             || !definition.simple_positional_parameters
             || definition.parameters.len() != 1
             || definition.required_positional_parameter_count != 1
@@ -1199,7 +1192,7 @@ impl Graph<'_> {
             _ => return None,
         };
         self.file_loader_imports_are_stable(function_scope, definition)
-            .then(|| FileLoaderContract {
+            .then_some(FileLoaderContract {
                 executes_module: false,
                 returns_module,
             })
@@ -1294,9 +1287,7 @@ impl Graph<'_> {
         else {
             return None;
         };
-        let Some(contract) = self.file_loader_behavior(function_scope, definition) else {
-            return None;
-        };
+        let contract = self.file_loader_behavior(function_scope, definition)?;
         let [argument] = arguments else {
             return None;
         };
@@ -1304,9 +1295,7 @@ impl Graph<'_> {
         let Value::ProjectPath(path) = value else {
             return None;
         };
-        let Some(target) = self.project_file(&path) else {
-            return None;
-        };
+        let target = self.project_file(&path)?;
         // An explicit file loader identifies its source by the normalized
         // selected path, so requiring a root-level import name here rejects
         // valid plugin files in nested or namespace-package directories.
@@ -1569,7 +1558,7 @@ impl Graph<'_> {
             || !initializer.decorators.is_empty()
             || !initializer.simple_positional_parameters
             || initializer.parameters.len() != 2
-            || initializer.defaults.len() != 0
+            || !initializer.defaults.is_empty()
             || initializer.has_variadic_positional_parameter
             || initializer.has_variadic_keyword_parameter
             || !initializer.required_keyword_only_parameters.is_empty()
@@ -1913,12 +1902,12 @@ impl Graph<'_> {
                 "certain",
                 expression.at,
             );
-            if loader.executes_module {
-                if let Some(file) = loader.target {
-                    #[cfg(test)]
-                    self.record_module_loader_target(scope, file);
-                    pending.push((scope, loader.import, file, true));
-                }
+            if loader.executes_module
+                && let Some(file) = loader.target
+            {
+                #[cfg(test)]
+                self.record_module_loader_target(scope, file);
+                pending.push((scope, loader.import, file, true));
             }
             return true;
         }
@@ -1947,7 +1936,7 @@ impl Graph<'_> {
         };
         if definition.kind != DefinitionKind::Function
             || !definition.simple_positional_parameters
-            || definition.parameters.len() != 0
+            || !definition.parameters.is_empty()
         {
             return false;
         }
@@ -1957,10 +1946,10 @@ impl Graph<'_> {
                 StatementKind::Evaluate(call) => self
                     .project_loader_call(function_scope, call, statement.at, None)
                     .is_some_and(|loader| {
-                        if loader.executes_module {
-                            if let Some(file) = loader.target {
-                                pending.push((scope, loader.import, file, true));
-                            }
+                        if loader.executes_module
+                            && let Some(file) = loader.target
+                        {
+                            pending.push((scope, loader.import, file, true));
                         }
                         true
                     }),

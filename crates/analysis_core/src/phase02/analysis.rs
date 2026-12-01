@@ -108,6 +108,8 @@ const END: Location = Location {
 type SymbolId = usize;
 type ScopeId = usize;
 type Object = (usize, usize, usize);
+type ProjectLoaderCallIndex =
+    BTreeMap<ScopeId, BTreeMap<ScopeId, (Location, Location, SymbolId, SymbolId)>>;
 
 #[derive(Clone)]
 enum Value {
@@ -336,7 +338,7 @@ fn bounded_text_file_open(arguments: &[Expression], keywords: &[(String, Express
             if name == "encoding" && encoding == "utf-8")
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct FactoryReturns {
     classes: BTreeSet<SymbolId>,
     unresolved_alternative: bool,
@@ -374,7 +376,7 @@ struct NamespaceCopy {
     keywords: BTreeMap<String, Value>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 struct Invocation {
     target: SymbolId,
     receiver: Receiver,
@@ -403,7 +405,7 @@ impl Invocation {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum Receiver {
     Ordinary,
     Bound(SymbolId),
@@ -746,6 +748,7 @@ struct LiteralLoopLifetime {
     discarded_results: Vec<Value>,
 }
 
+#[derive(Clone)]
 struct DirectArguments {
     caller: ScopeId,
     at: Location,
@@ -1042,6 +1045,7 @@ pub(super) fn analyze_with_verification(
         callback_registries: callback_registries::Model::default(),
         dotted_registry: None,
         factory_returns: BTreeMap::new(),
+        factory_return_expressions: BTreeMap::new(),
         direct: BTreeSet::new(),
         conditional: BTreeMap::new(),
         conditional_groups: BTreeMap::new(),
@@ -1085,6 +1089,7 @@ pub(super) fn analyze_with_verification(
         issues: Vec::new(),
         scope_issues: Vec::new(),
         probing_identity: false,
+        ignore_bounded_direct_parameter_values: false,
         check_dormant_declarations: false,
         nested_lazy_imports: Vec::new(),
         lazy_type_imports: BTreeSet::new(),
@@ -1092,6 +1097,9 @@ pub(super) fn analyze_with_verification(
         uncertainties: Vec::new(),
         fixtures: BTreeMap::new(),
         direct_arguments: BTreeMap::new(),
+        direct_argument_context: None,
+        static_parameter_incomplete_methods: BTreeSet::new(),
+        unmodeled_static_parameter_method_calls: BTreeSet::new(),
         passive_parameter_calls: Vec::new(),
         #[cfg(test)]
         module_loader_contracts: Vec::new(),
@@ -1420,6 +1428,7 @@ struct Graph<'a> {
     callback_registries: callback_registries::Model,
     dotted_registry: Option<dotted_registry::PackageFactory>,
     factory_returns: BTreeMap<SymbolId, FactoryReturns>,
+    factory_return_expressions: BTreeMap<SymbolId, Vec<(ScopeId, [usize; 2])>>,
     direct: BTreeSet<SymbolId>,
     conditional: BTreeMap<SymbolId, Vec<RangeInclusive<[usize; 2]>>>,
     conditional_groups: BTreeMap<SymbolId, Vec<(usize, bool)>>,
@@ -1433,8 +1442,7 @@ struct Graph<'a> {
     subclassed: BTreeSet<SymbolId>,
     subclass_lookups: Vec<subclass_discovery::Lookup>,
     project_loader_targets: BTreeMap<ScopeId, BTreeMap<ScopeId, SymbolId>>,
-    project_loader_calls:
-        BTreeMap<ScopeId, BTreeMap<ScopeId, (Location, Location, SymbolId, SymbolId)>>,
+    project_loader_calls: ProjectLoaderCallIndex,
     non_crediting_loader_files: BTreeSet<usize>,
     non_crediting_external_class_files: BTreeSet<usize>,
     #[cfg(test)]
@@ -1464,6 +1472,7 @@ struct Graph<'a> {
     issues: Vec<Issue>,
     scope_issues: Vec<(ScopeId, Issue)>,
     probing_identity: bool,
+    ignore_bounded_direct_parameter_values: bool,
     check_dormant_declarations: bool,
     nested_lazy_imports: Vec<(ScopeId, &'a [Statement])>,
     lazy_type_imports: BTreeSet<SymbolId>,
@@ -1471,6 +1480,9 @@ struct Graph<'a> {
     uncertainties: Vec<Issue>,
     fixtures: BTreeMap<SymbolId, PytestFixture>,
     direct_arguments: BTreeMap<SymbolId, Vec<DirectArguments>>,
+    direct_argument_context: Option<(SymbolId, ScopeId, [usize; 2])>,
+    static_parameter_incomplete_methods: BTreeSet<SymbolId>,
+    unmodeled_static_parameter_method_calls: BTreeSet<SymbolId>,
     passive_parameter_calls: Vec<PassiveParameterCall>,
     #[cfg(test)]
     module_loader_contracts: Vec<(String, bool, bool)>,
@@ -3828,6 +3840,8 @@ impl<'a> Graph<'a> {
                     return Value::Instance(class);
                 }
                 if self.phase03
+                    && self.direct_argument_context.is_some()
+                    && !self.ignore_bounded_direct_parameter_values
                     && let Some(value) = self.bounded_direct_parameter_value(id)
                 {
                     return value;
@@ -6984,6 +6998,22 @@ impl<'a> Graph<'a> {
                 }
                 Value::Callable(invocation) if self.is_class(invocation.target) => {
                     if self.phase03
+                        && self
+                            .string_enum_value_constructor(
+                                invocation.target,
+                                CallArguments {
+                                    scope,
+                                    before,
+                                    at: expression.at,
+                                    positional: arguments,
+                                    keywords,
+                                },
+                            )
+                            .is_some()
+                    {
+                        return Value::Instance(invocation.target);
+                    }
+                    if self.phase03
                         && let Some((field, _)) = self.django_model_field_converter(
                             invocation.target,
                             CallArguments {
@@ -8232,6 +8262,12 @@ impl<'a> Graph<'a> {
         {
             return;
         }
+        let expressions = self.factory_return_expressions.entry(factory).or_default();
+        if !expressions.iter().any(|(existing_scope, existing_at)| {
+            *existing_scope == scope && *existing_at == position(before)
+        }) {
+            expressions.push((scope, position(before)));
+        }
         let mut returns = FactoryReturns::default();
         if matches!(result, Value::Unknown)
             && matches!(expression.kind, ExpressionKind::Conditional { .. })
@@ -8266,6 +8302,20 @@ impl<'a> Graph<'a> {
         depth: usize,
         returns: &mut FactoryReturns,
     ) {
+        self.collect_factory_return_arms_with_parameter_mode(
+            scope, expression, before, depth, returns, false,
+        );
+    }
+
+    fn collect_factory_return_arms_with_parameter_mode(
+        &mut self,
+        scope: ScopeId,
+        expression: &Expression,
+        before: Location,
+        depth: usize,
+        returns: &mut FactoryReturns,
+        external_call: bool,
+    ) {
         if depth >= MAX_BINDING_CHAIN {
             returns.unresolved_alternative = true;
             return;
@@ -8276,18 +8326,80 @@ impl<'a> Graph<'a> {
             otherwise,
         } = &expression.kind
         else {
-            returns.record(
-                &self.probe_identity(scope, expression, before),
-                self.phase03,
-            );
+            let value = if external_call {
+                self.probe_exported_factory_identity(scope, expression, before)
+            } else {
+                self.probe_identity(scope, expression, before)
+            };
+            returns.record(&value, self.phase03);
             return;
         };
-        let condition = self.probe_identity(scope, test, before);
+        let condition = if external_call {
+            self.probe_exported_factory_identity(scope, test, before)
+        } else {
+            self.probe_identity(scope, test, before)
+        };
         if !matches!(condition, Value::Bool(false)) {
-            self.collect_factory_return_arms(scope, body, before, depth + 1, returns);
+            self.collect_factory_return_arms_with_parameter_mode(
+                scope,
+                body,
+                before,
+                depth + 1,
+                returns,
+                external_call,
+            );
         }
         if !matches!(condition, Value::Bool(true)) {
-            self.collect_factory_return_arms(scope, otherwise, before, depth + 1, returns);
+            self.collect_factory_return_arms_with_parameter_mode(
+                scope,
+                otherwise,
+                before,
+                depth + 1,
+                returns,
+                external_call,
+            );
+        }
+    }
+
+    fn probe_exported_factory_identity(
+        &mut self,
+        scope: ScopeId,
+        expression: &Expression,
+        before: Location,
+    ) -> Value {
+        let previous = std::mem::replace(&mut self.ignore_bounded_direct_parameter_values, true);
+        let value = self.probe_identity(scope, expression, before);
+        self.ignore_bounded_direct_parameter_values = previous;
+        value
+    }
+
+    fn retain_exported_factory_returns(&mut self, factory: SymbolId) {
+        let Some(expressions) = self.factory_return_expressions.get(&factory).cloned() else {
+            return;
+        };
+        let mut returns = FactoryReturns::default();
+        for (scope, before) in expressions {
+            let body: &'a [Statement] = self.scopes[scope].body;
+            let Some(expression) = find_return_expression(body, before) else {
+                continue;
+            };
+            let before = Location {
+                line: before[0],
+                column: before[1],
+            };
+            self.collect_factory_return_arms_with_parameter_mode(
+                scope,
+                expression,
+                before,
+                0,
+                &mut returns,
+                true,
+            );
+        }
+        if !returns.classes.is_empty() {
+            let recorded = self.factory_returns.entry(factory).or_default();
+            recorded.classes.extend(returns.classes);
+            recorded.unresolved_alternative |= returns.unresolved_alternative;
         }
     }
 
@@ -9335,6 +9447,17 @@ impl<'a> Graph<'a> {
                         let call = CallArguments {
                             scope, before, at: expr.at, positional: arguments, keywords,
                         };
+                        if self.phase03
+                            && self.defer_static_parameter_call(function, expr, call)
+                        {
+                            self.scope_issue(
+                                scope,
+                                expr.at,
+                                "unresolved_call",
+                                "call target is outside the bounded model",
+                            );
+                            return;
+                        }
                         if self.phase03 && let Some(Value::FastapiSubclassApp(object, _)) =
                             self.fastapi_subclass_app(invocation, call, 0)
                         {
@@ -9416,6 +9539,27 @@ impl<'a> Graph<'a> {
                         }
                     }
                     Value::ReceiverMethod(parameter, member) => {
+                        if self.phase03
+                            && self.defer_static_parameter_call(
+                                function,
+                                expr,
+                                CallArguments {
+                                    scope,
+                                    before,
+                                    at: expr.at,
+                                    positional: arguments,
+                                    keywords,
+                                },
+                            )
+                        {
+                            self.scope_issue(
+                                scope,
+                                expr.at,
+                                "unresolved_call",
+                                "call target is outside the bounded model",
+                            );
+                            return;
+                        }
                         let bounded_comparison =
                             matches!(member.as_str(), "assertEqual" | "assertNotEqual")
                                 && self.bounded_unittest_comparison(
@@ -10405,6 +10549,27 @@ impl<'a> Graph<'a> {
                             return;
                         }
                         if self.phase03
+                            && self.defer_static_parameter_call(
+                                function,
+                                expr,
+                                CallArguments {
+                                    scope,
+                                    before,
+                                    at: expr.at,
+                                    positional: arguments,
+                                    keywords,
+                                },
+                            )
+                        {
+                            self.scope_issue(
+                                scope,
+                                expr.at,
+                                "unresolved_call",
+                                "call target is outside the bounded model",
+                            );
+                            return;
+                        }
+                        if self.phase03
                             && (self.defer_fresh_field_call(scope, expr)
                                 || self.defer_factory_method_call(function, CallArguments {
                                     scope, before, at: expr.at, positional: arguments, keywords,
@@ -10416,16 +10581,6 @@ impl<'a> Graph<'a> {
                         if self.phase03 && arguments.is_empty() && keywords.is_empty()
                             && self.defer_log_record_message(scope, function, before, expr.at)
                         {
-                            return;
-                        }
-                        if self.phase03 && self.defer_static_parameter_call(function, expr, CallArguments {
-                            scope,
-                            before,
-                            at: expr.at,
-                            positional: arguments,
-                            keywords,
-                        }) {
-                            self.scope_issue(scope, expr.at, "unresolved_call", "call target is outside the bounded model");
                             return;
                         }
                         if self.phase03 && self.defer_django_widget_data_get(scope, expr) {
@@ -10881,6 +11036,13 @@ impl<'a> Graph<'a> {
             keywords,
         } = call;
         let id = invocation.target;
+        if self.phase03
+            && self.scopes[self.symbols[id].scope]
+                .owner
+                .is_some_and(|owner| self.is_class(owner))
+        {
+            self.unmodeled_static_parameter_method_calls.insert(id);
+        }
         if self.is_bound_metaclass_subclass_lookup(invocation)
             && (!positional.is_empty() || !keywords.is_empty())
         {
@@ -10969,6 +11131,10 @@ impl<'a> Graph<'a> {
                     "unresolved_constructor",
                     "dependency superclass allocation requires a zero-argument constructor",
                 );
+            } else if explicit_phase03
+                && let Some(member) = self.string_enum_value_constructor(id, call)
+            {
+                self.read.insert(member);
             } else if !self.phase03 || !self.framework_default_constructor(id, call, certainty) {
                 if self.phase03
                     && let Some(Value::Callable(initializer)) = self.class_member(id, "__init__", 0)
@@ -14883,6 +15049,9 @@ impl<'a> Graph<'a> {
             let visit_scope = (kind == "local_namespace").then_some(scope);
             let members = match value {
                 Value::Callable(invocation) => {
+                    if self.phase03 && matches!(kind, "public_export" | "explicit_re_export") {
+                        self.retain_exported_factory_returns(invocation.target);
+                    }
                     if self.phase03 && self.callback_generator_return(invocation, 0).is_some() {
                         self.report_unmodeled_deferred_value(
                             scope,
@@ -14904,17 +15073,16 @@ impl<'a> Graph<'a> {
                         self.constructor(scope, target, "constructor", "possible", at);
                         vec![Value::Instance(target)]
                     } else if matches!(kind, "public_export" | "explicit_re_export")
-                        && let Some(returns) = self.factory_returns.get(&target)
+                        && let Some(returns) = self.factory_returns.get(&target).cloned()
                         && exported_factories.insert(target)
                     {
                         // An external caller may consume the return value. Keep
                         // that use separate from calls that discard the result.
-                        let members = returns
-                            .classes
-                            .iter()
-                            .copied()
-                            .map(Value::Instance)
-                            .collect();
+                        let classes = returns.classes.iter().copied().collect::<Vec<_>>();
+                        for &class in &classes {
+                            self.edge(scope, class, "class_reference", "possible");
+                        }
+                        let members = classes.into_iter().map(Value::Instance).collect();
                         if returns.unresolved_alternative {
                             self.scope_issue(
                                 scope,
@@ -15155,10 +15323,48 @@ impl<'a> Graph<'a> {
     }
 
     fn bounded_direct_parameter_value(&mut self, parameter: SymbolId) -> Option<Value> {
+        self.bounded_direct_parameter_value_with_function_callables(parameter, false)
+    }
+
+    pub(super) fn django_autoreload_parameter_value(
+        &mut self,
+        scope: ScopeId,
+        expression: &Expression,
+        before: Location,
+    ) -> Option<Value> {
+        let parameter = self.parameter_binding(scope, expression, before)?;
+        self.bounded_direct_parameter_value_with_function_callables(parameter, true)
+    }
+
+    fn bounded_direct_parameter_value_with_function_callables(
+        &mut self,
+        parameter: SymbolId,
+        allow_function_callables: bool,
+    ) -> Option<Value> {
         let symbol = &self.symbols[parameter];
         let owner = self.scopes[symbol.scope].owner?;
         let name = symbol.name.text.clone();
-        let calls = self.direct_arguments.get(&owner)?;
+        if let Some((context_owner, caller, at)) = self.direct_argument_context
+            && context_owner == owner
+        {
+            let call = self
+                .direct_arguments
+                .get(&owner)?
+                .iter()
+                .find(|call| call.caller == caller && position(call.at) == at)?;
+            if !call.arguments_bound || call.conditional || call.verified {
+                return None;
+            }
+            let value = call
+                .values
+                .get(&name)
+                .cloned()
+                .or_else(|| self.namespace_parameter_default(parameter))?;
+            return (!value.contains_unknown()
+                && self.bounded_parameter_value_is_mergeable(&value, allow_function_callables))
+            .then_some(value);
+        }
+        let calls = self.direct_arguments.get(&owner)?.clone();
         if calls.is_empty()
             || calls
                 .iter()
@@ -15181,21 +15387,114 @@ impl<'a> Graph<'a> {
         let first = values.first()?.clone();
         if values
             .iter()
-            .all(|value| Self::same_bounded_parameter_value(&first, value))
+            .all(|value| self.same_bounded_parameter_value(&first, value, allow_function_callables))
         {
             Some(first)
-        } else {
+        } else if values
+            .iter()
+            .all(|value| self.bounded_parameter_value_is_mergeable(value, allow_function_callables))
+            && calls
+                .iter()
+                .map(|call| call.caller)
+                .collect::<BTreeSet<_>>()
+                .len()
+                == 1
+            && if self.scopes[calls[0].caller].parent.is_none() {
+                calls.len() == 1
+            } else {
+                self.direct_caller_has_single_module_invocation(
+                    calls[0].caller,
+                    0,
+                    &mut BTreeSet::new(),
+                )
+            }
+        {
             Some(Value::alternatives(values))
+        } else {
+            None
         }
     }
 
-    fn same_bounded_parameter_value(left: &Value, right: &Value) -> bool {
+    fn direct_caller_has_single_module_invocation(
+        &self,
+        scope: ScopeId,
+        depth: usize,
+        visiting: &mut BTreeSet<SymbolId>,
+    ) -> bool {
+        if depth >= MAX_BINDING_CHAIN {
+            return false;
+        }
+        if self.scopes[scope].parent.is_none() {
+            return true;
+        }
+        let Some(owner) = self.scopes[scope].owner else {
+            return false;
+        };
+        if matches!(self.symbols[owner].binding,
+            Binding::Definition(definition, _) if definition.kind == DefinitionKind::Class)
+            && self.scopes[scope].parent == Some(self.scopes[scope].file)
+        {
+            return true;
+        }
+        if !visiting.insert(owner) {
+            return false;
+        }
+        let reachable = self.direct_arguments.get(&owner).is_some_and(|calls| {
+            let callers: Vec<_> = calls
+                .iter()
+                .filter(|call| call.arguments_bound && !call.conditional && !call.verified)
+                .collect();
+            callers.len() == 1
+                && self.direct_caller_has_single_module_invocation(
+                    callers[0].caller,
+                    depth + 1,
+                    visiting,
+                )
+        });
+        visiting.remove(&owner);
+        reachable
+    }
+
+    fn bounded_parameter_value_is_mergeable(
+        &self,
+        value: &Value,
+        allow_function_callables: bool,
+    ) -> bool {
+        match value {
+            Value::None
+            | Value::Scalar
+            | Value::Bool(_)
+            | Value::Integer(_)
+            | Value::Text(_)
+            | Value::Provider(_)
+            | Value::ProjectPath(_)
+            | Value::ResolveProjectPath(_)
+            | Value::Module(_) => true,
+            Value::Callable(invocation) => {
+                allow_function_callables || self.is_class(invocation.target)
+            }
+            Value::Sequence(values) | Value::Alternatives(values) => values.iter().all(|value| {
+                self.bounded_parameter_value_is_mergeable(value, allow_function_callables)
+            }),
+            _ => false,
+        }
+    }
+
+    fn same_bounded_parameter_value(
+        &self,
+        left: &Value,
+        right: &Value,
+        allow_function_callables: bool,
+    ) -> bool {
         match (left, right) {
             (Value::None, Value::None) | (Value::Scalar, Value::Scalar) => true,
             (Value::Bool(left), Value::Bool(right)) => left == right,
             (Value::Integer(left), Value::Integer(right)) => left == right,
             (Value::Text(left), Value::Text(right)) => left == right,
             (Value::Provider(left), Value::Provider(right)) => left == right,
+            (Value::Callable(left), Value::Callable(right)) => {
+                left == right && (allow_function_callables || self.is_class(left.target))
+            }
             (Value::ProjectPath(left), Value::ProjectPath(right))
             | (Value::ResolveProjectPath(left), Value::ResolveProjectPath(right)) => left == right,
             _ => false,
@@ -17527,6 +17826,46 @@ fn conventional_dunder(name: &str) -> bool {
 
 fn position(at: Location) -> [usize; 2] {
     [at.line, at.column]
+}
+
+fn find_return_expression(body: &[Statement], at: [usize; 2]) -> Option<&Expression> {
+    for statement in body {
+        if position(statement.at) == at
+            && let StatementKind::Return(Some(expression)) = &statement.kind
+        {
+            return Some(expression);
+        }
+        let nested = match &statement.kind {
+            StatementKind::If {
+                body, otherwise, ..
+            } => find_return_expression(body, at).or_else(|| find_return_expression(otherwise, at)),
+            StatementKind::With { body, .. } | StatementKind::RegistryLoop { body, .. } => {
+                find_return_expression(body, at)
+            }
+            StatementKind::TryImportError {
+                body,
+                handler,
+                otherwise,
+                ..
+            } => find_return_expression(body, at)
+                .or_else(|| find_return_expression(handler, at))
+                .or_else(|| find_return_expression(otherwise, at)),
+            StatementKind::OptionalProjectClassFallback { fallback, .. }
+            | StatementKind::GuardedProjectImport { fallback, .. } => {
+                find_return_expression(fallback, at)
+            }
+            _ => None,
+        };
+        if nested.is_some() {
+            return nested;
+        }
+        if let StatementKind::GuardedProjectImport { otherwise, .. } = &statement.kind
+            && let Some(expression) = find_return_expression(otherwise, at)
+        {
+            return Some(expression);
+        }
+    }
+    None
 }
 
 fn namespace_span(body: &[Statement]) -> Option<RangeInclusive<[usize; 2]>> {
