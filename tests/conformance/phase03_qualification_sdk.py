@@ -18,6 +18,7 @@ from phase03_registry import (
 from phase03_wildcards import SOURCE as WILDCARD_SOURCE, patch_wildcard_capture, wildcard_report
 
 SDK_SOURCE_ADMISSION = "installed-sdk-qualification-source-admission"
+DOCUMENTATION_SOURCE_PROOF = "installed-sdk-documentation-source-evidence"
 _RUST_SOURCE = "test/test_dead_code_confidence.py"
 _RUST_TEST = "test_rust_dead_code_is_experimental_and_hidden_by_default"
 _RUST_CASE = f"{_RUST_SOURCE}::{_RUST_TEST}"
@@ -446,6 +447,74 @@ def _verify_project_venv_report(target, report):
         raise ValueError("The installed SDK report did not preserve project venv ownership and uncertainty")
 
 
+def verify_public_api_documentation_sources(case, target, report):
+    """Check that rendered API evidence points back to the admitted documentation page."""
+    target = Path(target).resolve()
+    rows = report["dead_code_evidence"]["symbols"]
+    documented = {}
+    for row in rows:
+        events = [event for event in row["evidence"] if event["kind"] == "api_docs_reference"]
+        sources = row.get("documentation_sources", [])
+        if bool(events) != bool(sources):
+            raise ValueError(f"Documentation evidence for {row['qualified_name']} lost its source page")
+        if not events:
+            continue
+        checked = set()
+        for source in sources:
+            path = Path(source)
+            if path.is_absolute() or path.suffix not in {".md", ".rst", ".txt"}:
+                raise ValueError(f"Documentation evidence has an invalid source path: {source!r}")
+            resolved = (target / path).resolve()
+            try:
+                relative = resolved.relative_to(target).as_posix()
+            except ValueError as error:
+                raise ValueError(f"Documentation evidence escapes the admitted project: {source!r}") from error
+            if not resolved.is_file():
+                raise ValueError(f"Documentation evidence names a missing source page: {source!r}")
+            checked.add(relative)
+        documented[row["qualified_name"]] = checked
+
+    key = case["id"]
+    source = case["source"]
+    if source == "test/test_public_api_documentation_precision.py":
+        pages = sorted((target / "docs").glob("api.*"))
+        if len(pages) != 1 or pages[0].suffix not in {".md", ".rst"} or not pages[0].read_bytes():
+            raise ValueError("The pinned documentation fixture did not stage its original API page")
+        expected_page = pages[0].relative_to(target).as_posix()
+        positive_surface = (
+            "::test_real_docs_targets_remain_live_without_rescuing_neighbors[" in key
+            or "::test_rendered_markdown_container_roles_remain_supported[" in key
+            or "::test_explicit_all_members_selects_undocumented_members[" in key
+            or any(
+                "::test_mkdocstrings_selection_is_explicit_and_conservative[" in key
+                and key.endswith(f"-expected{index}]")
+                for index in (0, 3, 5, 6, 11, 12)
+            )
+        )
+        surface = "lib.api.surface_api"
+        if positive_surface and documented.get(surface) != {expected_page}:
+            raise ValueError("A rendered API target lacks evidence for its actual documentation page")
+        if any(paths != {expected_page} for paths in documented.values()):
+            raise ValueError("A documentation reference was attributed to a different rendered page")
+    elif key.endswith("::test_api_documentation_declares_public_names"):
+        expected = {
+            "lib.members.documented_member": "docs/api.rst",
+            "lib.roles.linked_function": "docs/api.rst",
+            "lib.myst.myst_member": "docs/myst.md",
+            "lib.mk.mk_member": "docs/myst.md",
+        }
+        for name, page in expected.items():
+            if documented.get(name) != {page}:
+                raise ValueError(f"Rendered API evidence for {name} did not preserve {page}")
+        controls = {
+            "lib.members._private_member",
+            "lib.members.undocumented_member",
+            "lib.elsewhere.not_in_docs",
+        }
+        if controls & documented.keys():
+            raise ValueError("Private or unrendered neighboring APIs gained documentation evidence")
+
+
 def qualification_report(case, path, options, report, scan=None, *, allow_incomplete=False):
     """Prove admission of the exact pinned inputs and project only the required report fields."""
     target = Path(path).resolve()
@@ -528,6 +597,8 @@ def qualification_report(case, path, options, report, scan=None, *, allow_incomp
         pages = sorted((target / "docs").glob("api.*"))
         if len(pages) != 1 or pages[0].suffix not in {".md", ".rst"} or not pages[0].read_bytes():
             raise ValueError("The pinned documentation fixture did not stage its original API page")
+    if DOCUMENTATION_SOURCE_PROOF in case.get("prerequisites", ()):
+        verify_public_api_documentation_sources(case, target, report)
     if case["source"] == "test/test_utf8_bom_sources.py" and (
         not (target / "app.py").read_bytes().startswith(codecs.BOM_UTF8)
         or options.get("trace_file") is not False

@@ -183,6 +183,8 @@ struct Evidence {
     full_name: String,
     kind: &'static str,
     certainty: &'static str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    documentation_sources: Vec<String>,
     #[serde(skip)]
     suppression: Option<config::EntrypointSuppression>,
 }
@@ -551,6 +553,8 @@ struct SymbolEvidence {
     line: usize,
     evidence: Vec<SymbolEvent>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    documentation_sources: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     classification: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     decision: Option<SymbolDecision>,
@@ -581,21 +585,24 @@ impl RetainedEvidence {
             return Self::Flat(evidence);
         }
         let mut symbols = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut documentation_sources = BTreeMap::<_, BTreeSet<String>>::new();
         for event in evidence {
-            symbols
-                .entry((event.full_name, event.file, event.line))
-                .or_default()
-                .insert(SymbolEvent {
-                    kind: match event.kind {
-                        "runtime_trace" => "trace_hit",
-                        "runtime_coverage" | runtime_evidence::COVERAGE_DECLARATION => {
-                            "coverage_hit"
-                        }
-                        other => other,
-                    },
-                    certainty: event.certainty,
-                    suppression: event.suppression,
-                });
+            let key = (event.full_name, event.file, event.line);
+            if !event.documentation_sources.is_empty() {
+                documentation_sources
+                    .entry(key.clone())
+                    .or_default()
+                    .extend(event.documentation_sources);
+            }
+            symbols.entry(key).or_default().insert(SymbolEvent {
+                kind: match event.kind {
+                    "runtime_trace" => "trace_hit",
+                    "runtime_coverage" | runtime_evidence::COVERAGE_DECLARATION => "coverage_hit",
+                    other => other,
+                },
+                certainty: event.certainty,
+                suppression: event.suppression,
+            });
         }
         for event in verification {
             symbols
@@ -644,7 +651,8 @@ impl RetainedEvidence {
         Self::Grouped {
             symbols: symbols
                 .into_iter()
-                .map(|((qualified_name, file, line), evidence)| {
+                .map(|(key, evidence)| {
+                    let (qualified_name, file, line) = key.clone();
                     let decision = evidence.iter().find_map(|event| {
                         let tag = match event.kind {
                             NO_REACHABLE_CALLERS => NO_REACHABLE_CALLERS,
@@ -673,6 +681,9 @@ impl RetainedEvidence {
                         file,
                         line,
                         evidence: evidence.into_iter().collect(),
+                        documentation_sources: documentation_sources
+                            .remove(&key)
+                            .map(|sources| sources.into_iter().collect()),
                         classification,
                         decision,
                     }
@@ -725,6 +736,7 @@ impl RetainedEvidence {
                     file: file.into(),
                     line,
                     evidence: Vec::new(),
+                    documentation_sources: None,
                     classification: None,
                     decision,
                 }),

@@ -168,6 +168,17 @@ unresolved writes keep coverage incomplete. Dynamic execution of arbitrary
 input through `exec` or `eval` remains unscored in the
 `python-exec-namespace` corpus case.
 
+### Rendered documentation and public API evidence
+
+Phase 0.3 treats supported Sphinx autodoc directives, MyST Python roles and
+directives, and mkdocstrings module selections as possible external API use.
+The report keeps the resolved symbol identity and lists the rendered page in
+`dead_code_evidence.symbols[].documentation_sources`. Only selected public
+members are retained; explicit exclusions, private names, unrendered neighbors,
+literal markup, and changelog references remain controls. This evidence is
+separate from source declaration locations and does not imply that the callable
+was executed.
+
 ### Unused Python dependencies
 
 Enable Python `SKY-U005` with `skarmory --profile skylos-0.3 --quality .`,

@@ -1131,6 +1131,7 @@ pub(super) fn analyze_with_verification(
         wildcard_import_path: Vec::new(),
         wildcard_reads: BTreeSet::new(),
         namespace_exports: BTreeMap::new(),
+        documentation_sources: BTreeMap::new(),
         #[cfg(test)]
         public_api_targets: BTreeSet::new(),
         #[cfg(test)]
@@ -1515,6 +1516,7 @@ struct Graph<'a> {
     nonnull_bindings: Vec<BTreeSet<SymbolId>>,
     guarded_parameter_values: BTreeMap<GuardedParameterValueKey, Value>,
     namespace_exports: BTreeMap<ScopeId, Vec<Export>>,
+    documentation_sources: BTreeMap<SymbolId, BTreeSet<String>>,
     #[cfg(test)]
     public_api_targets: BTreeSet<String>,
     #[cfg(test)]
@@ -17689,6 +17691,14 @@ impl<'a> Graph<'a> {
                 full_name: self.full_name(id),
                 kind,
                 certainty,
+                documentation_sources: if kind == "api_docs_reference" {
+                    self.documentation_sources
+                        .get(&id)
+                        .map(|sources| sources.iter().cloned().collect())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                },
                 suppression: if kind == CONFIGURED_ENTRYPOINT {
                     self.entrypoint_suppressions.get(&id).cloned()
                 } else {
@@ -17804,6 +17814,7 @@ impl<'a> Graph<'a> {
                             full_name: self.full_name(id),
                             kind: reason,
                             certainty: "certain",
+                            documentation_sources: Vec::new(),
                             suppression: None,
                         });
                     }

@@ -78,6 +78,66 @@ fn names<'a>(report: &'a Value, section: &str) -> Vec<&'a str> {
 }
 
 #[test]
+fn rendered_api_evidence_names_its_documentation_source() {
+    let root = project(&[
+        (
+            "pyproject.toml",
+            "[project]\nname = \"lib\"\nversion = \"1\"\n",
+        ),
+        ("lib/__init__.py", ""),
+        (
+            "lib/api.py",
+            "def surface_api():\n    return 1\n\ndef neighbor_api():\n    return 2\n",
+        ),
+        ("docs/api.md", "See {func}`lib.api.surface_api`.\n"),
+        (
+            "CHANGELOG.md",
+            "Historical reference: {func}`lib.api.neighbor_api`.\n",
+        ),
+    ]);
+    let report = scan(
+        root.path(),
+        &["--json", "--confidence", "0", "--workers", "1"],
+        0,
+    );
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+
+    let symbols = report["dead_code_evidence"]["symbols"].as_array().unwrap();
+    let surface = symbols
+        .iter()
+        .find(|row| row["qualified_name"] == "lib.api.surface_api")
+        .unwrap();
+    assert_eq!(surface["documentation_sources"], json!(["docs/api.md"]));
+    assert!(items(surface, "evidence").contains(&json!({
+        "kind": "api_docs_reference",
+        "certainty": "possible"
+    })));
+    assert!(
+        items(&report, "unused_functions")
+            .iter()
+            .any(|row| row["full_name"] == "lib.api.neighbor_api")
+    );
+
+    let cache = tempfile::tempdir().unwrap();
+    let cache_path = cache.path().to_str().unwrap();
+    let cached_args = [
+        "--json",
+        "--confidence",
+        "0",
+        "--workers",
+        "4",
+        "--cache-dir",
+        cache_path,
+    ];
+    for _ in 0..2 {
+        let cached = scan(root.path(), &cached_args, 0);
+        for field in ["coverage", "dead_code_evidence", "unused_functions"] {
+            assert_eq!(cached[field], report[field], "{field}: {cached}");
+        }
+    }
+}
+
+#[test]
 fn a_named_initializer_reads_imports_bound_after_its_functions() {
     let module = "def tensor():\n    return arrays.zeros(1)\n\ndef encode():\n    return json.dumps(1)\n\nif __name__ == '__main__':\n    pass\nelse:\n    import torch as arrays\n\nimport json\nimport os\n\ntensor()\nencode()\n";
     let root = project(&[("payload.py", module), ("launch.py", "import payload\n")]);

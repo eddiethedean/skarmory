@@ -120,7 +120,7 @@ fn documentation_references_for(source: &str, markdown: bool) -> DocumentationRe
                     }
                 } else if name == "automodule"
                     && let Some(module) = normalize_target(argument, current_module.as_deref())
-                    && let Some((members, excluded)) =
+                    && let Some((members, excluded, show_undocumented)) =
                         module_members(&lines, index, indentation(line))
                 {
                     if members.is_empty() {
@@ -129,6 +129,7 @@ fn documentation_references_for(source: &str, markdown: bool) -> DocumentationRe
                             module,
                             ModuleSelection {
                                 excluded,
+                                show_undocumented,
                                 ..ModuleSelection::default()
                             },
                         );
@@ -207,7 +208,8 @@ fn documentation_references_for(source: &str, markdown: bool) -> DocumentationRe
                     index += 1;
                     continue;
                 };
-                if let Some((members, excluded)) = module_members(&lines, index, indentation(line))
+                if let Some((members, excluded, show_undocumented)) =
+                    module_members(&lines, index, indentation(line))
                 {
                     if members.is_empty() {
                         insert_module(
@@ -215,6 +217,7 @@ fn documentation_references_for(source: &str, markdown: bool) -> DocumentationRe
                             module,
                             ModuleSelection {
                                 excluded,
+                                show_undocumented,
                                 ..ModuleSelection::default()
                             },
                         );
@@ -763,9 +766,10 @@ fn module_members(
     lines: &[&str],
     index: usize,
     indent: usize,
-) -> Option<(Vec<String>, BTreeSet<String>)> {
+) -> Option<(Vec<String>, BTreeSet<String>, bool)> {
     let mut members = None;
     let mut excluded = BTreeSet::new();
+    let mut show_undocumented = false;
     let mut literal_indent = None;
     for line in lines.iter().skip(index + 1) {
         if line.trim().is_empty() {
@@ -795,9 +799,11 @@ fn module_members(
             members = Some(names);
         } else if name.trim() == "exclude-members" {
             excluded.extend(comma_names(value));
+        } else if name.trim() == "undoc-members" {
+            show_undocumented = true;
         }
     }
-    members.map(|members| (members, excluded))
+    members.map(|members| (members, excluded, show_undocumented))
 }
 
 fn indented_entries<'a>(lines: &[&'a str], index: usize, indent: usize) -> Vec<&'a str> {
@@ -1596,6 +1602,7 @@ impl<'a> Graph<'a> {
         let mut exports = Vec::new();
         exports.extend(self.documented_attributes(project));
         for source in sources {
+            let mut source_exports = Vec::new();
             match source.kind {
                 crate::preview_source::PublicApiFileKind::Documentation => {
                     if !documentation_path_allowed(&source.label) {
@@ -1605,7 +1612,7 @@ impl<'a> Graph<'a> {
                     let references = documentation_references_for(&source.text, markdown);
                     for target in references.objects {
                         if let Some(export) = self.documented_target(&target) {
-                            exports.push(export);
+                            source_exports.push(export);
                         }
                     }
                     for suffix in references.object_suffixes {
@@ -1614,19 +1621,19 @@ impl<'a> Graph<'a> {
                             && let Some(export) =
                                 self.documented_target(candidates.first().unwrap())
                         {
-                            exports.push(export);
+                            source_exports.push(export);
                         }
                     }
                     for (module, selections) in references.modules {
                         for selection in selections {
-                            exports.extend(self.documented_module(&module, &selection));
+                            source_exports.extend(self.documented_module(&module, &selection));
                         }
                     }
                     for (suffix, selections) in references.module_suffixes {
                         let candidates = self.module_suffix_candidates(&suffix);
                         if candidates.len() == 1 {
                             for selection in selections {
-                                exports.extend(
+                                source_exports.extend(
                                     self.documented_module(candidates.first().unwrap(), &selection),
                                 );
                             }
@@ -1635,12 +1642,53 @@ impl<'a> Graph<'a> {
                 }
                 crate::preview_source::PublicApiFileKind::Stub => {
                     if let Some(module) = source.module.as_deref() {
-                        exports.extend(self.stub_exports(module, &source.label, &source.text));
+                        source_exports.extend(self.stub_exports(
+                            module,
+                            &source.label,
+                            &source.text,
+                        ));
                     }
                 }
             }
+            self.record_documentation_sources(&source.label, &source_exports);
+            exports.extend(source_exports);
         }
         exports
+    }
+
+    fn record_documentation_sources(&mut self, source: &str, exports: &[Export]) {
+        fn targets(value: &Value, output: &mut BTreeSet<SymbolId>) {
+            match value {
+                Value::Callable(invocation)
+                | Value::SourceProperty(invocation)
+                | Value::Coroutine(invocation) => {
+                    output.insert(invocation.target);
+                }
+                Value::Instance(target) => {
+                    output.insert(*target);
+                }
+                Value::Alternatives(values) => {
+                    for value in values {
+                        targets(value, output);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for export in exports {
+            if export.kind != "api_docs_reference" {
+                continue;
+            }
+            let mut symbols = BTreeSet::new();
+            targets(&export.value, &mut symbols);
+            for symbol in symbols {
+                self.documentation_sources
+                    .entry(symbol)
+                    .or_default()
+                    .insert(source.to_owned());
+            }
+        }
     }
 
     fn generated_attach_stub_all(&self, file: ScopeId) -> bool {
@@ -3308,6 +3356,62 @@ mod tests {
             BTreeSet::from(["lib.other".to_owned()])
         );
         assert!(refs.objects.is_empty());
+    }
+
+    #[test]
+    fn eval_rst_automodule_preserves_undocumented_member_selection_and_source() {
+        let project = tempfile::tempdir().unwrap();
+        let report = analyze_public_api_fixture(
+            &project,
+            &[
+                ("lib/__init__.py", ""),
+                (
+                    "lib/api.py",
+                    "def rendered():\n    return 1\ndef excluded():\n    return 2\ndef neighbor():\n    return 3\ndef _private():\n    return 4\n",
+                ),
+                ("lib/other.py", "def unrelated_neighbor():\n    return 5\n"),
+                (
+                    "docs/api.md",
+                    "```{eval-rst}\n.. automodule:: lib.api\n    :members:\n    :undoc-members:\n    :exclude-members: excluded\n```\n",
+                ),
+            ],
+        );
+
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|finding| finding.full_name == "lib.api.rendered")
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|finding| finding.full_name == "lib.api.neighbor")
+        );
+        for name in ["excluded", "_private"] {
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|finding| finding.full_name == format!("lib.api.{name}")),
+                "{name} should remain a candidate"
+            );
+        }
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| { finding.full_name == "lib.other.unrelated_neighbor" })
+        );
+        let evidence = report
+            .evidence
+            .iter()
+            .find(|evidence| {
+                evidence.full_name == "lib.api.rendered" && evidence.kind == "api_docs_reference"
+            })
+            .unwrap();
+        assert_eq!(evidence.documentation_sources, ["docs/api.md"]);
     }
 
     #[test]

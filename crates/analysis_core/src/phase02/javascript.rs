@@ -397,6 +397,7 @@ pub(super) fn analyze(
                     "js_reachable_module"
                 },
                 certainty: "definite",
+                documentation_sources: Vec::new(),
                 suppression: None,
             });
         } else {
