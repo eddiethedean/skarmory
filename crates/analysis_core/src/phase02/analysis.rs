@@ -15352,7 +15352,13 @@ impl<'a> Graph<'a> {
                 .get(&owner)?
                 .iter()
                 .find(|call| call.caller == caller && position(call.at) == at)?;
-            if !call.arguments_bound || call.conditional || call.verified {
+            if !call.arguments_bound
+                || call.conditional
+                || call.verified
+                || allow_function_callables
+                    && call.implicit_receiver
+                    && self.receiver_parameter(owner).is_none()
+            {
                 return None;
             }
             let value = call
@@ -15366,9 +15372,14 @@ impl<'a> Graph<'a> {
         }
         let calls = self.direct_arguments.get(&owner)?.clone();
         if calls.is_empty()
-            || calls
-                .iter()
-                .any(|call| !call.arguments_bound || call.conditional || call.verified)
+            || calls.iter().any(|call| {
+                !call.arguments_bound
+                    || call.conditional
+                    || call.verified
+                    || allow_function_callables
+                        && call.implicit_receiver
+                        && self.receiver_parameter(owner).is_none()
+            })
         {
             return None;
         }

@@ -833,7 +833,7 @@ fn wildcard_branch_input_does_not_change_unknown_calls_in_other_modules() {
                 "consumer.py",
                 "from provider import *\nif input():\n    print(VALUE)\n",
             ),
-            ("unrelated.py", "value = input()\n"),
+            ("unrelated.py", "value = unknown_branch()\n"),
         ],
         "unresolved_call",
         "unrelated.py",
