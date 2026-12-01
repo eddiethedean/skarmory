@@ -15305,7 +15305,7 @@ impl<'a> Graph<'a> {
                 .filter(|export| {
                     matches!(
                         export.kind,
-                        "api_docs_reference"
+                        "documented_attribute"
                             | "stub_declared"
                             | "lazy_export"
                             | "public_export"
@@ -16369,8 +16369,7 @@ impl<'a> Graph<'a> {
         self.retain_exports(package_surfaces, initialization_edges, "possible");
         self.retain_exports(lazy_exports, initialization_edges, "possible");
         if self.phase03 {
-            let documentation = self.documentation_exports();
-            self.retain_exports(documentation, initialization_edges, "possible");
+            self.retain_documentation_and_stubs(initialization_edges);
         }
 
         let mut roots = Vec::new();

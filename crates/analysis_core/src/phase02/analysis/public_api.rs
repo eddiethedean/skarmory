@@ -121,7 +121,7 @@ fn documentation_references_for(source: &str, markdown: bool) -> DocumentationRe
                 } else if name == "automodule"
                     && let Some(module) = normalize_target(argument, current_module.as_deref())
                     && let Some((members, excluded, show_undocumented)) =
-                        module_members(&lines, index, indentation(line))
+                        module_members(&lines[..end], index, indentation(line))
                 {
                     if members.is_empty() {
                         insert_module(
@@ -770,37 +770,39 @@ fn module_members(
     let mut members = None;
     let mut excluded = BTreeSet::new();
     let mut show_undocumented = false;
-    let mut literal_indent = None;
-    for line in lines.iter().skip(index + 1) {
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Some(literal) = literal_indent {
-            if indentation(line) > literal {
-                continue;
-            }
-            literal_indent = None;
-        }
+    let mut options = BTreeSet::new();
+    // The options form a single prefix of the directive block. A later field
+    // list in the rendered body must not change member selection.
+    for line in lines
+        .iter()
+        .skip(index + 1)
+        .skip_while(|line| line.trim().is_empty())
+    {
         if indentation(line) <= indent {
             break;
         }
-        if any_directive(line.trim()).is_none() && line.trim().ends_with("::") {
-            literal_indent = Some(indentation(line));
-            continue;
+        let Some((name, value)) = line
+            .trim()
+            .strip_prefix(':')
+            .and_then(|line| line.split_once(':'))
+        else {
+            break;
+        };
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+        {
+            break;
         }
-        let Some(option) = line.trim().strip_prefix(':') else {
-            continue;
-        };
-        let Some((name, value)) = option.split_once(':') else {
-            continue;
-        };
-        if name.trim() == "members" {
-            let names = comma_names(value);
-            members = Some(names);
-        } else if name.trim() == "exclude-members" {
-            excluded.extend(comma_names(value));
-        } else if name.trim() == "undoc-members" {
-            show_undocumented = true;
+        if !options.insert(name) {
+            return None;
+        }
+        match name {
+            "members" => members = Some(comma_names(value)),
+            "exclude-members" => excluded.extend(comma_names(value)),
+            "undoc-members" => show_undocumented = true,
+            _ => {}
         }
     }
     members.map(|members| (members, excluded, show_undocumented))
@@ -1593,16 +1595,14 @@ impl<'a> Graph<'a> {
         }
     }
 
-    pub(super) fn documentation_exports(&mut self) -> Vec<Export> {
+    pub(super) fn retain_documentation_and_stubs(&mut self, initialization_edges: &[Vec<ScopeId>]) {
         let Some(project) = self.discovery else {
-            return Vec::new();
+            return;
         };
         let (sources, issues) = project.public_api_sources();
         self.issues.extend(issues);
-        let mut exports = Vec::new();
-        exports.extend(self.documented_attributes(project));
+        let mut exports = self.documented_attributes(project);
         for source in sources {
-            let mut source_exports = Vec::new();
             match source.kind {
                 crate::preview_source::PublicApiFileKind::Documentation => {
                     if !documentation_path_allowed(&source.label) {
@@ -1610,62 +1610,52 @@ impl<'a> Graph<'a> {
                     }
                     let markdown = source.label.ends_with(".md");
                     let references = documentation_references_for(&source.text, markdown);
+                    let mut bindings = BTreeSet::new();
                     for target in references.objects {
-                        if let Some(export) = self.documented_target(&target) {
-                            source_exports.push(export);
-                        }
+                        bindings.extend(self.documented_target(&target));
                     }
                     for suffix in references.object_suffixes {
                         let candidates = self.object_suffix_candidates(&suffix);
-                        if candidates.len() == 1
-                            && let Some(export) =
-                                self.documented_target(candidates.first().unwrap())
-                        {
-                            source_exports.push(export);
+                        if candidates.len() == 1 {
+                            bindings.extend(self.documented_target(candidates.first().unwrap()));
                         }
                     }
                     for (module, selections) in references.modules {
                         for selection in selections {
-                            source_exports.extend(self.documented_module(&module, &selection));
+                            bindings.extend(self.documented_module(&module, &selection));
                         }
                     }
                     for (suffix, selections) in references.module_suffixes {
                         let candidates = self.module_suffix_candidates(&suffix);
                         if candidates.len() == 1 {
                             for selection in selections {
-                                source_exports.extend(
+                                bindings.extend(
                                     self.documented_module(candidates.first().unwrap(), &selection),
                                 );
                             }
                         }
                     }
+                    for binding in bindings {
+                        self.retain_documentation_reference(binding, &source.label);
+                    }
                 }
                 crate::preview_source::PublicApiFileKind::Stub => {
                     if let Some(module) = source.module.as_deref() {
-                        source_exports.extend(self.stub_exports(
-                            module,
-                            &source.label,
-                            &source.text,
-                        ));
+                        exports.extend(self.stub_exports(module, &source.label, &source.text));
                     }
                 }
             }
-            self.record_documentation_sources(&source.label, &source_exports);
-            exports.extend(source_exports);
         }
-        exports
+        self.retain_exports(exports, initialization_edges, "possible");
     }
 
-    fn record_documentation_sources(&mut self, source: &str, exports: &[Export]) {
+    fn retain_documentation_reference(&mut self, binding: SymbolId, source: &str) {
         fn targets(value: &Value, output: &mut BTreeSet<SymbolId>) {
             match value {
                 Value::Callable(invocation)
                 | Value::SourceProperty(invocation)
                 | Value::Coroutine(invocation) => {
                     output.insert(invocation.target);
-                }
-                Value::Instance(target) => {
-                    output.insert(*target);
                 }
                 Value::Alternatives(values) => {
                     for value in values {
@@ -1676,18 +1666,42 @@ impl<'a> Graph<'a> {
             }
         }
 
-        for export in exports {
-            if export.kind != "api_docs_reference" {
+        let file = self.scopes[self.symbols[binding].scope].file;
+        let at = self.symbols[binding].name.at;
+        if matches!(
+            self.symbols[binding].binding,
+            Binding::Variable(..) | Binding::Import(_)
+        ) {
+            self.read.insert(binding);
+        }
+        let value = self.binding(binding, END, 0);
+        if matches!(value, Value::Unknown | Value::OpaqueNamespace) {
+            self.scope_issue(
+                file,
+                at,
+                "unresolved_export",
+                "a documented member could not be resolved",
+            );
+            return;
+        }
+        let mut symbols = BTreeSet::new();
+        targets(&value, &mut symbols);
+        if symbols.is_empty() {
+            symbols.insert(binding);
+        }
+        for symbol in symbols {
+            if self.private_definition(symbol) {
                 continue;
             }
-            let mut symbols = BTreeSet::new();
-            targets(&export.value, &mut symbols);
-            for symbol in symbols {
-                self.documentation_sources
-                    .entry(symbol)
-                    .or_default()
-                    .insert(source.to_owned());
-            }
+            // A rendered declaration establishes possible use of that
+            // symbol. It does not expose the class's entire public surface.
+            self.edge(file, symbol, "api_docs_reference", "possible");
+            self.documentation_sources
+                .entry(symbol)
+                .or_default()
+                .insert(source.to_owned());
+            #[cfg(test)]
+            self.public_api_targets.insert(self.full_name(symbol));
         }
     }
 
@@ -2031,7 +2045,7 @@ impl<'a> Graph<'a> {
         self.runtime_all_binding(file).is_some()
     }
 
-    fn documented_module(&mut self, module: &str, selection: &ModuleSelection) -> Vec<Export> {
+    fn documented_module(&self, module: &str, selection: &ModuleSelection) -> Vec<SymbolId> {
         let Some(&file) = self.modules.get(module) else {
             return Vec::new();
         };
@@ -2043,7 +2057,7 @@ impl<'a> Graph<'a> {
             .keys()
             .map(|name| (*name).to_owned())
             .collect();
-        let mut exports = Vec::new();
+        let mut bindings = Vec::new();
         for name in names {
             let selected = match &selection.members {
                 Some(members) => members.contains(&name),
@@ -2055,8 +2069,7 @@ impl<'a> Graph<'a> {
                             if filters.is_empty() {
                                 return true;
                             }
-                            let has_includes = filters.iter().any(|filter| filter.include);
-                            let mut included = !has_includes;
+                            let mut included = filters.iter().any(|filter| !filter.include);
                             for filter in filters {
                                 if filter.pattern.is_match(&name) {
                                     included = filter.include;
@@ -2070,11 +2083,9 @@ impl<'a> Graph<'a> {
             if selection.excluded.contains(&name) || !selected {
                 continue;
             }
-            if let Some(export) = self.documented_member(file, &name) {
-                exports.push(export);
-            }
+            bindings.extend(self.public_member_binding(file, &name));
         }
-        exports
+        bindings
     }
 
     fn member_has_docstring(&self, file: ScopeId, name: &str) -> bool {
@@ -2124,7 +2135,7 @@ impl<'a> Graph<'a> {
             .collect()
     }
 
-    fn documented_target(&mut self, target: &str) -> Option<Export> {
+    fn documented_target(&mut self, target: &str) -> Option<SymbolId> {
         let (module, file) = self
             .modules
             .iter()
@@ -2155,10 +2166,26 @@ impl<'a> Graph<'a> {
                 return None;
             }
         }
-        self.documented_member(file, suffix)
+        self.public_member_binding(file, suffix)
     }
 
     fn documented_member(&mut self, file: ScopeId, path: &str) -> Option<Export> {
+        let binding = self.public_member_binding(file, path)?;
+        let symbol = &self.symbols[binding];
+        let at = symbol.name.at;
+        if matches!(symbol.binding, Binding::Variable(..) | Binding::Import(_)) {
+            self.read.insert(binding);
+        }
+        let value = self.binding(binding, END, 0);
+        Some(Export {
+            scope: file,
+            at,
+            kind: "documented_attribute",
+            value,
+        })
+    }
+
+    fn public_member_binding(&self, file: ScopeId, path: &str) -> Option<SymbolId> {
         let parts: Vec<_> = path.split('.').collect();
         if parts.is_empty() || parts.len() > 2 || parts.iter().any(|part| part.starts_with('_')) {
             return None;
@@ -2184,18 +2211,7 @@ impl<'a> Graph<'a> {
                 return None;
             }
         }
-        let symbol = &self.symbols[binding];
-        let at = symbol.name.at;
-        if matches!(symbol.binding, Binding::Variable(..) | Binding::Import(_)) {
-            self.read.insert(binding);
-        }
-        let value = self.binding(binding, END, 0);
-        Some(Export {
-            scope: file,
-            at,
-            kind: "api_docs_reference",
-            value,
-        })
+        (!matches!(self.symbols[binding].binding, Binding::Deleted)).then_some(binding)
     }
 
     fn private_definition(&self, binding: SymbolId) -> bool {
@@ -3430,6 +3446,99 @@ mod tests {
             selections[1].members.as_ref().unwrap(),
             &BTreeSet::from(["second".to_owned()])
         );
+    }
+
+    #[test]
+    fn rendered_class_only_retains_explicitly_documented_public_methods() {
+        let project = tempfile::tempdir().unwrap();
+        let report = analyze_public_api_fixture(
+            &project,
+            &[
+                ("lib/__init__.py", ""),
+                (
+                    "lib/api.py",
+                    "class Client:\n    def selected(self):\n        return 1\n    def unrendered(self):\n        return 2\n    def internal(self):\n        \"\"\":meta private:\"\"\"\n        return 3\n\nAlias = Client\n",
+                ),
+                ("docs/client.rst", ".. autoclass:: lib.api.Alias\n"),
+                (
+                    "docs/methods.rst",
+                    ".. automethod:: lib.api.Client.selected\n\n.. automethod:: lib.api.Client.internal\n",
+                ),
+            ],
+        );
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        let evidence: BTreeMap<_, _> = report
+            .evidence
+            .iter()
+            .filter(|evidence| evidence.kind == "api_docs_reference")
+            .map(|evidence| {
+                (
+                    evidence.full_name.as_str(),
+                    evidence.documentation_sources.as_slice(),
+                )
+            })
+            .collect();
+        assert_eq!(evidence.len(), 2);
+        assert_eq!(evidence["lib.api.Client"], ["docs/client.rst"]);
+        assert_eq!(evidence["lib.api.Client.selected"], ["docs/methods.rst"]);
+        for name in ["internal", "unrendered"] {
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|finding| finding.full_name == format!("lib.api.Client.{name}"))
+            );
+        }
+    }
+
+    #[test]
+    fn rendered_module_options_use_only_the_prefix_and_preserve_filter_order() {
+        let project = tempfile::tempdir().unwrap();
+        let report = analyze_public_api_fixture(
+            &project,
+            &[
+                ("lib/__init__.py", ""),
+                (
+                    "lib/rst.py",
+                    "def documented():\n    \"\"\"Public.\"\"\"\n    return 1\ndef unrendered():\n    return 2\n",
+                ),
+                (
+                    "lib/markdown.py",
+                    "def unmatched():\n    \"\"\"Public.\"\"\"\n    return 1\ndef excluded():\n    \"\"\"Public.\"\"\"\n    return 2\ndef selected():\n    \"\"\"Public.\"\"\"\n    return 3\n",
+                ),
+                (
+                    "docs/api.rst",
+                    ".. automodule:: lib.rst\n   :members:\n\n   Directive body.\n\n   :undoc-members:\n   :exclude-members: documented\n",
+                ),
+                (
+                    "docs/api.md",
+                    "::: lib.markdown\n    options:\n      filters: [\"!excluded\", \"!selected\", \"^selected$\"]\n",
+                ),
+            ],
+        );
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        let evidence: BTreeSet<_> = report
+            .evidence
+            .iter()
+            .filter(|evidence| evidence.kind == "api_docs_reference")
+            .map(|evidence| evidence.full_name.as_str())
+            .collect();
+        assert_eq!(
+            evidence,
+            BTreeSet::from([
+                "lib.rst.documented",
+                "lib.markdown.unmatched",
+                "lib.markdown.selected"
+            ])
+        );
+        for name in ["lib.rst.unrendered", "lib.markdown.excluded"] {
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|finding| finding.full_name == name)
+            );
+        }
     }
 
     #[test]

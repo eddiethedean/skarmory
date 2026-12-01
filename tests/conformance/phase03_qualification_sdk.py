@@ -498,6 +498,7 @@ def verify_public_api_documentation_sources(case, target, report):
             raise ValueError("A documentation reference was attributed to a different rendered page")
     elif key.endswith("::test_api_documentation_declares_public_names"):
         expected = {
+            "lib.catalog.CATALOG_URL": "docs/api.rst",
             "lib.members.documented_member": "docs/api.rst",
             "lib.roles.linked_function": "docs/api.rst",
             "lib.myst.myst_member": "docs/myst.md",

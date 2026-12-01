@@ -87,9 +87,10 @@ fn rendered_api_evidence_names_its_documentation_source() {
         ("lib/__init__.py", ""),
         (
             "lib/api.py",
-            "def surface_api():\n    return 1\n\ndef neighbor_api():\n    return 2\n",
+            "def surface_api():\n    return 1\n\ndef neighbor_api():\n    return 2\n\nCATALOG_URL = 'catalog'\nOTHER_URL = 'other'\n",
         ),
         ("docs/api.md", "See {func}`lib.api.surface_api`.\n"),
+        ("docs/catalog.rst", ".. autodata:: lib.api.CATALOG_URL\n"),
         (
             "CHANGELOG.md",
             "Historical reference: {func}`lib.api.neighbor_api`.\n",
@@ -112,6 +113,20 @@ fn rendered_api_evidence_names_its_documentation_source() {
         "kind": "api_docs_reference",
         "certainty": "possible"
     })));
+    let catalog = symbols
+        .iter()
+        .find(|row| row["qualified_name"] == "lib.api.CATALOG_URL")
+        .unwrap();
+    assert_eq!(catalog["file"], "lib/api.py");
+    assert_eq!(
+        catalog["documentation_sources"],
+        json!(["docs/catalog.rst"])
+    );
+    assert!(items(catalog, "evidence").contains(&json!({
+        "kind": "api_docs_reference",
+        "certainty": "possible"
+    })));
+    assert_eq!(names(&report, "unused_variables"), ["OTHER_URL"]);
     assert!(
         items(&report, "unused_functions")
             .iter()
@@ -131,7 +146,12 @@ fn rendered_api_evidence_names_its_documentation_source() {
     ];
     for _ in 0..2 {
         let cached = scan(root.path(), &cached_args, 0);
-        for field in ["coverage", "dead_code_evidence", "unused_functions"] {
+        for field in [
+            "coverage",
+            "dead_code_evidence",
+            "unused_functions",
+            "unused_variables",
+        ] {
             assert_eq!(cached[field], report[field], "{field}: {cached}");
         }
     }
