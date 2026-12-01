@@ -88,6 +88,7 @@ from phase03_qualification_controls import (
     verify_reference_accelerator,
 )
 from phase03_qualification_sdk import (
+    DOCUMENTATION_SOURCE_PROOF,
     IMPORT_BINDING_CACHE_WORKER,
     MODULE_LOADER_SOURCE,
     MODULE_LOADER_TARGET_OWNERSHIP,
@@ -1070,6 +1071,8 @@ def pytest_worker(args):
                         ),
                     )
                     qualification.add(SDK_SOURCE_ADMISSION)
+                    if DOCUMENTATION_SOURCE_PROOF in case["prerequisites"]:
+                        qualification.add(DOCUMENTATION_SOURCE_PROOF)
                     qualification.update(
                         generated_import_fixture_prerequisite(case, path, options, report)
                     )
