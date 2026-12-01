@@ -107,6 +107,8 @@ const END: Location = Location {
 
 type SymbolId = usize;
 type ScopeId = usize;
+type DirectArgumentContext = (SymbolId, ScopeId, [usize; 2]);
+type GuardedParameterValueKey = (SymbolId, Option<DirectArgumentContext>);
 type Object = (usize, usize, usize);
 type ProjectLoaderCallIndex =
     BTreeMap<ScopeId, BTreeMap<ScopeId, (Location, Location, SymbolId, SymbolId)>>;
@@ -1511,7 +1513,7 @@ struct Graph<'a> {
     returned_callable_imports: BTreeSet<SymbolId>,
     called_imports: BTreeSet<SymbolId>,
     nonnull_bindings: Vec<BTreeSet<SymbolId>>,
-    guarded_parameter_values: BTreeMap<(SymbolId, Option<(SymbolId, ScopeId, [usize; 2])>), Value>,
+    guarded_parameter_values: BTreeMap<GuardedParameterValueKey, Value>,
     namespace_exports: BTreeMap<ScopeId, Vec<Export>>,
     #[cfg(test)]
     public_api_targets: BTreeSet<String>,
@@ -1573,7 +1575,7 @@ struct Graph<'a> {
     uncertainties: Vec<Issue>,
     fixtures: BTreeMap<SymbolId, PytestFixture>,
     direct_arguments: BTreeMap<SymbolId, Vec<DirectArguments>>,
-    direct_argument_context: Option<(SymbolId, ScopeId, [usize; 2])>,
+    direct_argument_context: Option<DirectArgumentContext>,
     static_parameter_incomplete_methods: BTreeSet<SymbolId>,
     unmodeled_static_parameter_method_calls: BTreeSet<SymbolId>,
     passive_parameter_calls: Vec<PassiveParameterCall>,
