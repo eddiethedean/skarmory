@@ -175,6 +175,43 @@ pub(super) fn discover_sources(
     include_javascript: bool,
     phase03: bool,
 ) -> Project {
+    discover_selected(
+        path,
+        roots,
+        entry,
+        selection,
+        include_javascript,
+        phase03,
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn discover_extensions(
+    path: &Path,
+    selection: &Selection,
+    extensions: &[String],
+) -> Project {
+    discover_selected(
+        path,
+        &[],
+        FileEntry::None,
+        Some(selection),
+        false,
+        false,
+        Some(extensions),
+    )
+}
+
+fn discover_selected(
+    path: &Path,
+    roots: &[PathBuf],
+    entry: FileEntry<'_>,
+    selection: Option<&Selection>,
+    include_javascript: bool,
+    phase03: bool,
+    extensions: Option<&[String]>,
+) -> Project {
     let mut project = Project {
         files: Vec::new(),
         roots: Vec::new(),
@@ -206,7 +243,7 @@ pub(super) fn discover_sources(
     let input_file = metadata.is_file()
         && input
             .file_name()
-            .is_some_and(|name| project.is_source(name));
+            .is_some_and(|name| project.admits_source(name, extensions));
     if !input_file && !metadata.is_dir() {
         project.issues.push(Issue::new(
             "discovery_error",
@@ -281,7 +318,7 @@ pub(super) fn discover_sources(
     }
     if !input_file || !roots.is_empty() {
         for root in &selected_roots {
-            project.walk(root, &mut selected, selection);
+            project.walk(root, &mut selected, selection, extensions);
             if selected.len() > MAX_SELECTED_FILES {
                 break;
             }
@@ -307,6 +344,23 @@ pub(super) fn discover_sources(
             path,
             discovered,
         });
+    }
+    project
+        .exclusions
+        .sort_by(|left, right| left.path.cmp(&right.path));
+    project
+        .exclusions
+        .dedup_by(|left, right| left.path == right.path);
+    if extensions.is_some() {
+        // Explicit extensions select paths without assigning language module identities.
+        if project.files.len() > MAX_SELECTED_FILES {
+            project.issues.push(Issue::new(
+                "analysis_limit",
+                ".",
+                format!("source discovery exceeded {MAX_SELECTED_FILES} selected files"),
+            ));
+        }
+        return project;
     }
     if phase03
         && !input_file
@@ -342,12 +396,6 @@ pub(super) fn discover_sources(
             ));
         }
     }
-    project
-        .exclusions
-        .sort_by(|left, right| left.path.cmp(&right.path));
-    project
-        .exclusions
-        .dedup_by(|left, right| left.path == right.path);
     project
 }
 
@@ -443,6 +491,7 @@ impl Project {
         root: &Path,
         selected: &mut BTreeMap<PathBuf, Option<Stamp>>,
         selection: Option<&Selection>,
+        extensions: Option<&[String]>,
     ) {
         let mut walk = WalkDir::new(root)
             .follow_links(false)
@@ -489,7 +538,7 @@ impl Project {
                 && let Some(selection) = selection
                 && let label = self.label(path)
                 && let Some(reason) = selection.exclusion(&label)
-                && (kind.is_dir() || self.is_source(entry.file_name()))
+                && (kind.is_dir() || self.admits_source(entry.file_name(), extensions))
                 && (!kind.is_dir() || !selection.may_include_children(&label))
             {
                 self.exclusions.push(Exclusion {
@@ -515,7 +564,7 @@ impl Project {
                         path: self.label(path),
                         reason: "symlink_directory",
                     });
-                } else if self.is_source(entry.file_name()) {
+                } else if self.admits_source(entry.file_name(), extensions) {
                     let stamp = entry.metadata().ok().map(|metadata| Stamp::new(&metadata));
                     selected.insert(path.to_owned(), stamp);
                 }
@@ -537,7 +586,7 @@ impl Project {
                 }
                 self.directories.entry(path.to_owned()).or_default();
             } else {
-                let selected_source = self.is_source(entry.file_name());
+                let selected_source = self.admits_source(entry.file_name(), extensions);
                 let api_kind = kind
                     .is_file()
                     .then(|| public_api_file_kind(entry.file_name()))
@@ -1303,8 +1352,17 @@ impl Project {
     pub(super) fn label(&self, path: &Path) -> String {
         display(path.strip_prefix(&self.base).unwrap_or(path))
     }
-    fn is_source(&self, name: &OsStr) -> bool {
-        is_source(name, self.include_javascript, self.extended_python)
+    fn admits_source(&self, name: &OsStr, extensions: Option<&[String]>) -> bool {
+        extensions.map_or_else(
+            || is_source(name, self.include_javascript, self.extended_python),
+            |extensions| {
+                Path::new(name).extension().is_some_and(|suffix| {
+                    extensions
+                        .iter()
+                        .any(|extension| suffix.eq_ignore_ascii_case(extension))
+                })
+            },
+        )
     }
 
     pub(super) fn javascript_context(&self) -> impl Iterator<Item = PathBuf> + '_ {

@@ -233,8 +233,16 @@ For a complete source graph, the engine records when a package call has no
 reachable caller alongside any evidence that retains the declaration.
 
 Native discovery also agrees with both pinned backends for the empty
-directory, single Python source, nested exclusions, and Python-only frozen
-package controls. Mixed-extension discovery remains unqualified.
+directory, single Python source, nested exclusions, and frozen package
+controls. The mixed-extension control admits the exact Python, Go,
+TypeScript and TSX allowlist without invoking language analysis.
+
+Complete directory scans expose a static import graph summary under
+`analysis_summary.static_import_graph`. The summary records conventional
+entry modules, modules from static package metadata, and modules disconnected
+from those roots through the selected import graph. These observations are
+separate from unused-file findings and runtime reachability. The gate also
+replays the original synthetic module graph inputs against the native model.
 
 The standalone smoke diagnostic stages the six original files and records
 coverage for each original confidence threshold. The native scan currently
@@ -242,9 +250,9 @@ reports unresolved calls and a subscript in that fixture. The frozen Skylos
 package diagnostic records coverage and findings from the accelerator and
 Python fallback independently, along with hashes of the exact package
 inputs. The two reference backends agreed on the original mixed-language
-finding comparison and its Python projection. On Linux, each backend
-reported one analysis error, so the matching findings are an incomplete
-observation. The local native replay
+finding comparison and its Python projection. The frozen Linux reference
+build supplies the pinned Skylos Go engine to both reference backends.
+The local native replay
 selected all 1,065 Python sources and extracted 177. The other 888 sources
 reported unsupported constructs, leaving candidate finding parity blocked.
 

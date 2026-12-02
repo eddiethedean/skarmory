@@ -1,6 +1,84 @@
 use super::*;
 
 #[test]
+fn static_import_graph_uses_source_imports_and_requires_complete_coverage() {
+    let fixture = tempfile::tempdir().unwrap();
+    let project = fixture.path();
+    let package = project.join("pkg");
+    std::fs::create_dir(&package).unwrap();
+    for (name, source) in [
+        ("__init__.py", "from .used import helper\n"),
+        ("used.py", "def helper(): return 1\n"),
+        ("orphan.py", "def detached(): return 2\n"),
+    ] {
+        std::fs::write(package.join(name), source).unwrap();
+    }
+    let options = Options {
+        profile: Profile::SkylosPhase03,
+        grep_verify: Some(false),
+        ..Options::default()
+    };
+    let scan_json =
+        |options: &Options| serde_json::to_value(scan(project, options).unwrap()).unwrap();
+    let original = scan_json(&options);
+    assert_eq!(original["coverage"]["status"], "complete");
+    let graph = original["analysis_summary"]["static_import_graph"].clone();
+    assert_eq!(
+        graph,
+        json!({"entry_points": ["pkg"], "disconnected_modules": ["pkg.orphan"]})
+    );
+    let cache = tempfile::tempdir().unwrap();
+    let cached = Options {
+        workers: 2,
+        cache_dir: Some(cache.path().to_owned()),
+        ..options
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            scan_json(&cached)["analysis_summary"]["static_import_graph"],
+            graph
+        );
+    }
+    std::fs::write(package.join("broken.py"), "def invalid(:\n").unwrap();
+    let incomplete = scan_json(&cached);
+    assert_eq!(incomplete["coverage"]["status"], "incomplete");
+    assert!(
+        incomplete["analysis_summary"]
+            .get("static_import_graph")
+            .is_none()
+    );
+}
+
+#[test]
+#[ignore = "invoked by the pinned module graph adapter"]
+fn pinned_module_graph() {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Request {
+        Resolve {
+            known: BTreeSet<String>,
+            name: String,
+        },
+        Graph(module_graph::Inputs),
+    }
+
+    let input = std::env::var_os("SKARMORY_MODULE_GRAPH_INPUT").unwrap();
+    let output = std::env::var_os("SKARMORY_MODULE_GRAPH_OUTPUT").unwrap();
+    let request: Request = serde_json::from_slice(&std::fs::read(input).unwrap()).unwrap();
+    let response = match request {
+        Request::Resolve { known, name } => {
+            let modules = known.iter().map(String::as_str).collect();
+            json!({"target": module_graph::resolve_target(&modules, &name)})
+        }
+        Request::Graph(inputs) => {
+            let graph = module_graph::analyze(&inputs);
+            json!({"summary": graph.summary, "imports": graph.imports})
+        }
+    };
+    std::fs::write(output, serde_json::to_vec(&response).unwrap()).unwrap();
+}
+
+#[test]
 fn package_retention_preserves_the_resolved_caller_graph() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("application");
@@ -84,6 +162,8 @@ fn pinned_core_source_discovery() {
     let root = PathBuf::from(std::env::var_os("SKARMORY_DISCOVERY_ROOT").unwrap());
     let output = PathBuf::from(std::env::var_os("SKARMORY_DISCOVERY_OUTPUT").unwrap());
     let excludes = std::env::var("SKARMORY_DISCOVERY_EXCLUDES").unwrap();
+    let extensions = std::env::var("SKARMORY_DISCOVERY_EXTENSIONS").unwrap();
+    let extensions: Vec<String> = serde_json::from_str(&extensions).unwrap();
     let options = Options {
         profile: Profile::SkylosPhase03,
         excludes: serde_json::from_str(&excludes).unwrap(),
@@ -91,24 +171,8 @@ fn pinned_core_source_discovery() {
         ..Options::default()
     };
     let config = config::load_for_scan(&root, &options, None).unwrap();
-    let project = preview_source::discover_sources(
-        &root,
-        &[],
-        FileEntry::None,
-        Some(&config.selection),
-        false,
-        true,
-    );
-    let files: Vec<_> = project
-        .files
-        .iter()
-        .filter(|file| {
-            Path::new(&file.label)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
-        })
-        .map(|file| &file.label)
-        .collect();
+    let project = preview_source::discover_extensions(&root, &config.selection, &extensions);
+    let files: Vec<_> = project.files.iter().map(|file| &file.label).collect();
     let receipt = serde_json::json!({
         "files": files,
         "exclusions": project.exclusions,

@@ -25,6 +25,7 @@ pub(crate) mod config;
 mod dependencies;
 mod external_classes;
 mod javascript;
+mod module_graph;
 mod package_entrypoints;
 mod runtime_evidence;
 #[cfg(test)]
@@ -200,6 +201,7 @@ struct Analysis {
     findings: Vec<Finding>,
     evidence: Vec<Evidence>,
     unreachable_function_evidence: Vec<Evidence>,
+    static_import_graph: Option<module_graph::Summary>,
     fastapi_route_declarations: Vec<FastapiRouteDeclaration>,
     #[cfg(test)]
     fastapi_initializer_evidence: FastapiInitializerEvidence,
@@ -511,6 +513,8 @@ struct Summary {
     analysis_error_count: usize,
     coverage_status: &'static str,
     languages: BTreeMap<&'static str, usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    static_import_graph: Option<module_graph::Summary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     excluded_folders: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1979,6 +1983,7 @@ fn scan_selected(
             analysis_error_count: issues.len(),
             coverage_status: status,
             languages,
+            static_import_graph: analysis.static_import_graph.filter(|_| python_complete),
             excluded_folders: phase03.then(|| options.excludes.clone()),
             fastapi_route_declarations: analysis.fastapi_route_declarations,
             javascript_file_analysis: has_javascript.then_some(JavaScriptFileAnalysis {

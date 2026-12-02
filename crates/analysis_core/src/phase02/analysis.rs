@@ -1498,6 +1498,11 @@ pub(super) fn analyze_with_verification(
     let public_api_targets = std::mem::take(&mut graph.public_api_targets);
     #[cfg(test)]
     let public_api_export_names = std::mem::take(&mut graph.public_api_export_names);
+    let static_import_graph = (phase03
+        && framework.discovery.is_some()
+        && !framework.partial_sources
+        && !framework.changed_file_report)
+        .then(|| graph.static_import_graph(package_entrypoints));
     let mut analysis = graph.finish(
         roots,
         possible_roots,
@@ -1508,6 +1513,7 @@ pub(super) fn analyze_with_verification(
     );
     analysis.runtime_evidence = observed;
     analysis.runtime_evidence_issues = rejected;
+    analysis.static_import_graph = static_import_graph;
     #[cfg(test)]
     {
         analysis.public_api_targets = public_api_targets;
@@ -3031,6 +3037,59 @@ impl<'a> Graph<'a> {
             parts.push(&import.module);
         }
         Some(parts.join("."))
+    }
+
+    fn static_import_graph(
+        &self,
+        scripts: Option<&package_entrypoints::Snapshot>,
+    ) -> super::module_graph::Summary {
+        let mut inputs = super::module_graph::Inputs::default();
+        for (&name, &index) in &self.modules {
+            let file = &self.files[index];
+            inputs.modules.insert(file.path.clone(), name.to_owned());
+            if file.is_package
+                && self.scopes[index]
+                    .names
+                    .get("__getattr__")
+                    .is_some_and(|ids| {
+                        ids.iter().any(|&id| {
+                            matches!(
+                                self.symbols[id].binding,
+                                Binding::Definition(def, _) if def.kind == DefinitionKind::Function
+                            )
+                        })
+                    })
+            {
+                inputs.getattr_initializers.insert(file.path.clone());
+            }
+        }
+        for symbol in &self.symbols {
+            let Binding::Import(import) = symbol.binding else {
+                continue;
+            };
+            let index = self.scopes[symbol.scope].file;
+            let file = &self.files[index];
+            if !inputs.modules.contains_key(&file.path) {
+                continue;
+            }
+            let Some(target) = self.import_module(index, import) else {
+                continue;
+            };
+            let imports = inputs.imports.entry(file.path.clone()).or_default();
+            if let Some(member) = &import.member {
+                let module = format!("{target}.{member}");
+                if self.modules.contains_key(module.as_str()) {
+                    imports.insert(module);
+                }
+            }
+            imports.insert(target);
+        }
+        if let Some(scripts) = scripts {
+            inputs
+                .script_targets
+                .extend(scripts.entries.iter().map(|entry| entry.module.clone()));
+        }
+        super::module_graph::analyze(&inputs).summary
     }
 
     fn import_member_position(

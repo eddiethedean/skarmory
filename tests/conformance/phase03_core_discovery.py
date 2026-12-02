@@ -22,6 +22,8 @@ CASES = {
     ])
     for name, lines, control in (
         ("test_empty_directory", (264,), "Both walkers select no paths."),
+        ("test_multi_extension_match", (259,),
+         "Equal selected path sets from both walkers. language analyzers are not invoked."),
         ("test_nested_excludes", (284, 285), "Both walkers select the same one path after exclusion."),
         ("test_python_files_match", (248,), "Equal selected Python paths from native and Python walkers."),
         ("test_single_file_directory", (271,), "Both walkers select the same single Python path."),
@@ -34,7 +36,9 @@ def replay_core_discovery(key, source, fixture, argv, env, trace):
     test = getattr(source["TestFileDiscoveryParity"](), name)
     accelerated = test.__globals__["discover_files"]
     output = fixture / "paths.json"
-    frozen = name == "test_python_files_match"
+    mixed = name == "test_multi_extension_match"
+    frozen = mixed or name == "test_python_files_match"
+    expected_extensions = ["py", "go", "ts", "tsx"] if mixed else ["py"]
     outcome = None
     hashes = {}
     details = {}
@@ -43,7 +47,7 @@ def replay_core_discovery(key, source, fixture, argv, env, trace):
         nonlocal outcome
         original = Path(root)
         expected = source["SKYLOS_PKG"] if frozen else fixture
-        if outcome is not None or extensions != ["py"] or original != expected:
+        if outcome is not None or extensions != expected_extensions or original != expected:
             raise ValueError("Pinned discovery changed its source root, call count, or extension")
         native_root = fixture / original.name if frozen else original
         if frozen:
@@ -62,6 +66,7 @@ def replay_core_discovery(key, source, fixture, argv, env, trace):
                 "SKARMORY_DISCOVERY_ROOT": str(native_root),
                 "SKARMORY_DISCOVERY_OUTPUT": str(output),
                 "SKARMORY_DISCOVERY_EXCLUDES": json.dumps(excludes),
+                "SKARMORY_DISCOVERY_EXTENSIONS": json.dumps(extensions),
             },
             capture_output=True, text=True, timeout=60, check=False,
         )
@@ -75,6 +80,8 @@ def replay_core_discovery(key, source, fixture, argv, env, trace):
         native_paths = set(report["files"])
         if original_paths != native_paths:
             raise ValueError("Native source discovery differed from the pinned accelerator")
+        if mixed and sum(path.endswith(".go") for path in native_paths) != 45:
+            raise ValueError("Native source discovery did not include the frozen Go paths")
         details.update({"selected_files": sorted(native_paths), "exclusions": report["exclusions"]})
         return [str(original / path) for path in sorted(native_paths)]
 
