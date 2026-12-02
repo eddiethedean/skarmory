@@ -200,6 +200,7 @@ pub enum StatementKind {
         handler: Vec<Statement>,
         otherwise: Vec<Statement>,
         body_may_raise: bool,
+        optional_matcher: Option<Box<Expression>>,
     },
     GuardedEventLoopRun {
         run: Expression,
@@ -686,6 +687,57 @@ fn import_error_try(node: &StmtTry) -> Option<(&[Stmt], &[Stmt], &[Stmt])> {
     .then_some((&node.body, &handler.body, &node.orelse))
 }
 
+fn optional_import_matcher(node: &StmtTry) -> Option<&Expr> {
+    let [Stmt::ImportFrom(primary)] = node.body.as_ref() else {
+        return None;
+    };
+    let [ExceptHandler::ExceptHandler(handler)] = node.handlers.as_slice() else {
+        return None;
+    };
+    let [alternative] = handler.body.as_ref() else {
+        return None;
+    };
+    if node.is_star
+        || primary.is_lazy
+        || primary.level != 0
+        || !node.orelse.is_empty()
+        || !node.finalbody.is_empty()
+        || handler.name.is_some()
+        || primary.names.iter().any(|name| name.name.as_str() == "*")
+    {
+        return None;
+    }
+    fn binding(alias: &Alias) -> &str {
+        alias.asname.as_ref().unwrap_or(&alias.name).as_str()
+    }
+    let defines_same_name = match alternative {
+        Stmt::FunctionDef(function) => {
+            matches!(primary.names.as_slice(), [alias] if binding(alias) == function.name.as_str())
+        }
+        Stmt::ImportFrom(fallback) => {
+            !fallback.is_lazy
+                && fallback.level == 0
+                && primary.module != fallback.module
+                && primary
+                    .names
+                    .iter()
+                    .map(binding)
+                    .eq(fallback.names.iter().map(binding))
+        }
+        _ => false,
+    };
+    let matcher = handler.type_.as_deref()?;
+    let import_error =
+        |matcher: &Expr| matches!(matcher, Expr::Name(name) if name.id.as_str() == "ImportError");
+    let module_not_found = |matcher: &Expr| matches!(matcher, Expr::Name(name) if name.id.as_str() == "ModuleNotFoundError");
+    (defines_same_name
+        && (import_error(matcher)
+            || matches!(matcher, Expr::Tuple(tuple)
+            if tuple.elts.iter().any(import_error)
+                && tuple.elts.iter().all(|item| import_error(item) || module_not_found(item)))))
+    .then_some(matcher)
+}
+
 fn simple_exception_handler(node: &StmtTry, local: bool) -> Option<(&Expr, &[Stmt], bool)> {
     let [ExceptHandler::ExceptHandler(handler)] = node.handlers.as_slice() else {
         return None;
@@ -851,6 +903,34 @@ pub enum StringConversion {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub enum Comparison {
+    Equal,
+    NotEqual,
+    Is,
+    IsNot,
+    Less,
+    LessOrEqual,
+    Greater,
+    GreaterOrEqual,
+}
+
+impl Comparison {
+    fn from_ast(operator: CmpOp) -> Option<Self> {
+        Some(match operator {
+            CmpOp::Eq => Self::Equal,
+            CmpOp::NotEq => Self::NotEqual,
+            CmpOp::Is => Self::Is,
+            CmpOp::IsNot => Self::IsNot,
+            CmpOp::Lt => Self::Less,
+            CmpOp::LtE => Self::LessOrEqual,
+            CmpOp::Gt => Self::Greater,
+            CmpOp::GtE => Self::GreaterOrEqual,
+            CmpOp::In | CmpOp::NotIn => return None,
+        })
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub enum ExpressionKind {
     Name(String),
     NamedAssignment {
@@ -949,6 +1029,10 @@ pub enum ExpressionKind {
     OrderingComparison {
         left: Box<Expression>,
         right: Box<Expression>,
+    },
+    ComparisonChain {
+        first: Box<Expression>,
+        rest: Vec<(Comparison, Expression)>,
     },
     Boolean {
         and: bool,
@@ -3199,6 +3283,21 @@ impl Lowering<'_> {
                 }
                 Stmt::Try(node)
                     if self.4
+                        && let Some(matcher) = optional_import_matcher(node) =>
+                {
+                    let [ExceptHandler::ExceptHandler(handler)] = node.handlers.as_slice() else {
+                        unreachable!("one optional import handler");
+                    };
+                    StatementKind::TryImportError {
+                        body: self.suite(&node.body, next, in_loop)?,
+                        handler: self.suite(&handler.body, next, in_loop)?,
+                        otherwise: Vec::new(),
+                        body_may_raise: true,
+                        optional_matcher: Some(Box::new(expression(matcher)?)),
+                    }
+                }
+                Stmt::Try(node)
+                    if self.4
                         && depth == 0
                         && self.1 == SyntaxScope::Module
                         && let Some((import, raises_import_error, fallback)) =
@@ -3243,6 +3342,7 @@ impl Lowering<'_> {
                         handler: self.suite(handler, next, in_loop)?,
                         otherwise: self.suite(otherwise, next, in_loop)?,
                         body_may_raise: try_body_may_raise_import_error(body),
+                        optional_matcher: None,
                     }
                 }
                 Stmt::Try(node)
@@ -3941,6 +4041,17 @@ impl Lowering<'_> {
                 ExpressionKind::OrderingComparison {
                     left: Box::new(lower(&node.left)?),
                     right: Box::new(lower(&node.comparators[0])?),
+                }
+            }
+            Expr::Compare(node) if self.4 && (2..=32).contains(&node.ops.len()) => {
+                ExpressionKind::ComparisonChain {
+                    first: Box::new(self.slice_bound(&node.left, next)?),
+                    rest: node.ops.iter().zip(&node.comparators).map(|(&operator, operand)| {
+                        let operator = Comparison::from_ast(operator).ok_or_else(|| {
+                            self.0.unsupported(operand, "chained membership comparison is outside the compatibility subset")
+                        })?;
+                        Ok((operator, self.slice_bound(operand, next)?))
+                    }).collect::<Result<_, FrontendError>>()?,
                 }
             }
             Expr::BoolOp(node) => ExpressionKind::Boolean {

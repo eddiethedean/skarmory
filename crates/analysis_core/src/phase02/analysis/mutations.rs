@@ -739,6 +739,17 @@ impl<'a> Graph<'a> {
                     }
                 }
             }
+            ExpressionKind::ComparisonChain { first, rest } => {
+                visit(self, first);
+                let mut left = first.as_ref();
+                for (operator, right) in rest {
+                    visit(self, right);
+                    if literal_comparison(operator, left, right) == Some(false) {
+                        break;
+                    }
+                    left = right;
+                }
+            }
             ExpressionKind::Conditional {
                 test,
                 body,

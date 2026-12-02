@@ -2672,6 +2672,12 @@ pub(super) fn expression_mentions_name(expression: &Expression, wanted: &str) ->
         | ExpressionKind::OrderingComparison { left, right } => {
             expression_mentions_name(left, wanted) || expression_mentions_name(right, wanted)
         }
+        ExpressionKind::ComparisonChain { first, rest } => {
+            expression_mentions_name(first, wanted)
+                || rest
+                    .iter()
+                    .any(|(_, operand)| expression_mentions_name(operand, wanted))
+        }
         ExpressionKind::IterationVariable(_)
         | ExpressionKind::Text(_)
         | ExpressionKind::Bool(_)
@@ -2924,8 +2930,14 @@ pub(super) fn statement_mentions_name(statement: &Statement, wanted: &str) -> bo
             body,
             handler,
             otherwise,
+            optional_matcher,
             ..
-        } => suite_mentions(body) || suite_mentions(handler) || suite_mentions(otherwise),
+        } => {
+            optional_matcher.as_deref().is_some_and(mentions)
+                || suite_mentions(body)
+                || suite_mentions(handler)
+                || suite_mentions(otherwise)
+        }
         StatementKind::With { items, body } => {
             items.iter().any(|(item, target)| {
                 mentions(item) || target.as_ref().is_some_and(|n| n.text == wanted)

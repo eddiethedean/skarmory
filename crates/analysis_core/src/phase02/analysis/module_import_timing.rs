@@ -348,6 +348,7 @@ impl<'a> Graph<'a> {
                 handler,
                 otherwise,
                 body_may_raise,
+                ..
             } = &statement.kind
             else {
                 return None;

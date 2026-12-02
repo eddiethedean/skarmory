@@ -283,7 +283,7 @@ inputs. The two reference backends agreed on the original mixed-language
 finding comparison and its Python projection. The frozen Linux reference
 build supplies the pinned Skylos Go engine to both reference backends.
 The local native replay selected all 1,065 Python sources and extracted
-240. The frontend lowers bounded set literals and models a single builtin
+251. The frontend lowers bounded set literals and models a single builtin
 exception handler around a bounded statement. List and tuple displays can
 expand fresh builtin sequences, stable tuples, and exact strings. When an
 operand or item count exceeds the model, the report locates the expansion.
@@ -293,8 +293,14 @@ for selected source receivers and reports formatting it cannot model at
 the original operand.
 The analyzer resolves bounded builtin slices with Python index ordering and
 dictionary unpacking with fresh literal dictionaries and exact string keys.
-Unresolved operands retain source-located coverage errors.
-Unsupported constructs in the other 825 sources still block candidate
+Chained ordering, identity, and equality comparisons preserve operand order
+and short-circuit after a proven false comparison. Unresolved operands and
+dispatch retain source-located coverage errors.
+Optional from-imports paired with the same fallback binding preserve both
+possible reads under a builtin `ImportError` handler. A reached local
+fallback call contributes possible-use evidence. Selected sources and shadowed
+handlers are checked before that evidence is accepted.
+Unsupported constructs in the other 814 sources still block candidate
 finding parity.
 
 ### Unused Python dependencies

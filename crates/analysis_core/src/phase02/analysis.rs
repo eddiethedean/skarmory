@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
+use std::cmp::Ordering;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsStr;
@@ -10,16 +11,17 @@ use std::path::{Path, PathBuf};
 
 use skarmory_python::Location;
 use skarmory_python::phase02::{
-    ComprehensionForm, ComprehensionIterator, Definition, DefinitionKind, DictionaryElement,
-    DjangoBackendListEdit, Expression, ExpressionKind, Import, Name, SequenceElement, Statement,
-    StatementKind, StringConversion, TypeParameter, is_private_name,
+    Comparison, ComprehensionForm, ComprehensionIterator, Definition, DefinitionKind,
+    DictionaryElement, DjangoBackendListEdit, Expression, ExpressionKind, Import, Name,
+    SequenceElement, Statement, StatementKind, StringConversion, TypeParameter, is_private_name,
 };
 
 use super::config::{CONFIGURED_ENTRYPOINT, Entrypoint, EntrypointSuppression, FastapiRouterMode};
 use super::{
     Analysis, AnalyzedFile, Category, DefinitionContext, Evidence, Finding,
-    OPAQUE_CALLBACK_ARGUMENT, OPAQUE_EXPORT_CANDIDATE, SOURCE_FACTORY_METHOD, SOURCE_PROXY_METHOD,
-    UNRESOLVED_CALLBACK, UNRESOLVED_RECEIVER, WEAK_HELPER_FUNCTION,
+    OPAQUE_CALLBACK_ARGUMENT, OPAQUE_EXPORT_CANDIDATE, OPTIONAL_IMPORT_FALLBACK,
+    SOURCE_FACTORY_METHOD, SOURCE_PROXY_METHOD, UNRESOLVED_CALLBACK, UNRESOLVED_RECEIVER,
+    WEAK_HELPER_FUNCTION,
 };
 use super::{external_classes, package_entrypoints, runtime_evidence};
 use crate::Issue;
@@ -634,6 +636,7 @@ fn expression_may_raise_import_error(expression: &Expression) -> bool {
         | ExpressionKind::RepeatedKeywordCall { .. }
         | ExpressionKind::SliceRead { .. }
         | ExpressionKind::ExpandedDictionary(_)
+        | ExpressionKind::ComparisonChain { .. }
         | ExpressionKind::StringConversion { .. }
         | ExpressionKind::StaticStringFormat { .. }
         | ExpressionKind::ForwardingCall { .. } => true,
@@ -1211,6 +1214,9 @@ pub(super) fn analyze_with_verification(
         conditional_groups: BTreeMap::new(),
         conditional_test_groups: BTreeMap::new(),
         conditional_outcomes: BTreeMap::new(),
+        optional_import_groups: BTreeMap::new(),
+        optional_import_fallbacks: BTreeMap::new(),
+        optional_import_reexports: BTreeSet::new(),
         next_conditional_group: 0,
         evaluated_module_booleans: BTreeMap::new(),
         branch_depth: 0,
@@ -1614,6 +1620,9 @@ struct Graph<'a> {
     conditional_groups: BTreeMap<SymbolId, Vec<(usize, bool)>>,
     conditional_test_groups: BTreeMap<(ScopeId, [usize; 2]), usize>,
     conditional_outcomes: BTreeMap<usize, BTreeSet<bool>>,
+    optional_import_groups: BTreeMap<usize, &'a Expression>,
+    optional_import_fallbacks: BTreeMap<SymbolId, String>,
+    optional_import_reexports: BTreeSet<String>,
     next_conditional_group: usize,
     evaluated_module_booleans: BTreeMap<SymbolId, bool>,
     branch_depth: usize,
@@ -2072,8 +2081,20 @@ impl<'a> Graph<'a> {
                     handler,
                     otherwise,
                     body_may_raise,
-                } => match import_error_flow(body, *body_may_raise) {
+                    optional_matcher,
+                } => match self.try_import_flow(
+                    scope,
+                    statement.at,
+                    body,
+                    *body_may_raise,
+                    optional_matcher.is_some(),
+                ) {
                     ImportErrorFlow::Never => {
+                        if optional_matcher.is_some() {
+                            for import in body {
+                                self.register_guarded_project_import(scope, import, false);
+                            }
+                        }
                         self.index(scope, body);
                         self.index_dormant(scope, handler);
                         self.index(scope, otherwise);
@@ -2086,6 +2107,9 @@ impl<'a> Graph<'a> {
                     ImportErrorFlow::Possible => {
                         let group = self.next_conditional_group;
                         self.next_conditional_group += 1;
+                        if let Some(matcher) = optional_matcher {
+                            self.optional_import_groups.insert(group, matcher);
+                        }
 
                         let first_symbol = self.symbols.len();
                         self.index(scope, body);
@@ -2212,6 +2236,26 @@ impl<'a> Graph<'a> {
                         Some(_) => {}
                         None => may_skip = true,
                     }
+                }
+            }
+            ExpressionKind::ComparisonChain { first, rest } => {
+                recurse(self, first);
+                let mut left = first.as_ref();
+                let mut conditional = false;
+                let mut active_guards = guards.to_vec();
+                for (operator, right) in rest {
+                    if conditional {
+                        let group = self.next_conditional_group;
+                        self.next_conditional_group += 1;
+                        active_guards.push((group, true));
+                    }
+                    self.index_named_expression_bindings_under(scope, right, &active_guards);
+                    match literal_comparison(operator, left, right) {
+                        Some(false) => break,
+                        Some(true) => {}
+                        None => conditional = true,
+                    }
+                    left = right;
                 }
             }
             ExpressionKind::Conditional {
@@ -3712,13 +3756,7 @@ impl<'a> Graph<'a> {
                 ),
                 ModuleMember::Binding(id, _)
                     if self.binding_depends_on_branch(id, before.unwrap_or(END))
-                        && !(self.phase03
-                            && self.finite_conditional_bindings(id, before.unwrap_or(END))
-                                .is_some_and(|bindings| !bindings.has_unbound_path
-                                    && bindings.selected.iter().all(|&id| {
-                                        matches!(self.symbols[id].binding, Binding::Definition(definition, _)
-                                            if closures::passive_definition(definition))
-                                    }))) =>
+                        && !(self.phase03 && self.bounded_conditional_import_member(id, before.unwrap_or(END))) =>
                 {
                     // A from-import reads the member even if the local alias
                     // is used only by an external collector such as pytest.
@@ -4029,6 +4067,55 @@ impl<'a> Graph<'a> {
             values.push(value);
         }
         Some(Value::alternatives(values))
+    }
+
+    fn bounded_conditional_import_member(&mut self, id: SymbolId, before: Location) -> bool {
+        let Some(bindings) = self.finite_conditional_bindings(id, before) else {
+            return false;
+        };
+        if bindings.has_unbound_path {
+            return false;
+        }
+        if bindings.selected.iter().all(|&candidate| {
+            matches!(self.symbols[candidate].binding, Binding::Definition(definition, _)
+                if closures::passive_definition(definition))
+        }) {
+            return true;
+        }
+        let mut candidates = bindings.selected.into_iter();
+        let (Some(left), Some(right), None) =
+            (candidates.next(), candidates.next(), candidates.next())
+        else {
+            return false;
+        };
+        let (&Binding::Import(left_import), &Binding::Import(right_import)) =
+            (&self.symbols[left].binding, &self.symbols[right].binding)
+        else {
+            return false;
+        };
+        let scope = self.symbols[id].scope;
+        let matcher = self.conditional_groups.get(&left).and_then(|groups| {
+            groups.iter().find_map(|&(group, branch)| {
+                self.conditional_groups
+                    .get(&right)?
+                    .contains(&(group, !branch))
+                    .then(|| self.optional_import_groups.get(&group).copied())
+                    .flatten()
+            })
+        });
+        if matcher.is_none_or(|matcher| !self.builtin_optional_matcher(scope, matcher)) {
+            return false;
+        }
+        match (
+            self.optional_external_provider(scope, left_import),
+            self.optional_external_provider(scope, right_import),
+        ) {
+            (Some(left), Some(right)) => {
+                self.optional_import_reexports.extend([left, right]);
+                true
+            }
+            _ => false,
+        }
     }
 
     fn finite_conditional_bindings(
@@ -8601,6 +8688,9 @@ impl<'a> Graph<'a> {
                     Value::Scalar
                 }
             }
+            ExpressionKind::ComparisonChain { first, rest } => {
+                literal_comparison_chain(first, rest).map_or(Value::Unknown, Value::Bool)
+            }
             ExpressionKind::RepeatedKeywordCall { function, .. }
                 if self.phase03 && django_urls::is_django_url_factory(&recurse(self, function)) =>
             {
@@ -9252,6 +9342,159 @@ impl<'a> Graph<'a> {
         }
     }
 
+    fn walk_literal_exception_raise(
+        &mut self,
+        scope: ScopeId,
+        exception: &Expression,
+        before: Location,
+    ) -> bool {
+        let ExpressionKind::Call {
+            function,
+            arguments,
+            keywords,
+        } = &exception.kind
+        else {
+            return false;
+        };
+        if !self.phase03
+            || !keywords.is_empty()
+            || !matches!(
+                arguments.as_slice(),
+                [] | [Expression {
+                    kind: ExpressionKind::Text(_),
+                    ..
+                }]
+            )
+        {
+            return false;
+        }
+        let Value::Callable(invocation) = self.probe_identity(scope, function, before) else {
+            return false;
+        };
+        let class = invocation.target;
+        let Binding::Definition(definition, _) = self.symbols[class].binding else {
+            return false;
+        };
+        let [base] = definition.bases.as_slice() else {
+            return false;
+        };
+        if !self.is_class(class)
+            || !definition.body.is_empty()
+            || !definition.decorators.is_empty()
+            || definition.metaclass.is_some()
+            || !definition.type_parameters.is_empty()
+            || !matches!(&base.kind, ExpressionKind::Name(name) if matches!(name.as_str(), "Exception" | "BaseException"))
+            || !self.builtin_exception_matcher(self.symbols[class].scope, base, definition.name.at)
+            || self.has_unmodeled_class_write(class)
+            || ["__new__", "__init__", "__bases__", "__class__"]
+                .iter()
+                .any(|member| {
+                    self.class_member_write(class, member, (scope, before))
+                        .is_some()
+                })
+        {
+            return false;
+        }
+        // The selected class inherits the builtin allocator and initializer.
+        self.walk(scope, function, before);
+        true
+    }
+
+    fn try_import_flow(
+        &self,
+        scope: ScopeId,
+        at: Location,
+        body: &[Statement],
+        body_may_raise: bool,
+        optional: bool,
+    ) -> ImportErrorFlow {
+        if optional
+            && body
+                .iter()
+                .all(|statement| self.proven_guarded_project_import(scope, at, statement, false))
+        {
+            return ImportErrorFlow::Never;
+        }
+        import_error_flow(body, body_may_raise)
+    }
+
+    fn record_optional_import(
+        &mut self,
+        scope: ScopeId,
+        body: &[Statement],
+        handler: &[Statement],
+        matcher: &Expression,
+    ) {
+        self.walk(scope, matcher, matcher.at);
+        if !self.builtin_optional_matcher(scope, matcher) {
+            self.scope_issue(
+                scope,
+                matcher.at,
+                "unresolved_optional_import",
+                "optional import requires an unmodified builtin import and exception matcher",
+            );
+            return;
+        }
+        let providers = |statement: &Statement| {
+            let StatementKind::Import(import) = &statement.kind else {
+                return None;
+            };
+            self.optional_external_provider(scope, import)
+        };
+        let Some(primary) = body.iter().map(providers).collect::<Option<Vec<_>>>() else {
+            self.scope_issue(
+                scope,
+                body.first().map_or(matcher.at, |statement| statement.at),
+                "unresolved_optional_import",
+                "cannot bound both outcomes of the guarded project import",
+            );
+            return;
+        };
+        if let [
+            Statement {
+                kind: StatementKind::Define(definition),
+                ..
+            },
+        ] = handler
+        {
+            if let Some(&id) =
+                self.by_location
+                    .get(&(scope, definition.name.at.line, definition.name.at.column))
+                && let [provider] = primary.as_slice()
+            {
+                self.optional_import_fallbacks.insert(id, provider.clone());
+            }
+        } else if let Some(fallback) = handler.iter().map(providers).collect::<Option<Vec<_>>>() {
+            self.optional_import_reexports.extend(primary);
+            self.optional_import_reexports.extend(fallback);
+        }
+    }
+
+    fn builtin_optional_matcher(&mut self, scope: ScopeId, matcher: &Expression) -> bool {
+        matches!(
+            self.lexical_binding(scope, "__builtins__", matcher.at, false),
+            LexicalBinding::Missing
+        ) && self
+            .module_member_write("builtins", "__import__", (scope, matcher.at))
+            .is_none()
+            && self.builtin_exception_matcher(scope, matcher, matcher.at)
+    }
+
+    fn optional_external_provider(&self, scope: ScopeId, import: &Import) -> Option<String> {
+        let module = self.import_module(self.scopes[scope].file, import)?;
+        let member = import.member.as_deref()?;
+        let top = module.split('.').next()?;
+        let access = (scope, import.local.at);
+        (!self.modules.contains_key(top)
+            && !self.modules.contains_key(module.as_str())
+            && self
+                .discovery
+                .is_none_or(|project| project.top_level_module_absent(top))
+            && self.imported_module_write(&module, access).is_none()
+            && self.module_member_write(&module, member, access).is_none())
+        .then(|| format!("{module}.{member}"))
+    }
+
     fn expanded_sequence<'expression>(
         &mut self,
         scope: ScopeId,
@@ -9657,7 +9900,9 @@ impl<'a> Graph<'a> {
                 if (self.has_bool_hooks || self.has_length_hooks)
                     && !matches!(
                         test.kind,
-                        ExpressionKind::Compare { .. } | ExpressionKind::OrderingComparison { .. }
+                        ExpressionKind::Compare { .. }
+                            | ExpressionKind::OrderingComparison { .. }
+                            | ExpressionKind::ComparisonChain { .. }
                     ) => {}
             _ => return,
         }
@@ -10511,6 +10756,18 @@ impl<'a> Graph<'a> {
                         }, true);
                     }
                     Value::Alternatives(values) => {
+                        let optional_primary: BTreeSet<_> = if arguments.is_empty() && keywords.is_empty() {
+                            values.iter().filter_map(|value| {
+                                let Value::Callable(invocation) = value else { return None };
+                                self.optional_import_fallbacks.get(&invocation.target).cloned()
+                            }).collect()
+                        } else {
+                            BTreeSet::new()
+                        };
+                        let json_fallback = arguments.len() == 1 && keywords.is_empty()
+                            && values.iter().all(|value| matches!(value, Value::Provider(name)
+                                if self.optional_import_reexports.contains(name) && matches!(name.as_str(),
+                                    "json.dumps" | "json.loads" | "simplejson.dumps" | "simplejson.loads")));
                         let mut resolved = false;
                         let mut unresolved = false;
                         for value in values {
@@ -10532,8 +10789,9 @@ impl<'a> Graph<'a> {
                                     && arguments.is_empty() && keywords.is_empty()
                                 || matches!(value, Value::Provider(ref name)
                                     if matches!(name.as_str(), "inspect.currentframe" | "sys._getframe"))
-                                || keywords.is_empty() && matches!(value, Value::Provider(name) if name == "builtins.property")
+                                || keywords.is_empty() && matches!(value, Value::Provider(ref name) if name == "builtins.property")
                                     && self.passive_property_arguments(scope, before, arguments)
+                                || matches!(value, Value::Provider(ref name) if optional_primary.contains(name) || json_fallback)
                             {
                                 resolved = true;
                             } else {
@@ -11777,6 +12035,41 @@ impl<'a> Graph<'a> {
                         "unresolved_comparison",
                         "ordering comparison dispatch is outside the bounded model",
                     );
+                }
+            }
+            ExpressionKind::ComparisonChain { first, rest } => {
+                self.walk(scope, first, before);
+                let mut left_expression = first.as_ref();
+                let mut left = self.probe_identity(scope, first, before);
+                let mut conditional = false;
+                for (operator, right_expression) in rest {
+                    self.branch_depth += usize::from(conditional);
+                    self.walk(scope, right_expression, before);
+                    let right = self.probe_identity(scope, right_expression, before);
+                    self.branch_depth -= usize::from(conditional);
+                    let dispatch = match operator {
+                        Comparison::Is | Comparison::IsNot => false,
+                        Comparison::Equal => self.comparison_may_call_method(&left, &right, true),
+                        Comparison::NotEqual => {
+                            self.comparison_may_call_method(&left, &right, false)
+                        }
+                        _ => self.ordering_may_call_method(&left, &right),
+                    };
+                    if dispatch {
+                        self.scope_issue(
+                            scope,
+                            right_expression.at,
+                            "unresolved_comparison",
+                            "chained comparison may invoke an unmodeled comparison method",
+                        );
+                    }
+                    match literal_comparison(operator, left_expression, right_expression) {
+                        Some(false) => break,
+                        Some(true) => {}
+                        None => conditional = true,
+                    }
+                    left_expression = right_expression;
+                    left = right;
                 }
             }
             ExpressionKind::Sequence { items: values, .. }
@@ -14013,6 +14306,7 @@ impl<'a> Graph<'a> {
                 StatementKind::Raise(value) => {
                     if let Some(value) = value
                         && !self.literal_assertion_raise(scope, value, at)
+                        && !self.walk_literal_exception_raise(scope, value, at)
                     {
                         self.walk(scope, value, at);
                     }
@@ -14229,8 +14523,15 @@ impl<'a> Graph<'a> {
                     handler,
                     otherwise,
                     body_may_raise,
+                    optional_matcher,
                 } => {
-                    let stops = match import_error_flow(body, *body_may_raise) {
+                    let stops = match self.try_import_flow(
+                        scope,
+                        at,
+                        body,
+                        *body_may_raise,
+                        optional_matcher.is_some(),
+                    ) {
                         ImportErrorFlow::Never => {
                             let body_stops = self.suite(scope, body);
                             if body_stops {
@@ -14247,6 +14548,9 @@ impl<'a> Graph<'a> {
                             let django_before = self.scopes[scope].django_settings.clone();
                             self.branch_depth += 1;
                             let body_stops = self.suite(scope, body);
+                            if let Some(matcher) = optional_matcher {
+                                self.record_optional_import(scope, body, handler, matcher);
+                            }
                             let body_settings = std::mem::replace(
                                 &mut self.scopes[scope].django_settings,
                                 django_before.clone(),
@@ -18794,10 +19098,22 @@ impl<'a> Graph<'a> {
         let Reachability {
             scopes: reachable_scopes,
             symbols: reachable_symbols,
-            evidence,
+            mut evidence,
             source_dispatch_callers,
             ..
         } = reach;
+        let reached_fallbacks: BTreeSet<_> = evidence
+            .iter()
+            .filter_map(|&(id, kind, _)| {
+                (kind == "direct_call" && self.optional_import_fallbacks.contains_key(&id))
+                    .then_some(id)
+            })
+            .collect();
+        evidence.extend(
+            reached_fallbacks
+                .into_iter()
+                .map(|id| (id, OPTIONAL_IMPORT_FALLBACK, "possible")),
+        );
         // Coverage can omit diagnostics in dormant code. A claim about all
         // static references still needs the bindings in those scopes.
         let can_rule_out_references = self.phase03
@@ -19776,8 +20092,10 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
                 body,
                 handler,
                 otherwise,
+                optional_matcher,
                 ..
             } => {
+                expressions.extend(optional_matcher.as_deref());
                 statements.extend(body);
                 statements.extend(handler);
                 statements.extend(otherwise);
@@ -19912,6 +20230,10 @@ fn push_expression_children<'a>(expression: &'a Expression, expressions: &mut Ve
         ExpressionKind::Compare { left, right, .. }
         | ExpressionKind::OrderingComparison { left, right } => {
             expressions.extend([left.as_ref(), right.as_ref()]);
+        }
+        ExpressionKind::ComparisonChain { first, rest } => {
+            expressions.push(first);
+            expressions.extend(rest.iter().map(|(_, operand)| operand));
         }
         ExpressionKind::Subscript { value, index } => {
             expressions.extend([value.as_ref(), index.as_ref()]);
@@ -20197,6 +20519,60 @@ fn module_alias_export_list_is_mutated(body: &[Statement], alias: &str) -> bool 
     })
 }
 
+fn literal_comparison(
+    operator: &Comparison,
+    left: &Expression,
+    right: &Expression,
+) -> Option<bool> {
+    use ExpressionKind::{Bool, None as NoneLiteral, Scalar, Text};
+    if matches!(operator, Comparison::Is | Comparison::IsNot) {
+        let same = match (&left.kind, &right.kind) {
+            (NoneLiteral, NoneLiteral) => true,
+            (Bool(left), Bool(right)) => left == right,
+            (NoneLiteral | Bool(_), Scalar(Some(_)) | Text(_) | NoneLiteral | Bool(_))
+            | (Scalar(Some(_)) | Text(_), NoneLiteral | Bool(_)) => false,
+            _ => return None,
+        };
+        return Some(same == matches!(operator, Comparison::Is));
+    }
+    fn integer(expression: &ExpressionKind) -> Option<i64> {
+        match expression {
+            Scalar(Some(number)) => Some(*number),
+            Bool(value) => Some(i64::from(*value)),
+            _ => None,
+        }
+    }
+    let order = match (&left.kind, &right.kind) {
+        (Text(left), Text(right)) => left.cmp(right),
+        (NoneLiteral, NoneLiteral)
+            if matches!(operator, Comparison::Equal | Comparison::NotEqual) =>
+        {
+            Ordering::Equal
+        }
+        (left, right) => integer(left)?.cmp(&integer(right)?),
+    };
+    Some(match operator {
+        Comparison::Equal => order.is_eq(),
+        Comparison::NotEqual => !order.is_eq(),
+        Comparison::Less => order.is_lt(),
+        Comparison::LessOrEqual => order.is_le(),
+        Comparison::Greater => order.is_gt(),
+        Comparison::GreaterOrEqual => order.is_ge(),
+        Comparison::Is | Comparison::IsNot => unreachable!("identity was handled above"),
+    })
+}
+
+fn literal_comparison_chain(first: &Expression, rest: &[(Comparison, Expression)]) -> Option<bool> {
+    let mut left = first;
+    for (operator, right) in rest {
+        if !literal_comparison(operator, left, right)? {
+            return Some(false);
+        }
+        left = right;
+    }
+    Some(true)
+}
+
 fn static_bool(expression: &Expression) -> Option<bool> {
     match &expression.kind {
         ExpressionKind::Bool(value) => Some(*value),
@@ -20206,6 +20582,7 @@ fn static_bool(expression: &Expression) -> Option<bool> {
         ExpressionKind::Scalar(None) => Some(true),
         ExpressionKind::Text(value) => Some(!value.is_empty()),
         ExpressionKind::NamedAssignment { value, .. } => static_bool(value),
+        ExpressionKind::ComparisonChain { first, rest } => literal_comparison_chain(first, rest),
         ExpressionKind::Boolean { and, values } => {
             for value in values {
                 match static_bool(value) {
@@ -21518,6 +21895,37 @@ print(choose(True))
         );
         assert!(report.issues.is_empty(), "{:?}", report.issues);
         assert_eq!(names(&report, Category::Import), ["floor"]);
+    }
+
+    #[test]
+    fn optional_reexports_read_both_fallback_bindings_by_source_identity() {
+        let report = analyze_phase03(
+            &[
+                phase03_module(
+                    "bridge.py",
+                    "bridge",
+                    concat!(
+                        "from os import sep\n",
+                        "try:\n",
+                        "    from json import dumps as encode, loads as decode\n",
+                        "except (ImportError, ModuleNotFoundError):\n",
+                        "    from simplejson import dumps as encode, loads as decode\n",
+                    ),
+                ),
+                phase03_module(
+                    "entry.py",
+                    "entry",
+                    "from bridge import encode\nencode(1)\n",
+                ),
+            ],
+            &[],
+        );
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert!(report.read_imports.contains("json.dumps"));
+        assert!(report.read_imports.contains("simplejson.dumps"));
+        assert!(!report.read_imports.contains("json.loads"));
+        assert!(!report.read_imports.contains("simplejson.loads"));
+        assert!(!report.read_imports.contains("os.sep"));
     }
 
     #[test]

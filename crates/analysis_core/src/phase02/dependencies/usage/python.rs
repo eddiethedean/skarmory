@@ -147,6 +147,7 @@ impl<'a> Python<'a> {
                     handler,
                     otherwise,
                     body_may_raise,
+                    optional_matcher,
                 } => {
                     let entry = bindings.clone();
                     let body_after = self.suite(body, &entry);
@@ -158,6 +159,9 @@ impl<'a> Python<'a> {
                     } else if *body_may_raise {
                         let success = self.suite(otherwise, &body_after);
                         let failure_start = merge_bindings(entry, body_after);
+                        if let Some(matcher) = optional_matcher {
+                            self.expression(matcher, &failure_start);
+                        }
                         let failure = self.suite(handler, &failure_start);
                         bindings = merge_bindings(success, failure);
                     } else {
@@ -741,6 +745,12 @@ impl<'a> Python<'a> {
             } => {
                 self.expression(value, bindings);
                 self.expression(index, bindings);
+            }
+            Expr::ComparisonChain { first, rest } => {
+                self.expression(first, bindings);
+                for (_, operand) in rest {
+                    self.expression(operand, bindings);
+                }
             }
             Expr::Conditional {
                 test,

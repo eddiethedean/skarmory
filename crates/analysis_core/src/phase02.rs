@@ -37,6 +37,7 @@ pub mod workflow;
 
 const SOURCE_FACTORY_METHOD: &str = "source_factory_method";
 const SOURCE_PROXY_METHOD: &str = "source_proxy_method";
+const OPTIONAL_IMPORT_FALLBACK: &str = "optional_import_fallback";
 const UNRESOLVED_RECEIVER: &str = "unresolved_receiver";
 const UNRESOLVED_CALLBACK: &str = "unresolved_callback";
 const OPAQUE_CALLBACK_ARGUMENT: &str = "opaque_callback_argument";
@@ -1385,7 +1386,7 @@ fn scan_selected(
         FactCache::for_project(
             directory,
             if project_wildcards {
-                "phase03-module-v87/ruff-0.0.12/py313/utf8-universal"
+                "phase03-module-v88/ruff-0.0.12/py313/utf8-universal"
             } else {
                 "phase02-module-v39/ruff-0.0.12/py311/utf8-universal"
             },
@@ -2120,7 +2121,10 @@ fn scan_selected(
             .filter(|event| {
                 matches!(
                     event.kind,
-                    "package_entrypoint" | SOURCE_FACTORY_METHOD | SOURCE_PROXY_METHOD
+                    "package_entrypoint"
+                        | SOURCE_FACTORY_METHOD
+                        | SOURCE_PROXY_METHOD
+                        | OPTIONAL_IMPORT_FALLBACK
                 )
             })
             .map(|event| LivenessRescue {

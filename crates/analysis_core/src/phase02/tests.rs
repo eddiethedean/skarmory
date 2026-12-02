@@ -1,6 +1,130 @@
 use super::*;
 
 #[test]
+fn comparison_chains_short_circuit_and_preserve_uncertain_operands() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("app.py");
+    let options = Options {
+        profile: Profile::SkylosPhase03,
+        grep_verify: Some(false),
+        ..Options::default()
+    };
+    let read =
+        |options: &Options| serde_json::to_value(scan(temp.path(), options).unwrap()).unwrap();
+    std::fs::write(
+        &input,
+        concat!(
+            "def unused(): return 0\n",
+            "def midpoint(): return 2\n",
+            "def possible(): return 3\n",
+            "def check(number):\n",
+            "    return -1 < number <= possible()\n",
+            "False is True == unused()\n",
+            "3 < 2 < unused()\n",
+            "check(midpoint())\n",
+        ),
+    )
+    .unwrap();
+    let report = read(&options);
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    assert_eq!(
+        report["unused_functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["full_name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["app.unused"]
+    );
+    for workers in [1, 4] {
+        let mut cached = read(&Options {
+            cache_dir: Some(temp.path().join(".cache")),
+            workers,
+            ..options.clone()
+        });
+        cached.as_object_mut().unwrap().remove("cache");
+        assert_eq!(cached, report);
+    }
+
+    std::fs::write(
+        &input,
+        concat!(
+            "class Token:\n",
+            "    def __lt__(self, other): return True\n",
+            "Token() < 1 < 2\n",
+        ),
+    )
+    .unwrap();
+    let report = read(&options);
+    assert_eq!(report["coverage"]["status"], "incomplete");
+    assert!(
+        report["coverage"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue["kind"] == "unresolved_comparison" && issue["line"] == 3)
+    );
+}
+
+#[test]
+fn optional_import_fallback_evidence_requires_a_reachable_call_and_builtin_matcher() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("app.py");
+    let options = Options {
+        profile: Profile::SkylosPhase03,
+        grep_verify: Some(false),
+        ..Options::default()
+    };
+    let read =
+        |options: &Options| serde_json::to_value(scan(temp.path(), options).unwrap()).unwrap();
+    let fallback = concat!(
+        "class MissingProvider(Exception): pass\n",
+        "try:\n",
+        "    from optional_package import factory as create\n",
+        "except (ImportError, ModuleNotFoundError):\n",
+        "    def create(*args, **kwargs): raise MissingProvider('missing')\n",
+        "def run(): return create()\n",
+    );
+    let rescued =
+        |report: &Value| report["analysis_summary"]["dead_code_liveness"]["rescued"].clone();
+    std::fs::write(&input, fallback).unwrap();
+    let dormant = read(&options);
+    assert_eq!(dormant["coverage"]["status"], "complete", "{dormant}");
+    assert_eq!(rescued(&dormant), json!([]));
+
+    std::fs::write(&input, format!("{fallback}run()\n")).unwrap();
+    let active = read(&options);
+    assert_eq!(active["coverage"]["status"], "complete", "{active}");
+    assert_eq!(
+        rescued(&active),
+        json!([
+            {"full_name": "app.create", "name": "app.create", "reason": "optional_import_fallback"}
+        ])
+    );
+    for workers in [1, 4] {
+        let mut cached = read(&Options {
+            cache_dir: Some(temp.path().join(".cache")),
+            workers,
+            ..options.clone()
+        });
+        cached.as_object_mut().unwrap().remove("cache");
+        assert_eq!(cached, active);
+    }
+
+    std::fs::write(&input, format!("ImportError = object()\n{fallback}run()\n")).unwrap();
+    let shadowed = read(&options);
+    assert_eq!(shadowed["coverage"]["status"], "incomplete");
+    assert_eq!(rescued(&shadowed), json!([]));
+    assert!(
+        shadowed["coverage"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue["kind"] == "unresolved_optional_import" && issue["line"] == 5)
+    );
+}
+
+#[test]
 fn dictionary_expansion_uses_the_last_value_for_each_key() {
     let temp = tempfile::tempdir().unwrap();
     let input = temp.path().join("app.py");
