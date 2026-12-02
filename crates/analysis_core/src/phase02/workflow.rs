@@ -326,6 +326,8 @@ pub(super) struct EvidenceSummary {
     candidate_decisions: EvidenceCounts,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     classifications: BTreeMap<&'static str, usize>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    uncertainty_reasons: BTreeMap<&'static str, usize>,
 }
 
 #[derive(Serialize, Debug)]
@@ -342,11 +344,13 @@ impl EvidenceSummary {
         findings: &Categories,
         abstentions: &[Issue],
         classifications: BTreeMap<&'static str, usize>,
+        uncertainty_reasons: BTreeMap<&'static str, usize>,
     ) -> Self {
         let reported = findings.iter().count();
         Self {
             symbol_count,
             classifications,
+            uncertainty_reasons,
             candidate_decisions: EvidenceCounts {
                 reported,
                 rescued,

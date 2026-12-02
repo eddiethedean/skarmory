@@ -31,6 +31,9 @@ _RUST_CASE = f"{_RUST_SOURCE}::{_RUST_TEST}"
 _RUST_ASSERTION = 204
 _RUST_OMITTED = (205, 207, 208, 214, 215, 216)
 _HIDDEN_PARAMETERS = f"{_RUST_SOURCE}::test_unused_parameters_are_hidden_by_default_with_a_count"
+RETAINED_RECEIVER = (
+    "test/test_dead_code_uncertainty_output.py::test_retained_receiver_json_reports_uncertainty_and_known_use"
+)
 _PRAGMA_CASE = "test/test_dispatched_hook_precision.py::test_ignored_unused_method_does_not_protect_its_helper["
 _HOOK_CASES = (
     "test/test_dispatched_hook_precision.py::test_dead_magic_method_does_not_protect_its_helper[",
@@ -563,9 +566,17 @@ def qualification_report(case, path, options, report, scan=None, *, allow_incomp
     _exact_coverage(
         target, report,
         require_complete=not allow_incomplete and key not in TYPE_SDK_ABSTENTIONS
-        and key != UNRESOLVED_RECEIVER,
+        and key not in {UNRESOLVED_RECEIVER, RETAINED_RECEIVER},
         expected_sources=expected_sources,
     )
+    if key == RETAINED_RECEIVER:
+        coverage = report["coverage"]
+        if coverage["status"] != "incomplete" or not any(
+            (issue["kind"], issue["path"], issue["line"]) == ("unresolved_call", "app.py", 3)
+            for issue in coverage["issues"]
+        ):
+            raise ValueError("The opaque receiver call must retain its native coverage diagnostic")
+        verify_cache_worker_replay()
     if "grep_verify" in options and (
         report["analysis_summary"]["grep_verify"]["enabled"] is not options["grep_verify"]
     ):

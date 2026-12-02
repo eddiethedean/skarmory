@@ -419,7 +419,7 @@ fn pinned_core_source_discovery() {
         ..Options::default()
     };
     let config = config::load_for_scan(&root, &options, None).unwrap();
-    let project = if std::env::var_os("SKARMORY_DISCOVERY_GIT").is_some() {
+    let project = if std::env::var_os("SKARMORY_DISCOVERY_PYTHON").is_some() {
         preview_source::discover_sources(
             &root,
             &[],
@@ -433,6 +433,7 @@ fn pinned_core_source_discovery() {
     };
     let files: Vec<_> = project.files.iter().map(|file| &file.label).collect();
     let receipt = serde_json::json!({
+        "root": project.base(),
         "files": files,
         "exclusions": project.exclusions,
         "issues": project.issues,

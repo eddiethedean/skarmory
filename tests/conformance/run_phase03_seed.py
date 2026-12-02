@@ -101,6 +101,7 @@ from phase03_qualification_sdk import (
     PROJECT_VENV_FIXTURE_PREREQUISITE,
     PROJECT_VENV_REPORT_CASE,
     PROJECT_VENV_REPORT_PROOF,
+    RETAINED_RECEIVER,
     SDK_SOURCE_ADMISSION,
     STUB_SOURCE,
     STUB_SOURCE_PROOF,
@@ -169,6 +170,7 @@ THIRD_PARTY_CASE = (
     "test/test_dead_code_framework_overrides.py::test_third_party_overrides_read_from_site_packages"
 )
 EXPECTED_COVERAGE_CASES = {
+    RETAINED_RECEIVER: {("unresolved_call", "app.py")},
     "test/test_public_api_binding_precision.py::test_empty_string_does_not_document_an_attribute": {
         ("unresolved_export", "lib/exports.py"),
     },
@@ -1258,6 +1260,14 @@ def pytest_worker(args):
                         patch.setattr(item.module, "analyze", analyze)
                 try:
                     sys.settrace(trace)
+                    if args.mode == "candidate" and key == RETAINED_RECEIVER:
+                        # The original fixture scans during pytest setup. Replay
+                        # its exact source writes at the patched SDK boundary.
+                        fixture = item.module.retained_receiver_result.__wrapped__
+                        patch.setitem(
+                            item.funcargs, "retained_receiver_result",
+                            fixture(item.funcargs["tmp_path"]),
+                        )
                     return (yield)
                 finally:
                     sys.settrace(old_trace)

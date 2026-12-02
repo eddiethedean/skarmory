@@ -18,7 +18,7 @@ use skarmory_python::phase02::{
 use super::config::{CONFIGURED_ENTRYPOINT, Entrypoint, EntrypointSuppression, FastapiRouterMode};
 use super::{
     Analysis, AnalyzedFile, Category, DefinitionContext, Evidence, Finding, SOURCE_FACTORY_METHOD,
-    SOURCE_PROXY_METHOD, WEAK_HELPER_FUNCTION,
+    SOURCE_PROXY_METHOD, UNRESOLVED_RECEIVER, WEAK_HELPER_FUNCTION,
 };
 use super::{external_classes, package_entrypoints, runtime_evidence};
 use crate::Issue;
@@ -11210,6 +11210,13 @@ impl<'a> Graph<'a> {
                                     positional: arguments,
                                     keywords,
                                 });
+                                self.record_opaque_receiver_arguments(CallArguments {
+                                    scope,
+                                    before,
+                                    at: expr.at,
+                                    positional: arguments,
+                                    keywords,
+                                });
                             }
                             self.scope_issue(
                                 scope,
@@ -16245,6 +16252,43 @@ impl<'a> Graph<'a> {
         }
     }
 
+    fn record_opaque_receiver_arguments(&mut self, call: CallArguments<'_>) {
+        let classes: BTreeSet<_> = call
+            .positional
+            .iter()
+            .chain(call.keywords.iter().map(|(_, value)| value))
+            .filter_map(
+                |value| match self.probe_identity(call.scope, value, call.before) {
+                    Value::Instance(class) => Some(class),
+                    _ => None,
+                },
+            )
+            .collect();
+        for class in classes {
+            let (lineage, _) = self.class_lineage(class);
+            let methods: BTreeSet<_> = lineage
+                .iter()
+                .flat_map(|scope| self.scopes[*scope].names.values())
+                .flatten()
+                .filter_map(|&id| match self.symbols[id].binding {
+                    Binding::Definition(definition, _)
+                        if matches!(
+                            definition.kind,
+                            DefinitionKind::Function | DefinitionKind::Coroutine
+                        ) && !(definition.name.text.starts_with("__")
+                            && definition.name.text.ends_with("__")) =>
+                    {
+                        Some(id)
+                    }
+                    _ => None,
+                })
+                .collect();
+            for method in methods {
+                self.edge(call.scope, method, UNRESOLVED_RECEIVER, "possible");
+            }
+        }
+    }
+
     fn exported_class_members(
         &mut self,
         class: SymbolId,
@@ -19484,6 +19528,7 @@ fn is_deferred_possible_edge(kind: &str) -> bool {
             kind,
             django_checks::CALLBACK
                 | SOURCE_PROXY_METHOD
+                | UNRESOLVED_RECEIVER
                 | "print_formatting"
                 | source_registry::PUBLICATION
                 | source_registry::NAMESPACE_BINDING

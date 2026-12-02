@@ -231,6 +231,10 @@ original package-name controls and preserves the distinction between positive
 package entry-point evidence and negative reachability evidence.
 For a complete source graph, the engine records when a package call has no
 reachable caller alongside any evidence that retains the declaration.
+When an opaque call receives a known Python instance, the report records
+possible method use as receiver uncertainty. A method with independent live
+evidence keeps its live classification. The opaque call still carries an
+incomplete-coverage diagnostic at its source location.
 
 Native discovery also agrees with both pinned backends for the empty
 directory, single Python source, nested exclusions, and frozen package

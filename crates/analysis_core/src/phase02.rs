@@ -37,6 +37,7 @@ pub mod workflow;
 
 const SOURCE_FACTORY_METHOD: &str = "source_factory_method";
 const SOURCE_PROXY_METHOD: &str = "source_proxy_method";
+const UNRESOLVED_RECEIVER: &str = "unresolved_receiver";
 const LISTING_POLICY_VERSION: u8 = 1;
 const SIGNATURE_PARAMETER_CONFIDENCE: u8 = 50;
 
@@ -615,7 +616,14 @@ struct SymbolEvent {
     kind: &'static str,
     certainty: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<RetentionDetails>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     suppression: Option<config::EntrypointSuppression>,
+}
+
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+struct RetentionDetails {
+    retention_reason: &'static str,
 }
 
 impl RetainedEvidence {
@@ -643,9 +651,13 @@ impl RetainedEvidence {
                 kind: match event.kind {
                     "runtime_trace" => "trace_hit",
                     "runtime_coverage" | runtime_evidence::COVERAGE_DECLARATION => "coverage_hit",
+                    UNRESOLVED_RECEIVER => "uncertainty",
                     other => other,
                 },
                 certainty: event.certainty,
+                details: (event.kind == UNRESOLVED_RECEIVER).then_some(RetentionDetails {
+                    retention_reason: UNRESOLVED_RECEIVER,
+                }),
                 suppression: event.suppression,
             });
         }
@@ -660,6 +672,7 @@ impl RetainedEvidence {
                 .insert(SymbolEvent {
                     kind: "grep_rescue",
                     certainty: event.certainty,
+                    details: None,
                     suppression: None,
                 });
         }
@@ -689,6 +702,7 @@ impl RetainedEvidence {
                     .insert(SymbolEvent {
                         kind: event.kind,
                         certainty,
+                        details: None,
                         suppression: None,
                     });
             }
@@ -707,8 +721,10 @@ impl RetainedEvidence {
                         Some(SymbolDecision { reason_tags: [tag] })
                     });
                     let uncertain = evidence.iter().any(|event| {
-                        matches!(event.kind, "registry_publication" | SOURCE_PROXY_METHOD)
-                            && event.certainty == "possible"
+                        matches!(
+                            event.kind,
+                            "registry_publication" | SOURCE_PROXY_METHOD | "uncertainty"
+                        ) && event.certainty == "possible"
                     });
                     let classification = if evidence.iter().any(|event| {
                         event.certainty == "certain"
@@ -751,6 +767,28 @@ impl RetainedEvidence {
             }
         }
         counts
+    }
+
+    fn uncertainty_reasons(&self) -> BTreeMap<&'static str, usize> {
+        let mut reasons = BTreeMap::new();
+        if let Self::Grouped { symbols } = self {
+            for symbol in symbols
+                .iter()
+                .filter(|symbol| symbol.classification == Some("uncertain"))
+            {
+                if symbol.evidence.iter().any(|event| {
+                    event
+                        .details
+                        .as_ref()
+                        .is_some_and(|details| details.retention_reason == UNRESOLVED_RECEIVER)
+                }) {
+                    *reasons
+                        .entry("Unresolved receiver may expose this symbol")
+                        .or_default() += 1;
+                }
+            }
+        }
+        reasons
     }
 
     fn record_unreachable_methods(&mut self, findings: &[Diagnostic]) {
@@ -2004,6 +2042,7 @@ fn scan_selected(
             &categories,
             &analysis.uncertainties,
             retained_evidence.classifications(),
+            retained_evidence.uncertainty_reasons(),
         )
     });
     let (dead_code_below_threshold, scope_notes) = if has_signature_parameter {
