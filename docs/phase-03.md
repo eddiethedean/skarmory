@@ -229,6 +229,8 @@ definition-time calls, explicit exports, wildcard reads, and parse-failure
 assertions against Rust reports. The installed SDK replay includes the
 original package-name controls and preserves the distinction between positive
 package entry-point evidence and negative reachability evidence.
+For a complete source graph, the engine records when a package call has no
+reachable caller alongside any evidence that retains the declaration.
 
 Native discovery also agrees with both pinned backends for the empty
 directory, single Python source, nested exclusions, and Python-only frozen

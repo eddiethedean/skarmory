@@ -1,6 +1,67 @@
 use super::*;
 
 #[test]
+fn package_retention_preserves_the_resolved_caller_graph() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("application");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("__init__.py"), "").unwrap();
+    std::fs::write(root.join("worker.py"), "def leaf(): return 1\n").unwrap();
+    let launcher = "from .worker import leaf as callback\ndef launch(): return callback()\n";
+    let options = Options {
+        profile: Profile::SkylosPhase03,
+        grep_verify: Some(false),
+        ..Options::default()
+    };
+    let read = |options| serde_json::to_value(scan(&root, options).unwrap()).unwrap();
+    let events = |report: &Value| {
+        report["dead_code_evidence"]["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["qualified_name"] == "application.worker.leaf")
+            .and_then(|row| row["evidence"].as_array())
+            .into_iter()
+            .flatten()
+            .map(|event| event["kind"].as_str().unwrap().to_owned())
+            .collect::<BTreeSet<_>>()
+    };
+
+    std::fs::write(root.join("entry.py"), launcher).unwrap();
+    let dormant = read(&options);
+    assert_eq!(dormant["coverage"]["status"], "complete");
+    assert!(events(&dormant).contains("unrooted_package_call"));
+    assert!(events(&dormant).contains("package_call_reference"));
+    assert!(
+        dormant["unused_functions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["full_name"] != "application.worker.leaf")
+    );
+    let cache = fixture.path().join("facts");
+    let cached = Options {
+        cache_dir: Some(cache),
+        workers: 2,
+        ..options.clone()
+    };
+    assert_eq!(events(&dormant), events(&read(&cached)));
+    assert_eq!(events(&dormant), events(&read(&cached)));
+
+    std::fs::write(root.join("broken.py"), "def invalid(:\n").unwrap();
+    let incomplete = read(&cached);
+    assert_eq!(incomplete["coverage"]["status"], "incomplete");
+    assert!(!events(&incomplete).contains("unrooted_package_call"));
+    std::fs::remove_file(root.join("broken.py")).unwrap();
+
+    std::fs::write(root.join("entry.py"), format!("{launcher}launch()\n")).unwrap();
+    let called = read(&cached);
+    assert_eq!(called["coverage"]["status"], "complete");
+    assert!(events(&called).contains("direct_call"));
+    assert!(!events(&called).contains("unrooted_package_call"));
+}
+
+#[test]
 #[ignore = "invoked by the pinned source reachability adapter"]
 fn pinned_core_source_reachability() {
     let root = PathBuf::from(std::env::var_os("SKARMORY_CORE_FIXTURE").unwrap());

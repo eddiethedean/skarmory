@@ -160,7 +160,7 @@ def patch_sdk_analysis(patch, item, analyze):
         def analyze(self, *args, **kwargs):
             path, options = _candidate_inputs(method_signature, self, *args, **kwargs)
             report = analyze(path, **options)
-            if item.nodeid.startswith(SDK_PACKAGE_PREFIX) or item.nodeid == SDK_PACKAGE_ROOT:
+            if item.nodeid.startswith((SDK_PACKAGE_PREFIX, SDK_PACKAGE_ROOT)):
                 self._python_reachability_report = native_reachability(json.loads(report), path)
             elif item.nodeid.startswith(_PRAGMA_CASE):
                 # The helper enumerates definitions before returning the audited findings.

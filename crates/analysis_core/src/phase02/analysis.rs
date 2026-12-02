@@ -18020,7 +18020,29 @@ impl<'a> Graph<'a> {
                     kind,
                 });
         }
-        let mut unreachable_function_evidence = Vec::new();
+        // Retain the static graph result independently of package declaration
+        // retention. Only a complete resolved scope proves this absence.
+        let mut unreachable_function_evidence = package_call_declarations
+            .iter()
+            .copied()
+            .filter(|target| {
+                can_rule_out_references
+                    && !independently_retained.contains(target)
+                    && !coverage_declarations.contains(target)
+            })
+            .map(|target| {
+                let symbol = &self.symbols[target];
+                Evidence {
+                    file: self.files[self.scopes[symbol.scope].file].path.clone(),
+                    line: symbol.name.at.line,
+                    full_name: self.full_name(target),
+                    kind: "unrooted_package_call",
+                    certainty: "certain",
+                    documentation_sources: Vec::new(),
+                    suppression: None,
+                }
+            })
+            .collect::<Vec<_>>();
         let deprecated_modules: BTreeSet<_> = if self.phase03 && !partial_sources {
             (0..self.files.len())
                 .filter(|&file| self.leading_deprecation_warning(file).is_some())

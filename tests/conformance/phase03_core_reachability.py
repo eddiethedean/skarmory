@@ -13,7 +13,7 @@ SOURCE = "test/test_python_reachability.py"
 ENGINE_PROOF = "native-core-source-reachability"
 ENGINE_TEST = "phase02::tests::pinned_core_source_reachability"
 SDK_PACKAGE_PREFIX = f"{SOURCE}::test_analyzer_preserves_real_package_names["
-SDK_PACKAGE_ROOT = f"{SOURCE}::test_actual_analyzer_uses_nonstandard_package_root[True]"
+SDK_PACKAGE_ROOT = f"{SOURCE}::test_actual_analyzer_uses_nonstandard_package_root["
 
 _ENGINE_LINES = {
     "test_recursive_group_and_dead_call_chain": (72, 73),
@@ -118,7 +118,9 @@ def native_reachability(report, root):
         for item in row["evidence"]:
             if item["certainty"] != "certain":
                 continue
-            if complete and item["kind"] in {"no_static_references", "no_reachable_callers"}:
+            if complete and item["kind"] in {
+                "no_static_references", "no_reachable_callers", "unrooted_package_call",
+            }:
                 dead.add(identity[2])
             if item["kind"] == "direct_call":
                 live.add(identity[2])
