@@ -11,14 +11,15 @@ use std::path::{Path, PathBuf};
 use skarmory_python::Location;
 use skarmory_python::phase02::{
     ComprehensionForm, ComprehensionIterator, Definition, DefinitionKind, DjangoBackendListEdit,
-    Expression, ExpressionKind, Import, Name, Statement, StatementKind, TypeParameter,
-    is_private_name,
+    Expression, ExpressionKind, Import, Name, SequenceElement, Statement, StatementKind,
+    TypeParameter, is_private_name,
 };
 
 use super::config::{CONFIGURED_ENTRYPOINT, Entrypoint, EntrypointSuppression, FastapiRouterMode};
 use super::{
-    Analysis, AnalyzedFile, Category, DefinitionContext, Evidence, Finding, SOURCE_FACTORY_METHOD,
-    SOURCE_PROXY_METHOD, UNRESOLVED_RECEIVER, WEAK_HELPER_FUNCTION,
+    Analysis, AnalyzedFile, Category, DefinitionContext, Evidence, Finding,
+    OPAQUE_EXPORT_CANDIDATE, SOURCE_FACTORY_METHOD, SOURCE_PROXY_METHOD, UNRESOLVED_CALLBACK,
+    UNRESOLVED_RECEIVER, WEAK_HELPER_FUNCTION,
 };
 use super::{external_classes, package_entrypoints, runtime_evidence};
 use crate::Issue;
@@ -668,6 +669,8 @@ fn expression_may_raise_import_error(expression: &Expression) -> bool {
         ExpressionKind::NamedAssignment { value, .. } => expression_may_raise_import_error(value),
         ExpressionKind::Comprehension { .. }
         | ExpressionKind::SetLiteral(_)
+        | ExpressionKind::ExpandedSequence(_)
+        | ExpressionKind::OpaquePublicExportUpdate(_)
         | ExpressionKind::ExceptionMatcher(_) => true,
         ExpressionKind::Text(_)
         | ExpressionKind::Name(_)
@@ -1974,12 +1977,13 @@ impl<'a> Graph<'a> {
                         }
                         _ => None,
                     };
-                    let split = self.phase03
-                        && matches!(&value.kind, ExpressionKind::Call { function, .. }
-                            if matches!(&function.kind, ExpressionKind::Member(_, method) if method == "split"));
+                    let inferred_items = self.phase03
+                        && (matches!(value.kind, ExpressionKind::ExpandedSequence(_))
+                            || matches!(&value.kind, ExpressionKind::Call { function, .. }
+                            if matches!(&function.kind, ExpressionKind::Member(_, method) if method == "split")));
                     for (index, name) in names.iter().enumerate() {
                         // Every RHS element sees the namespace before any of the stores.
-                        let binding = if split {
+                        let binding = if inferred_items {
                             Binding::UnpackItem {
                                 value,
                                 arity: names.len(),
@@ -2272,6 +2276,7 @@ impl<'a> Graph<'a> {
             ExpressionKind::FormattedString(values)
             | ExpressionKind::Sequence { items: values, .. }
             | ExpressionKind::SetLiteral(values)
+            | ExpressionKind::OpaquePublicExportUpdate(values)
             | ExpressionKind::Dictionary(values)
             | ExpressionKind::Addition(values)
             | ExpressionKind::Divide(values)
@@ -2298,6 +2303,11 @@ impl<'a> Graph<'a> {
                 }
                 for element in elements {
                     recurse(self, element);
+                }
+            }
+            ExpressionKind::ExpandedSequence(items) => {
+                for item in items {
+                    recurse(self, &item.value);
                 }
             }
             ExpressionKind::Subscript { value, index }
@@ -4175,7 +4185,7 @@ impl<'a> Graph<'a> {
                 before,
             } => self.in_binding_scope(|graph| {
                 graph
-                    .literal_split_items(scope, value, before, depth + 1)
+                    .unpack_assignment_items(scope, value, before, depth + 1)
                     .filter(|items| items.len() == arity)
                     .and_then(|items| items.into_iter().nth(index))
                     .unwrap_or(Value::Unknown)
@@ -8291,6 +8301,9 @@ impl<'a> Graph<'a> {
             ExpressionKind::Sequence { items, .. } => {
                 Value::Sequence(items.iter().map(|expr| recurse(self, expr)).collect())
             }
+            ExpressionKind::ExpandedSequence(items) => self
+                .expanded_sequence(scope, before, items, recurse)
+                .map_or(Value::Unknown, Value::Sequence),
             ExpressionKind::LiteralTextSet(_) => Value::BuiltinIterable,
             ExpressionKind::SetLiteral(items) => {
                 if items
@@ -8484,6 +8497,7 @@ impl<'a> Graph<'a> {
             | ExpressionKind::RepeatedKeywordCall { .. }
             | ExpressionKind::ForwardingCall { .. }
             | ExpressionKind::TryOutcome
+            | ExpressionKind::OpaquePublicExportUpdate(_)
             | ExpressionKind::ExceptionMatcher(_) => Value::Unknown,
         }
     }
@@ -9120,6 +9134,88 @@ impl<'a> Graph<'a> {
                     is_builtin_exception(name)
                         && self.module_member_write("builtins", name, (scope, before)).is_none())
             ),
+        }
+    }
+
+    fn expanded_sequence<'expression>(
+        &mut self,
+        scope: ScopeId,
+        before: Location,
+        items: &'expression [SequenceElement],
+        mut evaluate: impl FnMut(&mut Self, &'expression Expression) -> Value,
+    ) -> Result<Vec<Value>, (Location, &'static str)> {
+        const MAX_ITEMS: usize = 256;
+        let mut result = Vec::new();
+        for item in items {
+            let value = evaluate(self, &item.value);
+            let Some(at) = item.spread_at else {
+                if result.len() == MAX_ITEMS {
+                    return Err((item.value.at, "expanded sequence exceeds the item limit"));
+                }
+                result.push(value);
+                continue;
+            };
+            let available = MAX_ITEMS - result.len();
+            match value {
+                Value::Sequence(values)
+                    if self.stable_sequence_operand(scope, &item.value, before, 0) =>
+                {
+                    if values.len() > available {
+                        return Err((at, "expanded sequence exceeds the item limit"));
+                    }
+                    result.extend(values);
+                }
+                Value::Text(text) if text.chars().take(available + 1).count() <= available => {
+                    result.extend(text.chars().map(|value| Value::Text(value.to_string())));
+                }
+                Value::Text(_) => {
+                    return Err((at, "expanded sequence exceeds the item limit"));
+                }
+                _ => return Err((at, "sequence expansion requires a bounded builtin iterable")),
+            }
+        }
+        Ok(result)
+    }
+
+    fn stable_sequence_operand(
+        &self,
+        scope: ScopeId,
+        expression: &Expression,
+        before: Location,
+        depth: usize,
+    ) -> bool {
+        if depth >= MAX_BINDING_CHAIN {
+            return false;
+        }
+        match &expression.kind {
+            ExpressionKind::Sequence { list, .. } => !list || depth == 0,
+            ExpressionKind::ExpandedSequence(_) => depth == 0,
+            ExpressionKind::Name(name)
+                if let LexicalBinding::Found(id) =
+                    self.lexical_binding(scope, name, before, true)
+                    && let Binding::Variable(Some(value), at) = self.symbols[id].binding
+                    && !self.binding_depends_on_branch(id, before) =>
+            {
+                self.stable_sequence_operand(self.symbols[id].scope, value, at, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    fn unpack_assignment_items(
+        &mut self,
+        scope: ScopeId,
+        value: &Expression,
+        before: Location,
+        depth: usize,
+    ) -> Option<Vec<Value>> {
+        if matches!(value.kind, ExpressionKind::ExpandedSequence(_)) {
+            match self.identity(scope, value, before, depth) {
+                Value::Sequence(values) => Some(values),
+                _ => None,
+            }
+        } else {
+            self.literal_split_items(scope, value, before, depth)
         }
     }
 
@@ -10229,6 +10325,14 @@ impl<'a> Graph<'a> {
                             && matches!(self.identity(scope, expr, before, 0), Value::CommandNamespace(_) | Value::ModuleNamespace(_)) => {}
                     Value::CommandNamespaceGet(_)
                         if !matches!(self.identity(scope, expr, before, 0), Value::Unknown) => {}
+                    Value::Provider(name) if self.phase03 && name == "builtins.vars"
+                        && let [receiver] = arguments.as_slice() && keywords.is_empty()
+                        && let Value::Module(module) = self.probe_identity(scope, receiver, before) =>
+                    {
+                        self.record_opaque_module_members(scope, module, before);
+                        self.scope_issue(scope, expr.at, "unresolved_call",
+                            "module namespace consumer is outside the bounded model");
+                    }
                     Value::Provider(name)
                         if name == "skarmory.local_namespace.get"
                             && matches!(arguments.len(), 1 | 2)
@@ -10892,6 +10996,13 @@ impl<'a> Graph<'a> {
                         }, 0) => {
                             self.edge(scope, target.target, "type_reference", "certain");
                     }
+                    Value::Provider(name) if self.phase03 && !self.resolve_dynamic_calls
+                        && name == "builtins.getattr"
+                        && self.record_dynamic_module_lookup(scope, before, arguments, keywords) =>
+                    {
+                        self.scope_issue(scope, expr.at, "unresolved_call",
+                            "dynamic module member is outside the bounded model");
+                    }
                     Value::Provider(name) if self.resolve_dynamic_calls && name == "builtins.getattr" => {
                         match self.verification_member(scope, arguments, keywords, before, 0) {
                             Some((Value::Callable(invocation), at)) => {
@@ -10914,12 +11025,13 @@ impl<'a> Graph<'a> {
                                 }
                             }
                             Some(_) => {}
-                            None => self.scope_issue(
-                                scope,
-                                expr.at,
-                                "unresolved_call",
-                                "dynamic member is outside the bounded verification model",
-                            ),
+                            None => {
+                                if self.phase03 {
+                                    self.record_dynamic_module_lookup(scope, before, arguments, keywords);
+                                }
+                                self.scope_issue(scope, expr.at, "unresolved_call",
+                                    "dynamic member is outside the bounded verification model");
+                            }
                         }
                     }
                     Value::Provider(name)
@@ -11421,6 +11533,29 @@ impl<'a> Graph<'a> {
                 for item in values {
                     self.walk(scope, item, before);
                 }
+            }
+            ExpressionKind::ExpandedSequence(items) => {
+                for item in items {
+                    self.walk(scope, &item.value, before);
+                }
+                if let Err((at, message)) =
+                    self.expanded_sequence(scope, before, items, |graph, value| {
+                        graph.probe_identity(scope, value, before)
+                    })
+                {
+                    self.scope_issue(scope, at, "unresolved_sequence_unpack", message);
+                }
+            }
+            ExpressionKind::OpaquePublicExportUpdate(values) => {
+                for value in values {
+                    self.walk(scope, value, before);
+                }
+                self.scope_issue(
+                    scope,
+                    expr.at,
+                    "unresolved_export_update",
+                    "in-place public export update requires a bounded list",
+                );
             }
             ExpressionKind::SuffixSlice(values) | ExpressionKind::PrefixSlice(values) => {
                 for value in values {
@@ -13276,7 +13411,7 @@ impl<'a> Graph<'a> {
                     let known_length = match &value.kind {
                         ExpressionKind::Sequence { items, .. } => Some(items.len()),
                         _ => self
-                            .literal_split_items(scope, value, at, 0)
+                            .unpack_assignment_items(scope, value, at, 0)
                             .map(|items| items.len()),
                     };
                     match known_length {
@@ -16357,6 +16492,7 @@ impl<'a> Graph<'a> {
     }
 
     fn record_opaque_receiver_arguments(&mut self, call: CallArguments<'_>) {
+        let mut modules = BTreeSet::new();
         let classes: BTreeSet<_> = call
             .positional
             .iter()
@@ -16364,10 +16500,17 @@ impl<'a> Graph<'a> {
             .filter_map(
                 |value| match self.probe_identity(call.scope, value, call.before) {
                     Value::Instance(class) => Some(class),
+                    Value::Module(module) => {
+                        modules.insert(module);
+                        None
+                    }
                     _ => None,
                 },
             )
             .collect();
+        for module in modules {
+            self.record_opaque_module_members(call.scope, module, call.before);
+        }
         for class in classes {
             let (lineage, _) = self.class_lineage(class);
             let methods: BTreeSet<_> = lineage
@@ -16391,6 +16534,43 @@ impl<'a> Graph<'a> {
                 self.edge(call.scope, method, UNRESOLVED_RECEIVER, "possible");
             }
         }
+    }
+
+    fn record_opaque_module_members(&mut self, scope: ScopeId, module: ScopeId, before: Location) {
+        let names: Vec<_> = self.scopes[module].names.keys().copied().collect();
+        for name in names {
+            if let Value::Callable(invocation) =
+                self.member(Value::Module(module), name, (scope, before), 0)
+                && !invocation.verified
+                && matches!(self.symbols[invocation.target].binding,
+                    Binding::Definition(definition, _) if definition.kind == DefinitionKind::Function
+                        || definition.kind == DefinitionKind::Coroutine)
+            {
+                self.edge(scope, invocation.target, UNRESOLVED_RECEIVER, "possible");
+            }
+        }
+    }
+
+    fn record_dynamic_module_lookup(
+        &mut self,
+        scope: ScopeId,
+        before: Location,
+        arguments: &[Expression],
+        keywords: &[(String, Expression)],
+    ) -> bool {
+        let ([receiver, selector, ..], []) = (arguments, keywords) else {
+            return false;
+        };
+        if arguments.len() > 3
+            || matches!(self.probe_identity(scope, selector, before), Value::Text(_))
+        {
+            return false;
+        }
+        let Value::Module(module) = self.probe_identity(scope, receiver, before) else {
+            return false;
+        };
+        self.record_opaque_module_members(scope, module, before);
+        true
     }
 
     fn bounded_object_super_init(
@@ -17073,10 +17253,10 @@ impl<'a> Graph<'a> {
                             },
                         );
                         if !matches!(value, Value::Unknown | Value::OpaqueNamespace) {
-                            exports.push(Export {
+                            package_surfaces.push(Export {
                                 scope: file,
                                 at: self.symbols[all].name.at,
-                                kind: "opaque_export_candidate",
+                                kind: OPAQUE_EXPORT_CANDIDATE,
                                 value,
                             });
                         }
@@ -17626,7 +17806,6 @@ impl<'a> Graph<'a> {
                         | closed_type_registry::INSPECTED_MEMBER
                         | closed_type_registry::DIRECTORY_MEMBER
                         | closed_type_registry::SUBCLASS_DECLARATION
-                        | source_provider_calls::OPAQUE_CALLBACK_ARGUMENT
                         | local_namespaces::GLOBAL_NAMESPACE_REFERENCE
                         | "subclass_discovery"
                         | "code_reference"
@@ -19347,6 +19526,7 @@ fn push_expression_children<'a>(expression: &'a Expression, expressions: &mut Ve
         }
         ExpressionKind::Sequence { items: values, .. }
         | ExpressionKind::SetLiteral(values)
+        | ExpressionKind::OpaquePublicExportUpdate(values)
         | ExpressionKind::Dictionary(values)
         | ExpressionKind::FormattedString(values)
         | ExpressionKind::Boolean { values, .. }
@@ -19384,6 +19564,9 @@ fn push_expression_children<'a>(expression: &'a Expression, expressions: &mut Ve
         ExpressionKind::Membership {
             element, container, ..
         } => expressions.extend([element.as_ref(), container.as_ref()]),
+        ExpressionKind::ExpandedSequence(items) => {
+            expressions.extend(items.iter().map(|item| &item.value));
+        }
         ExpressionKind::Name(_)
         | ExpressionKind::Text(_)
         | ExpressionKind::TryOutcome
@@ -19846,6 +20029,8 @@ fn is_deferred_possible_edge(kind: &str) -> bool {
             django_checks::CALLBACK
                 | SOURCE_PROXY_METHOD
                 | UNRESOLVED_RECEIVER
+                | UNRESOLVED_CALLBACK
+                | OPAQUE_EXPORT_CANDIDATE
                 | "print_formatting"
                 | source_registry::PUBLICATION
                 | source_registry::NAMESPACE_BINDING

@@ -14,6 +14,16 @@ ENGINE_PROOF = "native-core-source-reachability"
 ENGINE_TEST = "phase02::tests::pinned_core_source_reachability"
 SDK_PACKAGE_PREFIX = f"{SOURCE}::test_analyzer_preserves_real_package_names["
 SDK_PACKAGE_ROOT = f"{SOURCE}::test_actual_analyzer_uses_nonstandard_package_root["
+_MODULE_ESCAPE = "test_reflection_and_module_escape_are_uncertain_roots"
+_FACADE_ESCAPE = "test_escaping_facade_module_protects_reexported_functions"
+_MODULE_EXPRESSIONS = {"getattr(worker, requested)()", "vars(worker)", "external(worker)"}
+_DYNAMIC_EXPORTS = "test_dynamic_export_list_stays_conservative"
+_EXPORT_EXPRESSIONS = {
+    "__all__ = computed_names",
+    "__all__ = []; __all__.extend(names)",
+    "__all__: list[str] = names",
+    "__all__ = []; __all__ += names",
+}
 
 _ENGINE_LINES = {
     "test_recursive_group_and_dead_call_chain": (72, 73),
@@ -23,6 +33,9 @@ _ENGINE_LINES = {
     "test_incomplete_parse_never_proves_unreachable": (267, 268, 269),
     "test_static_export_list_does_not_protect_unrelated_private_group": (431,),
     "test_star_import_in_a_plain_module_keeps_only_what_it_uses": (474, 475),
+    _MODULE_ESCAPE: (193, 194),
+    _FACADE_ESCAPE: (405, 406),
+    _DYNAMIC_EXPORTS: (420, 421),
 }
 _CALLS = {
     "from worker import beta as alias-alias()": ("from worker import beta as alias", "alias()"),
@@ -54,6 +67,10 @@ def _test_arguments(key):
     name, parameters = node[:-1].split("[", 1)
     if name == "test_definition_time_and_callback_roots_are_positive":
         return name, (parameters.replace("\\n", "\n"),)
+    if name == _MODULE_ESCAPE and parameters in _MODULE_EXPRESSIONS:
+        return name, (parameters,)
+    if name == _DYNAMIC_EXPORTS and parameters in _EXPORT_EXPRESSIONS:
+        return name, (parameters,)
     prefix, _, live = parameters.rpartition("-")
     if live not in {"True", "False"}:
         raise ValueError(f"Unexpected pinned reachability parameter in {key}")
@@ -141,6 +158,7 @@ def replay_core_engine(key, source, fixture, argv, env, trace):
     output = fixture / "receipt.json"
     outcome = None
     hashes = {}
+    observations = {}
 
     def scan(definitions, files, root):
         nonlocal outcome
@@ -162,6 +180,41 @@ def replay_core_engine(key, source, fixture, argv, env, trace):
         if sorted(report["selected_paths"]) != sorted(paths):
             raise ValueError("Native core probe did not select the original fixture paths")
         port = native_reachability(report, root)
+        if test in {_MODULE_ESCAPE, _FACADE_ESCAPE}:
+            if port.complete or report["coverage"]["extracted_files"] != len(paths) or not any(
+                issue["path"] == "app.py" and issue["line"] == 2 and issue["kind"] == "unresolved_call"
+                for issue in port.incomplete_reasons
+            ):
+                raise ValueError("The opaque module escape lost its native call-site diagnostic")
+            retained = [
+                (row["qualified_name"], row["file"], row["line"])
+                for row in report["dead_code_evidence"]["symbols"]
+                if row.get("classification") == "uncertain" and any(
+                    event["kind"] == "uncertainty" and event["certainty"] == "possible"
+                    and event.get("details", {}).get("retention_reason") == "unresolved_receiver"
+                    for event in row["evidence"]
+                )
+            ]
+            if retained != [("worker.leaf", "worker.py", 1)]:
+                raise ValueError(f"Native module escape did not retain the actual callable: {retained}")
+            observations.update(retained=retained, coverage=report["coverage"])
+        elif test == _DYNAMIC_EXPORTS:
+            if port.complete or report["coverage"]["extracted_files"] != len(paths) or not any(
+                issue["path"] == "worker.py" and issue["line"] == 2 and issue["kind"] == "opaque_exports"
+                for issue in port.incomplete_reasons
+            ):
+                raise ValueError("The dynamic export lost its native coverage diagnostic")
+            retained = [
+                (row["qualified_name"], row["file"], row["line"])
+                for row in report["dead_code_evidence"]["symbols"]
+                if row.get("classification") == "uncertain" and any(
+                    event["kind"] == "opaque_export_candidate" and event["certainty"] == "possible"
+                    for event in row["evidence"]
+                )
+            ]
+            if retained != [("worker.leaf", "worker.py", 1)]:
+                raise ValueError(f"Native export uncertainty did not retain the actual callable: {retained}")
+            observations.update(retained=retained, coverage=report["coverage"])
         if port.complete and not set(definitions) <= {
             row["name"] for row in report["definitions"].values()
         }:
@@ -180,4 +233,4 @@ def replay_core_engine(key, source, fixture, argv, env, trace):
         sys.settrace(previous)
     if outcome is None:
         raise ValueError(f"Original reachability test did not call the native port: {failure}")
-    return outcome, hashes, {"assertion_error": failure}
+    return outcome, hashes, {**observations, "assertion_error": failure}

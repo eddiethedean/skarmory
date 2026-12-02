@@ -231,10 +231,12 @@ original package-name controls and preserves the distinction between positive
 package entry-point evidence and negative reachability evidence.
 For a complete source graph, the engine records when a package call has no
 reachable caller alongside any evidence that retains the declaration.
-When an opaque call receives a known Python instance, the report records
-possible method use as receiver uncertainty. A method with independent live
-evidence keeps its live classification. The opaque call still carries an
-incomplete-coverage diagnostic at its source location.
+Opaque callbacks and lookups on known modules or instances retain their
+finite callable targets with uncertainty evidence. An independently proven
+call still establishes liveness. The ledger records live and uncertain
+evidence counts separately. An unresolved call keeps its coverage diagnostic
+at the source location. An opaque `__all__` keeps possible exports and their
+possible callees without supplying a certain execution path.
 
 Native discovery also agrees with both pinned backends for the empty
 directory, single Python source, nested exclusions, and frozen package
@@ -272,10 +274,12 @@ inputs. The two reference backends agreed on the original mixed-language
 finding comparison and its Python projection. The frozen Linux reference
 build supplies the pinned Skylos Go engine to both reference backends.
 The local native replay selected all 1,065 Python sources and extracted
-203. The frontend lowers bounded set literals and resolves membership where
-it can prove builtin hashing and equality. It also models a single builtin
-exception handler around a bounded statement. Unsupported constructs
-in the other 862 sources still block candidate finding parity.
+220. The frontend lowers bounded set literals and models a single builtin
+exception handler around a bounded statement. List and tuple displays can
+expand fresh builtin sequences, stable tuples, and exact strings. When an
+operand or item count exceeds the model, the report locates the expansion.
+Unsupported constructs in the other 845 sources still block candidate
+finding parity.
 
 ### Unused Python dependencies
 

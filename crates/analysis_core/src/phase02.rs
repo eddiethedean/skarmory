@@ -38,6 +38,8 @@ pub mod workflow;
 const SOURCE_FACTORY_METHOD: &str = "source_factory_method";
 const SOURCE_PROXY_METHOD: &str = "source_proxy_method";
 const UNRESOLVED_RECEIVER: &str = "unresolved_receiver";
+const UNRESOLVED_CALLBACK: &str = "unresolved_callback";
+const OPAQUE_EXPORT_CANDIDATE: &str = "opaque_export_candidate";
 const LISTING_POLICY_VERSION: u8 = 1;
 const SIGNATURE_PARAMETER_CONFIDENCE: u8 = 50;
 
@@ -608,7 +610,16 @@ struct SymbolEvidence {
 
 #[derive(Debug, Serialize)]
 struct SymbolDecision {
-    reason_tags: [&'static str; 1],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason_tags: Option<[&'static str; 1]>,
+    #[serde(flatten)]
+    evidence: Option<SymbolEvidenceCounts>,
+}
+
+#[derive(Debug, Serialize)]
+struct SymbolEvidenceCounts {
+    live_evidence_count: usize,
+    uncertainty_count: usize,
 }
 
 #[derive(Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -651,13 +662,15 @@ impl RetainedEvidence {
                 kind: match event.kind {
                     "runtime_trace" => "trace_hit",
                     "runtime_coverage" | runtime_evidence::COVERAGE_DECLARATION => "coverage_hit",
-                    UNRESOLVED_RECEIVER => "uncertainty",
+                    UNRESOLVED_RECEIVER | UNRESOLVED_CALLBACK => "uncertainty",
                     other => other,
                 },
                 certainty: event.certainty,
-                details: (event.kind == UNRESOLVED_RECEIVER).then_some(RetentionDetails {
-                    retention_reason: UNRESOLVED_RECEIVER,
-                }),
+                details: matches!(event.kind, UNRESOLVED_RECEIVER | UNRESOLVED_CALLBACK).then_some(
+                    RetentionDetails {
+                        retention_reason: event.kind,
+                    },
+                ),
                 suppression: event.suppression,
             });
         }
@@ -712,33 +725,41 @@ impl RetainedEvidence {
                 .into_iter()
                 .map(|(key, evidence)| {
                     let (qualified_name, file, line) = key.clone();
-                    let decision = evidence.iter().find_map(|event| {
-                        let tag = match event.kind {
-                            NO_REACHABLE_CALLERS => NO_REACHABLE_CALLERS,
-                            NO_STATIC_REFERENCES => "no_refs",
-                            _ => return None,
-                        };
-                        Some(SymbolDecision { reason_tags: [tag] })
+                    let reason_tags = evidence.iter().find_map(|event| match event.kind {
+                        NO_REACHABLE_CALLERS => Some([NO_REACHABLE_CALLERS]),
+                        NO_STATIC_REFERENCES => Some(["no_refs"]),
+                        _ => None,
                     });
-                    let uncertain = evidence.iter().any(|event| {
-                        matches!(
-                            event.kind,
-                            "registry_publication" | SOURCE_PROXY_METHOD | "uncertainty"
-                        ) && event.certainty == "possible"
-                    });
-                    let classification = if evidence.iter().any(|event| {
-                        event.certainty == "certain"
-                            && (matches!(
+                    let uncertainty_count = evidence
+                        .iter()
+                        .filter(|event| {
+                            matches!(
                                 event.kind,
-                                "top_level_execution"
-                                    | "reachable_from_root"
-                                    | "package_entrypoint"
-                            ) || uncertain && matches!(event.kind, "direct_call" | "trace_hit"))
-                    }) {
+                                "registry_publication"
+                                    | SOURCE_PROXY_METHOD
+                                    | OPAQUE_EXPORT_CANDIDATE
+                                    | "uncertainty"
+                            ) && event.certainty == "possible"
+                        })
+                        .count();
+                    let live_evidence_count = evidence
+                        .iter()
+                        .filter(|event| {
+                            event.certainty == "certain"
+                                && (matches!(
+                                    event.kind,
+                                    "top_level_execution"
+                                        | "reachable_from_root"
+                                        | "package_entrypoint"
+                                ) || uncertainty_count != 0
+                                    && matches!(event.kind, "direct_call" | "trace_hit"))
+                        })
+                        .count();
+                    let classification = if live_evidence_count != 0 {
                         Some("alive")
-                    } else if uncertain {
+                    } else if uncertainty_count != 0 {
                         Some("uncertain")
-                    } else if decision.is_some() {
+                    } else if reason_tags.is_some() {
                         Some("likely_dead")
                     } else {
                         None
@@ -752,7 +773,17 @@ impl RetainedEvidence {
                             .remove(&key)
                             .map(|sources| sources.into_iter().collect()),
                         classification,
-                        decision,
+                        decision: (reason_tags.is_some()
+                            || live_evidence_count != 0
+                            || uncertainty_count != 0)
+                            .then_some(SymbolDecision {
+                                reason_tags,
+                                evidence: (live_evidence_count != 0 || uncertainty_count != 0)
+                                    .then_some(SymbolEvidenceCounts {
+                                        live_evidence_count,
+                                        uncertainty_count,
+                                    }),
+                            }),
                     }
                 })
                 .collect(),
@@ -776,15 +807,17 @@ impl RetainedEvidence {
                 .iter()
                 .filter(|symbol| symbol.classification == Some("uncertain"))
             {
-                if symbol.evidence.iter().any(|event| {
-                    event
-                        .details
-                        .as_ref()
-                        .is_some_and(|details| details.retention_reason == UNRESOLVED_RECEIVER)
-                }) {
-                    *reasons
-                        .entry("Unresolved receiver may expose this symbol")
-                        .or_default() += 1;
+                for reason in symbol
+                    .evidence
+                    .iter()
+                    .filter_map(|event| match event.details.as_ref()?.retention_reason {
+                        UNRESOLVED_RECEIVER => Some("Unresolved receiver may expose this symbol"),
+                        UNRESOLVED_CALLBACK => Some("Unresolved callback may invoke this symbol"),
+                        _ => None,
+                    })
+                    .collect::<BTreeSet<_>>()
+                {
+                    *reasons.entry(reason).or_default() += 1;
                 }
             }
         }
@@ -809,7 +842,8 @@ impl RetainedEvidence {
         let mut added = Vec::new();
         for (name, file, line) in methods {
             let decision = Some(SymbolDecision {
-                reason_tags: [NO_REACHABLE_CALLERS],
+                reason_tags: Some([NO_REACHABLE_CALLERS]),
+                evidence: None,
             });
             match symbols.binary_search_by(|symbol| {
                 (
@@ -819,7 +853,13 @@ impl RetainedEvidence {
                 )
                     .cmp(&(name, file, line))
             }) {
-                Ok(index) => symbols[index].decision = decision,
+                Ok(index) => {
+                    if let Some(existing) = &mut symbols[index].decision {
+                        existing.reason_tags = Some([NO_REACHABLE_CALLERS]);
+                    } else {
+                        symbols[index].decision = decision;
+                    }
+                }
                 Err(_) => added.push(SymbolEvidence {
                     qualified_name: name.into(),
                     file: file.into(),
@@ -1277,7 +1317,7 @@ fn scan_selected(
         FactCache::for_project(
             directory,
             if project_wildcards {
-                "phase03-module-v84/ruff-0.0.12/py313/utf8-universal"
+                "phase03-module-v85/ruff-0.0.12/py313/utf8-universal"
             } else {
                 "phase02-module-v39/ruff-0.0.12/py311/utf8-universal"
             },

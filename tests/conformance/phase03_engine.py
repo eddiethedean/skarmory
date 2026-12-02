@@ -19,6 +19,10 @@ from phase03_confidence import (
     ASSERTIONS as CONFIDENCE_ASSERTIONS, CASE as CONFIDENCE_CASE, PROOF as CONFIDENCE_PROOF,
     SOURCE as CONFIDENCE_SOURCE, TEST as CONFIDENCE_TEST, replay_confidence_threshold,
 )
+from phase03_uncertainty import (
+    CASES as UNCERTAINTY_CASES, PROOF as UNCERTAINTY_PROOF, SOURCE as UNCERTAINTY_SOURCE,
+    TEST as UNCERTAINTY_TEST, replay_uncertainty,
+)
 from phase03_source_admission import (
     CASES as SOURCE_ADMISSION_CASES, SOURCE as SOURCE_ADMISSION_SOURCE, replay_source_admission,
 )
@@ -337,7 +341,7 @@ TRACED_ENGINE_CASES = {
     BUDGET_CASE, CLICK_CASE, ENTRYPOINT_CASE, WILDCARD_INDEX_CASE, *WILDCARD_FACTORY_CASES,
     *REGISTRY_CASES, *TYPE_ENGINE_CASES, *DISPATCH_ENGINE_CASES, *MODULE_LOADER_CASES,
     *TYPE_PARAMETER_CASES, *CORE_DISCOVERY_CASES, *MODULE_GRAPH_CASES, *SOURCE_ADMISSION_CASES,
-    CONFIDENCE_CASE, BOM_CASE,
+    CONFIDENCE_CASE, BOM_CASE, *UNCERTAINTY_CASES,
 }
 ENGINE_CASES = {CASE, IMPORT_ROOT_CASE, *TRACED_ENGINE_CASES, *EXCEPTION_CONTROLS}
 ROOT = Path(__file__).resolve().parents[2]
@@ -1421,6 +1425,10 @@ def engine_case(args, key, case, env, trace=None):
         source_file, assertions, prerequisites, test = (
             CONFIDENCE_SOURCE, CONFIDENCE_ASSERTIONS, [CONFIDENCE_PROOF], CONFIDENCE_TEST,
         )
+    elif key in UNCERTAINTY_CASES:
+        source_file, assertions, prerequisites, test = (
+            UNCERTAINTY_SOURCE, UNCERTAINTY_CASES[key], [UNCERTAINTY_PROOF], UNCERTAINTY_TEST,
+        )
     elif (core_assertions := core_reachability_assertions(key)) is not None:
         source_file, assertions, prerequisites, test = (
             CORE_REACHABILITY_SOURCE, core_assertions, [CORE_REACHABILITY_PROOF], CORE_REACHABILITY_TEST,
@@ -1526,6 +1534,8 @@ def engine_case(args, key, case, env, trace=None):
             outcome, fixtures, details = replay_source_admission(key, source, fixture, argv, env, trace)
         elif key == CONFIDENCE_CASE:
             outcome, fixtures, details = replay_confidence_threshold(source, fixture, argv, env, trace)
+        elif key in UNCERTAINTY_CASES:
+            outcome, fixtures, details = replay_uncertainty(key, source, fixture, argv, env, trace)
         elif core_reachability_assertions(key) is not None:
             outcome, fixtures, details = replay_core_engine(key, source, fixture, argv, env, trace)
         elif key in INCLUDE_CASES:

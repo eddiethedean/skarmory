@@ -2540,6 +2540,7 @@ pub(super) fn expression_mentions_name(expression: &Expression, wanted: &str) ->
         ExpressionKind::FormattedString(values)
         | ExpressionKind::Sequence { items: values, .. }
         | ExpressionKind::SetLiteral(values)
+        | ExpressionKind::OpaquePublicExportUpdate(values)
         | ExpressionKind::Dictionary(values)
         | ExpressionKind::Boolean { values, .. }
         | ExpressionKind::Addition(values)
@@ -2558,6 +2559,9 @@ pub(super) fn expression_mentions_name(expression: &Expression, wanted: &str) ->
         | ExpressionKind::DeferredLambda(value)
         | ExpressionKind::Not(value)
         | ExpressionKind::Await(value) => expression_mentions_name(value, wanted),
+        ExpressionKind::ExpandedSequence(items) => items
+            .iter()
+            .any(|item| expression_mentions_name(&item.value, wanted)),
         ExpressionKind::Comprehension {
             iterators,
             elements,

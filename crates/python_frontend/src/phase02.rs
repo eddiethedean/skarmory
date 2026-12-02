@@ -810,6 +810,12 @@ pub struct Expression {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct SequenceElement {
+    pub value: Expression,
+    pub spread_at: Option<Location>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub enum ExpressionKind {
     Name(String),
     NamedAssignment {
@@ -913,6 +919,8 @@ pub enum ExpressionKind {
     RegistryDeferredLambda,
     LiteralTextSet(Vec<String>),
     SetLiteral(Vec<Expression>),
+    ExpandedSequence(Vec<SequenceElement>),
+    OpaquePublicExportUpdate(Vec<Expression>),
     TryOutcome,
     ExceptionMatcher(Box<Expression>),
 }
@@ -1933,6 +1941,37 @@ impl Lowering<'_> {
             .collect()
     }
 
+    fn sequence(
+        &self,
+        items: &[Expr],
+        list: bool,
+        depth: usize,
+    ) -> Result<ExpressionKind, FrontendError> {
+        if self.4 && items.iter().any(|item| matches!(item, Expr::Starred(_))) {
+            let items = items
+                .iter()
+                .map(|item| {
+                    let (value, spread_at) = match item {
+                        Expr::Starred(starred) => {
+                            (starred.value.as_ref(), Some(self.0.locate(starred.start())))
+                        }
+                        _ => (item, None),
+                    };
+                    Ok(SequenceElement {
+                        value: self.expression(value, depth)?,
+                        spread_at,
+                    })
+                })
+                .collect::<Result<_, FrontendError>>()?;
+            Ok(ExpressionKind::ExpandedSequence(items))
+        } else {
+            Ok(ExpressionKind::Sequence {
+                items: self.expressions(items, depth)?,
+                list,
+            })
+        }
+    }
+
     fn definition_decorators(
         &self,
         decorators: &[ruff_python_ast::Decorator],
@@ -2802,6 +2841,25 @@ impl Lowering<'_> {
                     StatementKind::EditDjangoBackendList {
                         receiver: expression(&node.target)?,
                         edit,
+                    }
+                }
+                Stmt::AugAssign(node)
+                    if self.4
+                        && depth == 0
+                        && self.1 == SyntaxScope::Module
+                        && node.op == Operator::Add
+                        && matches!(node.target.as_ref(), Expr::Name(name) if name.id.as_str() == "__all__") =>
+                {
+                    StatementKind::Assign {
+                        names: vec![self.target(&node.target)?],
+                        value: Some(Expression {
+                            at: self.0.locate(node.start()),
+                            kind: ExpressionKind::OpaquePublicExportUpdate(vec![
+                                expression(&node.target)?,
+                                expression(&node.value)?,
+                            ]),
+                        }),
+                        annotation: None,
                     }
                 }
                 Stmt::AugAssign(node)
@@ -3696,8 +3754,8 @@ impl Lowering<'_> {
                 _ => None,
             }),
             Expr::BytesLiteral(_) | Expr::EllipsisLiteral(_) => ExpressionKind::Scalar(None),
-            Expr::Tuple(node) => ExpressionKind::Sequence { items: self.expressions(&node.elts, next)?, list: false },
-            Expr::List(node) => ExpressionKind::Sequence { items: self.expressions(&node.elts, next)?, list: true },
+            Expr::Tuple(node) => self.sequence(&node.elts, false, next)?,
+            Expr::List(node) => self.sequence(&node.elts, true, next)?,
             Expr::Set(node) if self.4 && node.elts.len() <= 256
                 && node.elts.iter().all(|item| matches!(item, Expr::StringLiteral(_))) => {
                 ExpressionKind::LiteralTextSet(node.elts.iter().map(|item| {

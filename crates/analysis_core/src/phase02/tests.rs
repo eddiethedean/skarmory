@@ -1,6 +1,104 @@
 use super::*;
 
 #[test]
+#[ignore = "invoked by the pinned uncertainty ledger adapter"]
+fn pinned_uncertainty_ledger() {
+    #[derive(serde::Deserialize)]
+    struct DefinitionInput {
+        name: String,
+        file: String,
+        line: usize,
+        heuristic_refs: BTreeMap<String, f64>,
+    }
+    let input = std::env::var_os("SKARMORY_UNCERTAINTY_INPUT").unwrap();
+    let output = std::env::var_os("SKARMORY_UNCERTAINTY_OUTPUT").unwrap();
+    let input: DefinitionInput = serde_json::from_slice(&std::fs::read(input).unwrap()).unwrap();
+    let evidence = input
+        .heuristic_refs
+        .iter()
+        .map(|(marker, weight)| {
+            assert_eq!(*weight, 1.0);
+            let (kind, certainty) = match marker.as_str() {
+                UNRESOLVED_RECEIVER => (UNRESOLVED_RECEIVER, "possible"),
+                UNRESOLVED_CALLBACK => (UNRESOLVED_CALLBACK, "possible"),
+                "reachable_from_root" => ("reachable_from_root", "certain"),
+                _ => unreachable!("not a native proof in the pinned uncertainty cases"),
+            };
+            Evidence {
+                file: input.file.clone(),
+                line: input.line,
+                full_name: input.name.clone(),
+                kind,
+                certainty,
+                documentation_sources: Vec::new(),
+                suppression: None,
+            }
+        })
+        .collect();
+    let findings = Categories::default();
+    let ledger =
+        RetainedEvidence::for_profile(Profile::SkylosPhase03, evidence, &[], &findings, 60);
+    let summary = workflow::EvidenceSummary::new(
+        1,
+        0,
+        &findings,
+        &[],
+        ledger.classifications(),
+        ledger.uncertainty_reasons(),
+    );
+    std::fs::write(
+        output,
+        serde_json::to_vec(&json!({"ledger":ledger,"summary":summary})).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn opaque_callback_retains_its_possible_descendants_without_proving_execution() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("app.py");
+    let definitions = concat!(
+        "from external_registry import subscribe\n",
+        "def leaf(): return 1\n",
+        "def callback(): return leaf()\n",
+    );
+    let options = Options {
+        profile: Profile::SkylosPhase03,
+        grep_verify: Some(false),
+        ..Options::default()
+    };
+    let report = |suffix| {
+        std::fs::write(&input, format!("{definitions}{suffix}")).unwrap();
+        serde_json::to_value(scan(temp.path(), &options).unwrap()).unwrap()
+    };
+    let possible = report("subscribe(callback)\n");
+    let row = |report: &Value, name| {
+        report["dead_code_evidence"]["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["qualified_name"] == name)
+            .unwrap()
+            .clone()
+    };
+    let callback = row(&possible, "app.callback");
+    assert_eq!(callback["classification"], "uncertain");
+    assert_eq!(callback["decision"]["live_evidence_count"], 0);
+    assert_eq!(callback["decision"]["uncertainty_count"], 1);
+    assert!(
+        row(&possible, "app.leaf")["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["kind"] == "direct_call" && event["certainty"] == "possible")
+    );
+    let confirmed = row(&report("subscribe(callback)\ncallback()\n"), "app.callback");
+    assert_eq!(confirmed["classification"], "alive");
+    assert_eq!(confirmed["decision"]["live_evidence_count"], 1);
+    assert_eq!(confirmed["decision"]["uncertainty_count"], 1);
+}
+
+#[test]
 #[ignore = "invoked by the pinned confidence threshold adapter"]
 fn pinned_confidence_threshold() {
     #[derive(serde::Deserialize)]
@@ -48,6 +146,62 @@ fn pinned_source_exclusion_matcher() {
         serde_json::to_vec(&json!({"reason": rejection})).unwrap(),
     )
     .unwrap();
+}
+
+#[test]
+fn starred_sequence_preserves_target_order_and_requires_a_bounded_iterable() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("app.py");
+    let code = concat!(
+        "def dormant(): return 0\n",
+        "def used(): return 1\n",
+        "callbacks = (used, dormant)\n",
+        "first, second = [*callbacks]\n",
+        "first()\n",
+    );
+    std::fs::write(&path, code).unwrap();
+    let options = Options {
+        profile: Profile::SkylosPhase03,
+        grep_verify: Some(false),
+        ..Options::default()
+    };
+    let report =
+        |options: &Options| serde_json::to_value(scan(temp.path(), options).unwrap()).unwrap();
+    let known = report(&options);
+    assert_eq!(
+        known["coverage"]["status"], "complete",
+        "{}",
+        known["coverage"]
+    );
+    let unused = known["unused_functions"].as_array().unwrap();
+    assert!(unused.iter().any(|item| item["name"] == "dormant"));
+    assert!(!unused.iter().any(|item| item["name"] == "used"));
+
+    let cache = tempfile::tempdir().unwrap();
+    for workers in [1, 4] {
+        let mut replay = report(&Options {
+            cache_dir: Some(cache.path().to_owned()),
+            workers,
+            ..options.clone()
+        });
+        replay.as_object_mut().unwrap().remove("cache");
+        assert_eq!(replay, known);
+    }
+
+    std::fs::write(&path, code.replace("(used, dormant)", "[used, dormant]")).unwrap();
+    let opaque = report(&options);
+    assert_eq!(opaque["coverage"]["status"], "incomplete");
+    assert!(
+        opaque["coverage"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| {
+                issue["kind"] == "unresolved_sequence_unpack"
+                    && issue["line"] == 4
+                    && issue["column"] == 18
+            })
+    );
 }
 
 #[test]

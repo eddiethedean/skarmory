@@ -2,8 +2,6 @@
 
 use super::*;
 
-pub(super) const OPAQUE_CALLBACK_ARGUMENT: &str = "opaque_callback_argument";
-
 pub(super) const LITERAL_TEXT_CALL: &str = "source_provider_literal_text_call";
 pub(super) const SHUTDOWN_REGISTRATION: &str = "atexit_provider_registration";
 const SHUTDOWN_DISPATCH: &str = "atexit_provider_call";
@@ -615,12 +613,7 @@ impl<'a> Graph<'a> {
                 && matches!(self.symbols[actual.target].binding,
                     Binding::Definition(definition, _) if definition.kind == DefinitionKind::Function)
             {
-                self.edge(
-                    call.scope,
-                    actual.target,
-                    OPAQUE_CALLBACK_ARGUMENT,
-                    "possible",
-                );
+                self.edge(call.scope, actual.target, UNRESOLVED_CALLBACK, "possible");
             }
         }
     }
