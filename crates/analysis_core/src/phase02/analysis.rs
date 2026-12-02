@@ -18,8 +18,8 @@ use skarmory_python::phase02::{
 use super::config::{CONFIGURED_ENTRYPOINT, Entrypoint, EntrypointSuppression, FastapiRouterMode};
 use super::{
     Analysis, AnalyzedFile, Category, DefinitionContext, Evidence, Finding,
-    OPAQUE_EXPORT_CANDIDATE, SOURCE_FACTORY_METHOD, SOURCE_PROXY_METHOD, UNRESOLVED_CALLBACK,
-    UNRESOLVED_RECEIVER, WEAK_HELPER_FUNCTION,
+    OPAQUE_CALLBACK_ARGUMENT, OPAQUE_EXPORT_CANDIDATE, SOURCE_FACTORY_METHOD, SOURCE_PROXY_METHOD,
+    UNRESOLVED_CALLBACK, UNRESOLVED_RECEIVER, WEAK_HELPER_FUNCTION,
 };
 use super::{external_classes, package_entrypoints, runtime_evidence};
 use crate::Issue;
@@ -16508,12 +16508,17 @@ impl<'a> Graph<'a> {
                         && matches!(self.symbols[invocation.target].binding,
                         Binding::Definition(definition, _) if definition.kind == DefinitionKind::Function) =>
                 {
-                    self.edge(
-                        call.scope,
-                        invocation.target,
-                        UNRESOLVED_CALLBACK,
-                        "possible",
-                    );
+                    let declaration_scope = self.symbols[invocation.target].scope;
+                    let kind = if self.scopes[declaration_scope]
+                        .owner
+                        .is_some_and(|owner| self.is_class(owner))
+                    {
+                        // An opaque registrar preserves the method value without a call proof.
+                        OPAQUE_CALLBACK_ARGUMENT
+                    } else {
+                        UNRESOLVED_CALLBACK
+                    };
+                    self.edge(call.scope, invocation.target, kind, "possible");
                 }
                 _ => {}
             }
@@ -17816,6 +17821,7 @@ impl<'a> Graph<'a> {
                         | closed_type_registry::INSPECTED_MEMBER
                         | closed_type_registry::DIRECTORY_MEMBER
                         | closed_type_registry::SUBCLASS_DECLARATION
+                        | OPAQUE_CALLBACK_ARGUMENT
                         | local_namespaces::GLOBAL_NAMESPACE_REFERENCE
                         | "subclass_discovery"
                         | "code_reference"

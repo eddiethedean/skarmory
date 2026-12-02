@@ -99,6 +99,51 @@ fn opaque_callback_retains_its_possible_descendants_without_proving_execution() 
 }
 
 #[test]
+fn opaque_method_argument_retains_the_declaration_until_a_call_resolves() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("app.py");
+    let definitions = concat!(
+        "from external_registry import subscribe\n",
+        "def leaf(path): return path\n",
+        "class Client:\n",
+        "    @staticmethod\n",
+        "    def download(path): return leaf(path)\n",
+        "subscribe(Client.download)\n",
+    );
+    let options = Options {
+        profile: Profile::SkylosPhase03,
+        grep_verify: Some(false),
+        ..Options::default()
+    };
+    let report = |suffix| {
+        std::fs::write(&input, format!("{definitions}{suffix}")).unwrap();
+        serde_json::to_value(scan(temp.path(), &options).unwrap()).unwrap()
+    };
+    let evidence = |report: &Value, name| {
+        report["dead_code_evidence"]["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["qualified_name"] == name)
+            .and_then(|row| row["evidence"].as_array())
+            .into_iter()
+            .flatten()
+            .map(|event| (event["kind"].clone(), event["certainty"].clone()))
+            .collect::<Vec<_>>()
+    };
+    let registered = report("");
+    assert_eq!(registered["coverage"]["status"], "incomplete");
+    assert_eq!(
+        evidence(&registered, "app.Client.download"),
+        [(json!(OPAQUE_CALLBACK_ARGUMENT), json!("possible"))]
+    );
+    assert!(evidence(&registered, "app.leaf").is_empty());
+
+    let called = report("Client.download('index')\n");
+    assert!(evidence(&called, "app.leaf").contains(&(json!("direct_call"), json!("certain"))));
+}
+
+#[test]
 #[ignore = "invoked by the pinned confidence threshold adapter"]
 fn pinned_confidence_threshold() {
     #[derive(serde::Deserialize)]

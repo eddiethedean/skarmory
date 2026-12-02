@@ -39,6 +39,7 @@ const SOURCE_FACTORY_METHOD: &str = "source_factory_method";
 const SOURCE_PROXY_METHOD: &str = "source_proxy_method";
 const UNRESOLVED_RECEIVER: &str = "unresolved_receiver";
 const UNRESOLVED_CALLBACK: &str = "unresolved_callback";
+const OPAQUE_CALLBACK_ARGUMENT: &str = "opaque_callback_argument";
 const OPAQUE_EXPORT_CANDIDATE: &str = "opaque_export_candidate";
 const LISTING_POLICY_VERSION: u8 = 1;
 const SIGNATURE_PARAMETER_CONFIDENCE: u8 = 50;
