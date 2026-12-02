@@ -1,6 +1,148 @@
 use super::*;
 use skarmory_python::phase02::{PythonVersion, extract_phase03_for_version};
 
+fn source(module: &str, text: &str) -> AnalyzedFile {
+    AnalyzedFile {
+        path: format!("{module}.py"),
+        module: module.into(),
+        is_package: false,
+        fastapi_router_mode: FastapiRouterMode::Auto,
+        facts: extract_phase03_for_version(text, PythonVersion::PY313).unwrap(),
+    }
+}
+
+#[test]
+fn forcing_an_alias_calls_its_factory_only_from_the_consumer() {
+    let declaring = "def build():\n    return int\n\ntype Alias = build()\n";
+    for (consumer, called) in [
+        ("from sample import Alias\nprint(Alias.__value__)\n", true),
+        (
+            "from sample import Alias\ndef dormant():\n    print(Alias.__value__)\n",
+            false,
+        ),
+    ] {
+        let analysis = analyze_phase03(
+            &[source("sample", declaring), source("consuming", consumer)],
+            &[],
+        );
+        assert!(analysis.issues.is_empty(), "{:?}", analysis.issues);
+        assert_eq!(
+            analysis
+                .evidence
+                .iter()
+                .any(|item| item.full_name == "sample.build" && item.kind == "direct_call"),
+            called,
+        );
+        assert_eq!(
+            analysis
+                .findings
+                .iter()
+                .any(|item| item.full_name == "sample.build"),
+            !called,
+        );
+    }
+}
+
+#[test]
+fn unresolved_alias_evaluation_reports_coverage_at_the_runtime_read() {
+    let analysis = analyze_phase03(
+        &[
+            source(
+                "sample",
+                "from external import dynamic\ntype Alias = dynamic()\n",
+            ),
+            source(
+                "consuming",
+                "from sample import Alias\nprint(Alias.__value__)\n",
+            ),
+        ],
+        &[],
+    );
+    assert!(
+        analysis.issues.iter().any(|issue| {
+            issue.kind == "unresolved_type_metadata" && issue.path == "consuming.py"
+        }),
+        "{:?}",
+        analysis.issues
+    );
+}
+
+#[test]
+fn a_cross_module_bound_read_sees_the_completed_declaration_module() {
+    let analysis = analyze_phase03(
+        &[
+            source(
+                "sample",
+                "from pathlib import Path as Bound\nclass C[T: Bound]:\n    pass\nfrom datetime import date as Bound\n",
+            ),
+            source(
+                "consuming",
+                "from sample import C\nprint(C.__type_params__[0].__bound__)\n",
+            ),
+        ],
+        &[],
+    );
+    assert!(analysis.issues.is_empty(), "{:?}", analysis.issues);
+    assert!(analysis.read_imports.contains("datetime.date"));
+    assert!(!analysis.read_imports.contains("pathlib.Path"));
+}
+
+#[test]
+fn passive_local_generic_subscriptions_resolve_their_base() {
+    let analysis = analyze_phase03(
+        &[source(
+            "sample",
+            "class Base[T]:\n    pass\n\nclass Child[T](Base[T]):\n    pass\n",
+        )],
+        &[],
+    );
+    assert!(analysis.issues.is_empty(), "{:?}", analysis.issues);
+    assert!(
+        analysis
+            .evidence
+            .iter()
+            .any(|item| item.full_name == "sample.Base" && item.kind == "base_class")
+    );
+}
+
+#[test]
+fn a_custom_generic_subscription_still_requires_a_hook_model() {
+    let analysis = analyze_phase03(
+        &[source(
+            "sample",
+            "class Base[T]:\n    def __class_getitem__(cls, key):\n        return cls\n\nclass Child[T](Base[T]):\n    pass\n",
+        )],
+        &[],
+    );
+    assert!(
+        analysis
+            .issues
+            .iter()
+            .any(|issue| issue.kind == "unresolved_subscript")
+    );
+    assert!(
+        !analysis
+            .evidence
+            .iter()
+            .any(|item| { item.full_name == "sample.Base" && item.kind == "base_class" })
+    );
+}
+
+#[test]
+fn invalid_annotation_scope_syntax_is_rejected_during_extraction() {
+    for text in [
+        "class C[T = int, U]:\n    pass\n",
+        "def f[T = int, U]():\n    pass\n",
+        "type Alias[T = int, U] = tuple[T, U]\n",
+        "type Alias = (x := int)\n",
+        "class C[T: (x := int)]:\n    pass\n",
+        "type Alias = (lambda x=(y := int): x)\n",
+    ] {
+        let error = extract_phase03_for_version(text, PythonVersion::PY313).unwrap_err();
+        assert_eq!(error.kind, "parse_error", "{text}: {error:?}");
+    }
+}
+
 #[test]
 fn quoted_bounds_and_defaults_use_the_declaring_type_scope() {
     let source = "from model import Boundary, Fallback, T\n\

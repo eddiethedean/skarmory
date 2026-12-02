@@ -137,6 +137,7 @@ enum Value {
     TypingTypeVariable,
     NativeTypeParameter(SymbolId),
     NativeTypeParameters(SymbolId),
+    NativeTypeAlias(SymbolId),
     TypingGenericAlias,
     WarningPrintReplacement,
     WarningsContext,
@@ -556,7 +557,7 @@ enum Binding<'a> {
     },
     Parameter,
     TypeParameter(&'a TypeParameter, SymbolId),
-    TypeAlias,
+    TypeAlias(&'a Expression),
     Deleted,
 }
 
@@ -1801,9 +1802,9 @@ impl<'a> Graph<'a> {
                 StatementKind::TypeAlias {
                     name,
                     type_parameters,
-                    ..
+                    value,
                 } => {
-                    let id = self.bind(scope, name, Binding::TypeAlias);
+                    let id = self.bind(scope, name, Binding::TypeAlias(value));
                     self.index_type_parameters(id, scope, type_parameters);
                 }
                 StatementKind::Import(import) => {
@@ -2894,7 +2895,9 @@ impl<'a> Graph<'a> {
             Binding::Definition(def, _) if def.kind == DefinitionKind::Class => "class",
             Binding::Definition(..) => "function",
             Binding::Import(_) => "import",
-            Binding::Variable(..) | Binding::UnpackItem { .. } | Binding::TypeAlias => "variable",
+            Binding::Variable(..) | Binding::UnpackItem { .. } | Binding::TypeAlias(_) => {
+                "variable"
+            }
             Binding::Parameter => "parameter",
             Binding::TypeParameter(..) => "type_parameter",
         };
@@ -4028,7 +4031,7 @@ impl<'a> Graph<'a> {
                     .unwrap_or(Value::Unknown)
             }),
             Binding::Variable(None, _) => Value::Unknown,
-            Binding::TypeAlias => Value::Scalar,
+            Binding::TypeAlias(_) => Value::NativeTypeAlias(id),
             Binding::TypeParameter(..) => Value::NativeTypeParameter(id),
             Binding::Deleted => Value::DeletedModuleBinding,
             Binding::Parameter => {
@@ -5314,7 +5317,13 @@ impl<'a> Graph<'a> {
             Value::NativeTypeParameter(id)
                 if matches!(name, "__bound__" | "__constraints__" | "__default__") =>
             {
-                self.native_type_metadata(id, name, access)
+                self.native_type_metadata(id, name, access, false)
+            }
+            Value::NativeTypeAlias(id) if name == "__value__" => {
+                self.native_type_alias_value(id, access, false)
+            }
+            Value::NativeTypeAlias(id) if name == "__type_params__" => {
+                Value::NativeTypeParameters(id)
             }
             Value::Module(file) if name == "__dict__" && self.is_wildcard_module(file) => {
                 Value::ModuleNamespace(file)
@@ -6334,9 +6343,9 @@ impl<'a> Graph<'a> {
             && self
                 .annotation_scope
                 .is_some_and(|(header, _)| header == scope)
-            && let Some(provider) = self.native_generic_builtin(scope, value, index, before)
+            && let Some(base) = self.native_generic_base(scope, value, index, before)
         {
-            return Value::Provider(provider);
+            return base;
         }
         if self.phase03
             && matches!(&base.kind, ExpressionKind::Name(name) if name == "type"
@@ -11002,7 +11011,11 @@ impl<'a> Graph<'a> {
                     self.walk(scope, receiver, before);
                 }
                 let base = self.identity(scope, receiver, before, 1);
-                let value = if let Value::Module(file) = base
+                let value = if let Some(value) =
+                    self.execute_native_type_member(&base, name, (scope, before))
+                {
+                    value
+                } else if let Value::Module(file) = base
                     && self
                         .module_member_write(&self.files[file].module, name, (scope, before))
                         .is_none()
@@ -11012,7 +11025,8 @@ impl<'a> Graph<'a> {
                         END,
                         (scope, before),
                         ModuleMemberAccess::Attribute,
-                    ) {
+                    )
+                {
                     self.read.insert(hook);
                     self.execute_lazy_branch(scope, &branch)
                 } else {
@@ -11151,7 +11165,7 @@ impl<'a> Graph<'a> {
                         .annotation_scope
                         .is_some_and(|(header, _)| header == scope)
                         && self
-                            .native_generic_builtin(scope, value, index, before)
+                            .native_generic_base(scope, value, index, before)
                             .is_some()
                 {
                     return;
@@ -12717,11 +12731,7 @@ impl<'a> Graph<'a> {
                         return true;
                     }
                     self.with_annotation_scope(scope, target, |graph| {
-                        graph.read_type_parameter_annotations(
-                            scope,
-                            at,
-                            &definition.type_parameters,
-                        );
+                        graph.read_type_parameter_annotations(scope, &definition.type_parameters);
                         for (index, annotation) in definition.annotations.iter().enumerate() {
                             graph.annotation(scope, annotation, at, true);
                             if graph.phase03
@@ -12830,8 +12840,8 @@ impl<'a> Graph<'a> {
                 } => {
                     let target = self.by_location[&(scope, name.at.line, name.at.column)];
                     self.with_annotation_scope(scope, target, |graph| {
-                        graph.read_type_parameter_annotations(scope, at, type_parameters);
-                        graph.annotation(scope, value, at, false);
+                        graph.read_type_parameter_annotations(scope, type_parameters);
+                        graph.annotation(scope, value, END, false);
                     });
                 }
                 StatementKind::Assign {
@@ -17980,7 +17990,7 @@ impl<'a> Graph<'a> {
                 {
                     (Category::Import, "SKY-U002", 100, "binding_is_unread")
                 }
-                Binding::Variable(_, _) | Binding::UnpackItem { .. } | Binding::TypeAlias
+                Binding::Variable(_, _) | Binding::UnpackItem { .. } | Binding::TypeAlias(_)
                     if !self.read.contains(&id)
                         && !self.declaration_contracts.contains_key(&id)
                         && !(self.framework_fields.contains(&id)

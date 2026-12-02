@@ -229,7 +229,7 @@ impl Graph<'_> {
         true
     }
 
-    fn unchanged_typing_generic_providers(&self, access: (ScopeId, Location)) -> bool {
+    pub(super) fn unchanged_typing_generic_providers(&self, access: (ScopeId, Location)) -> bool {
         !self.modules.contains_key("typing")
             && self.imported_module_write("typing", access).is_none()
             && ["TypeVar", "Generic", "_GenericAlias", "_collect_parameters"]

@@ -193,6 +193,13 @@ and ordinary function defaults use the surrounding scope. The release
 inventory separately qualifies a default injected into the original
 CPython 3.12 AST and a default written in Python 3.13 source.
 
+Reading a type alias's value can execute its deferred expression. Bounded
+calls reached this way are attributed to the reader. Type metadata read
+from another module uses the declaration module's completed bindings.
+With the pinned Skylos revision, a bound name rebound after the declaration
+can leave the new import marked unused even though CPython reads it. The
+native profile retains the new import in this case.
+
 ### Unused Python dependencies
 
 Enable Python `SKY-U005` with `skarmory --profile skylos-0.3 --quality .`,

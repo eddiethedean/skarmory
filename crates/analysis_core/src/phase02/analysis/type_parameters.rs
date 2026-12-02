@@ -3,19 +3,27 @@
 use super::*;
 
 impl<'a> Graph<'a> {
-    pub(super) fn native_generic_builtin(
+    pub(super) fn native_generic_base(
         &mut self,
         scope: ScopeId,
         value: &Expression,
         index: &Expression,
         before: Location,
-    ) -> Option<String> {
-        let Value::Provider(provider) = self.probe_identity(scope, value, before) else {
-            return None;
-        };
-        let arity = match provider.as_str() {
-            "builtins.list" | "builtins.set" | "builtins.tuple" => 1,
-            "builtins.dict" => 2,
+    ) -> Option<Value> {
+        let base = self.probe_identity(scope, value, before);
+        let arity = match &base {
+            Value::Provider(provider) => match provider.as_str() {
+                "builtins.list" | "builtins.set" | "builtins.tuple" => 1,
+                "builtins.dict" => 2,
+                _ => return None,
+            },
+            Value::Callable(invocation)
+                if !invocation.verified
+                    && matches!(invocation.receiver, Receiver::Ordinary)
+                    && self.passive_source_generic(invocation.target, (scope, before)) =>
+            {
+                self.type_parameters[&invocation.target].len()
+            }
             _ => return None,
         };
         let arguments = match &index.kind {
@@ -31,7 +39,23 @@ impl<'a> Graph<'a> {
                     Value::NativeTypeParameter(_)
                 )
             }))
-        .then_some(provider)
+        .then_some(base)
+    }
+
+    fn passive_source_generic(&self, class: SymbolId, access: (ScopeId, Location)) -> bool {
+        matches!(self.symbols[class].binding, Binding::Definition(definition, _)
+            if definition.kind == DefinitionKind::Class
+                && !definition.type_parameters.is_empty()
+                && definition.bases.is_empty()
+                && typing_generics::passive_generic_declaration(definition))
+            && self.scopes[self.symbols[class].scope].file == self.scopes[access.0].file
+            && !self.has_unmodeled_class_write(class)
+            && !self.source_class_may_change(class, access)
+            && self.class_discovery_writes(class, access.0).is_empty()
+            && self
+                .discovery
+                .is_none_or(|project| project.top_level_module_absent("typing"))
+            && self.unchanged_typing_generic_providers(access)
     }
 
     pub(super) fn native_type_parameter_at(&self, owner: SymbolId, index: i64) -> Option<SymbolId> {
@@ -51,56 +75,191 @@ impl<'a> Graph<'a> {
         id: SymbolId,
         name: &str,
         access: (ScopeId, Location),
+        execute: bool,
     ) -> Value {
         let Binding::TypeParameter(parameter, owner) = self.symbols[id].binding else {
             unreachable!()
         };
-        let expression = if name == "__default__" {
-            parameter.default.as_ref()
-        } else {
-            parameter.bound.as_ref()
+        let expression = match name {
+            "__default__" => parameter.default.as_ref(),
+            "__bound__" if !parameter.has_constraints => parameter.bound.as_ref(),
+            "__constraints__" if parameter.has_constraints => parameter.bound.as_ref(),
+            _ => None,
         };
-        let Some(expression) = expression else {
-            return Value::Scalar;
+        expression.map_or(Value::Scalar, |expression| {
+            self.native_type_value(owner, expression, access, execute)
+        })
+    }
+
+    pub(super) fn native_type_alias_value(
+        &mut self,
+        id: SymbolId,
+        access: (ScopeId, Location),
+        execute: bool,
+    ) -> Value {
+        let Binding::TypeAlias(expression) = self.symbols[id].binding else {
+            unreachable!()
         };
-        let declaration_scope = self.symbols[owner].scope;
-        if self.with_annotation_scope(declaration_scope, owner, |graph| {
-            graph.bounded_native_type_metadata(declaration_scope, expression, access.1, 0)
-        }) {
-            Value::Scalar
+        self.native_type_value(id, expression, access, execute)
+    }
+
+    pub(super) fn execute_native_type_member(
+        &mut self,
+        base: &Value,
+        name: &str,
+        access: (ScopeId, Location),
+    ) -> Option<Value> {
+        if !matches!(
+            name,
+            "__value__" | "__bound__" | "__constraints__" | "__default__"
+        ) {
+            return None;
+        }
+        match base {
+            Value::NativeTypeParameter(id)
+                if matches!(name, "__bound__" | "__constraints__" | "__default__") =>
+            {
+                Some(self.native_type_metadata(*id, name, access, true))
+            }
+            Value::NativeTypeAlias(id) if name == "__value__" => {
+                Some(self.native_type_alias_value(*id, access, true))
+            }
+            Value::Alternatives(values) => {
+                let mut executed = false;
+                let mut unresolved_receiver = false;
+                let choices = values
+                    .iter()
+                    .map(|value| {
+                        if let Some(value) = self.execute_native_type_member(value, name, access) {
+                            executed = true;
+                            value
+                        } else {
+                            unresolved_receiver = true;
+                            Value::Unknown
+                        }
+                    })
+                    .collect();
+                if executed {
+                    let value = Value::alternatives(choices);
+                    if unresolved_receiver {
+                        self.scope_issue(
+                            access.0,
+                            access.1,
+                            "unresolved_type_metadata",
+                            "lazy type metadata depends on an unresolved receiver",
+                        );
+                    }
+                    Some(value)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn native_type_value(
+        &mut self,
+        owner: SymbolId,
+        expression: &Expression,
+        access: (ScopeId, Location),
+        execute: bool,
+    ) -> Value {
+        let declaration = self.symbols[owner].scope;
+        let file = self.scopes[declaration].file;
+        let execute = execute && !self.probing_identity;
+        let mut stable_since = None;
+        let before = if declaration == access.0
+            || declaration == file && self.immediately_encloses_class_body(access.0, declaration)
+        {
+            Some(access.1)
+        } else if declaration == file {
+            // A consumer in another module sees the completed initializer.
+            // Cyclic module initialization is rejected by the graph.
+            if self.scopes[access.0].file == file {
+                // A function in the same file may run during initialization.
+                // Require its module lookup to be stable after declaration.
+                stable_since = Some(self.symbols[owner].name.at);
+            }
+            Some(END)
         } else {
+            None
+        };
+        let result = before.and_then(|before| {
+            self.with_annotation_scope(declaration, owner, |graph| {
+                graph.evaluate_native_type_expression(
+                    declaration,
+                    expression,
+                    before,
+                    stable_since,
+                    execute.then_some(access),
+                    0,
+                )
+            })
+        });
+        if let Some(value) = result {
+            return value;
+        }
+        if execute {
             self.scope_issue(
                 access.0,
                 access.1,
                 "unresolved_type_metadata",
-                "lazy type parameter metadata may execute an unresolved expression",
+                "lazy type metadata may execute an unresolved expression",
             );
-            Value::Unknown
         }
+        Value::Unknown
     }
 
-    fn bounded_native_type_metadata(
+    fn evaluate_native_type_expression(
         &mut self,
         scope: ScopeId,
         expression: &Expression,
         before: Location,
+        stable_since: Option<Location>,
+        execution: Option<(ScopeId, Location)>,
         depth: usize,
-    ) -> bool {
+    ) -> Option<Value> {
         if depth >= MAX_BINDING_CHAIN {
-            return false;
+            return None;
         }
+        let recurse = |graph: &mut Self, expression| {
+            graph.evaluate_native_type_expression(
+                scope,
+                expression,
+                before,
+                stable_since,
+                execution,
+                depth + 1,
+            )
+        };
         match &expression.kind {
-            ExpressionKind::Name(_) => !self
-                .probe_identity(scope, expression, before)
-                .contains_unknown(),
-            ExpressionKind::Text(_) | ExpressionKind::None | ExpressionKind::Scalar(_) => true,
+            ExpressionKind::Name(name) => {
+                let file = self.scopes[scope].file;
+                if scope == file && self.has_module_binding_write(file, name) {
+                    return None;
+                }
+                if let Some(since) = stable_since
+                    && self.lexical(scope, name, since) != self.lexical(scope, name, before)
+                {
+                    return None;
+                }
+                let value = self.probe_identity(scope, expression, before);
+                (!value.contains_unknown() && !matches!(value, Value::DeletedModuleBinding))
+                    .then_some(value)
+            }
+            ExpressionKind::Text(_)
+            | ExpressionKind::None
+            | ExpressionKind::Scalar(_)
+            | ExpressionKind::Bool(_) => Some(self.probe_identity(scope, expression, before)),
             ExpressionKind::Operands(values) | ExpressionKind::Sequence { items: values, .. } => {
-                values
-                    .iter()
-                    .all(|value| self.bounded_native_type_metadata(scope, value, before, depth + 1))
+                for value in values {
+                    recurse(self, value)?;
+                }
+                Some(Value::Scalar)
             }
             ExpressionKind::Subscript { value, index } => {
-                let subscription = match self.probe_identity(scope, value, before) {
+                let subscription = match recurse(self, value)? {
                     Value::Provider(name) => matches!(
                         name.as_str(),
                         "builtins.list" | "builtins.dict" | "builtins.set" | "builtins.tuple"
@@ -110,9 +269,44 @@ impl<'a> Graph<'a> {
                     }
                     _ => false,
                 };
-                subscription && self.bounded_native_type_metadata(scope, index, before, depth + 1)
+                if !subscription {
+                    return None;
+                }
+                recurse(self, index)?;
+                Some(Value::Scalar)
             }
-            _ => false,
+            ExpressionKind::Call {
+                function,
+                arguments,
+                keywords,
+            } if arguments.is_empty() && keywords.is_empty() => {
+                let Value::Callable(invocation) = recurse(self, function)? else {
+                    return None;
+                };
+                let Binding::Definition(definition, _) = self.symbols[invocation.target].binding
+                else {
+                    return None;
+                };
+                if invocation.verified
+                    || !matches!(invocation.receiver, Receiver::Ordinary)
+                    || definition.kind != DefinitionKind::Function
+                    || definition.is_generator
+                    || !definition.parameters.is_empty()
+                    || !definition.decorators.is_empty()
+                    || self.source_function_may_change(
+                        invocation.target,
+                        execution.unwrap_or((scope, before)),
+                    )
+                {
+                    return None;
+                }
+                if let Some((caller, at)) = execution {
+                    self.direct.insert(invocation.target);
+                    self.invoke(caller, invocation, "direct_call", "certain", at);
+                }
+                Some(Value::Unknown)
+            }
+            _ => None,
         }
     }
 
@@ -177,7 +371,7 @@ impl<'a> Graph<'a> {
         visit: impl FnOnce(&mut Self) -> T,
     ) -> T {
         if !self.type_parameters.contains_key(&owner)
-            && !matches!(self.symbols[owner].binding, Binding::TypeAlias)
+            && !matches!(self.symbols[owner].binding, Binding::TypeAlias(_))
         {
             return visit(self);
         }
@@ -199,12 +393,11 @@ impl<'a> Graph<'a> {
     pub(super) fn read_type_parameter_annotations(
         &mut self,
         scope: ScopeId,
-        at: Location,
         parameters: &[TypeParameter],
     ) {
         for parameter in parameters {
             for expression in parameter.bound.iter().chain(&parameter.default) {
-                self.annotation(scope, expression, at, false);
+                self.annotation(scope, expression, END, false);
             }
         }
     }

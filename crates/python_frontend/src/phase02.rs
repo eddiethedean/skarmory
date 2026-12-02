@@ -408,6 +408,8 @@ pub struct Name {
 pub struct TypeParameter {
     pub name: Name,
     pub bound: Option<Expression>,
+    #[serde(default)]
+    pub has_constraints: bool,
     pub default: Option<Expression>,
 }
 
@@ -1054,6 +1056,56 @@ fn extract_module(
 }
 
 struct RegistrySyntaxVisitor<'a>(&'a Lines, RegistrySyntax);
+
+struct AnnotationScopeSyntax<'a> {
+    lines: &'a Lines,
+    depth: usize,
+    error: Option<FrontendError>,
+}
+
+impl Visitor<'_> for AnnotationScopeSyntax<'_> {
+    fn visit_expr(&mut self, expression: &Expr) {
+        if self.error.is_some() {
+            return;
+        }
+        if self.depth >= MAX_NESTING {
+            self.error = Some(self.lines.error(
+                "analysis_limit",
+                expression,
+                "annotation scope nesting limit exceeded",
+            ));
+            return;
+        }
+        let prohibited = match expression {
+            Expr::Named(_) => Some("named expression"),
+            Expr::Yield(_) | Expr::YieldFrom(_) => Some("yield expression"),
+            Expr::Await(_) => Some("await expression"),
+            _ => None,
+        };
+        if let Some(prohibited) = prohibited {
+            self.error = Some(self.lines.error(
+                "parse_error",
+                expression,
+                &format!("{prohibited} cannot be used within an annotation scope"),
+            ));
+            return;
+        }
+        self.depth += 1;
+        if let Expr::Lambda(lambda) = expression {
+            // Lambda defaults are evaluated here, while the body has its own scope.
+            if let Some(parameters) = &lambda.parameters {
+                for parameter in parameters.iter_non_variadic_params() {
+                    if let Some(default) = &parameter.default {
+                        self.visit_expr(default);
+                    }
+                }
+            }
+        } else {
+            visitor::walk_expr(self, expression);
+        }
+        self.depth -= 1;
+    }
+}
 
 impl<'ast> Visitor<'ast> for RegistrySyntaxVisitor<'_> {
     fn visit_stmt(&mut self, statement: &'ast Stmt) {
@@ -2199,11 +2251,17 @@ impl Lowering<'_> {
                         }
                         parameters.push(self.binding_name(name.as_str(), name)?);
                         if let Some(annotation) = parameter.annotation() {
+                            if node.type_params.is_some() {
+                                self.validate_annotation_scope(annotation, next)?;
+                            }
                             annotations.push(self.annotation(annotation, next)?);
                         }
                     }
                     let parameter_annotation_count = annotations.len();
                     if let Some(returns) = &node.returns {
+                        if node.type_params.is_some() {
+                            self.validate_annotation_scope(returns, next)?;
+                        }
                         annotations.push(self.annotation(returns, next)?);
                     }
                     let name = self.binding_name(node.name.as_str(), &node.name)?;
@@ -2450,6 +2508,17 @@ impl Lowering<'_> {
                             }))
                     }) =>
                 {
+                    if node.type_params.is_some()
+                        && let Some(arguments) = &node.arguments
+                    {
+                        for expression in arguments
+                            .args
+                            .iter()
+                            .chain(arguments.keywords.iter().map(|keyword| &keyword.value))
+                        {
+                            self.validate_annotation_scope(expression, next)?;
+                        }
+                    }
                     let class = node.name.as_str().trim_start_matches('_');
                     let class_lowering = Lowering(
                         self.0,
@@ -2549,6 +2618,7 @@ impl Lowering<'_> {
                             .0
                             .unsupported(statement, "type alias requires a source name"));
                     };
+                    self.validate_annotation_scope(&node.value, next)?;
                     StatementKind::TypeAlias {
                         name: self.binding_name(name.id.as_str(), name)?,
                         type_parameters: self.type_parameters(node.type_params.as_deref(), next)?,
@@ -3156,6 +3226,7 @@ impl Lowering<'_> {
         depth: usize,
     ) -> Result<Vec<TypeParameter>, FrontendError> {
         let mut names = BTreeSet::new();
+        let mut seen_default = false;
         parameters
             .into_iter()
             .flat_map(|parameters| parameters.iter())
@@ -3172,17 +3243,46 @@ impl Lowering<'_> {
                         .0
                         .error("parse_error", name, "duplicate type parameter name"));
                 }
+                if seen_default && default.is_none() {
+                    return Err(self.0.error(
+                        "parse_error",
+                        name,
+                        &format!(
+                            "non-default type parameter '{}' follows default type parameter",
+                            name.as_str()
+                        ),
+                    ));
+                }
+                seen_default |= default.is_some();
+                for expression in bound.into_iter().chain(default) {
+                    self.validate_annotation_scope(expression, depth)?;
+                }
                 Ok(TypeParameter {
                     name: self.binding_name(name.as_str(), name)?,
                     bound: bound
                         .map(|value| self.annotation(value, depth))
                         .transpose()?,
+                    has_constraints: bound.is_some_and(|value| matches!(value, Expr::Tuple(_))),
                     default: default
                         .map(|value| self.annotation(value, depth))
                         .transpose()?,
                 })
             })
             .collect()
+    }
+
+    fn validate_annotation_scope(
+        &self,
+        expression: &Expr,
+        depth: usize,
+    ) -> Result<(), FrontendError> {
+        let mut check = AnnotationScopeSyntax {
+            lines: self.0,
+            depth,
+            error: None,
+        };
+        check.visit_expr(expression);
+        check.error.map_or(Ok(()), Err)
     }
 
     fn annotation(&self, expression: &Expr, depth: usize) -> Result<Expression, FrontendError> {
