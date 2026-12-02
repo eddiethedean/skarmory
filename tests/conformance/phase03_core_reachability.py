@@ -1,0 +1,181 @@
+"""Replay pinned source reachability assertions against Rust analysis receipts."""
+
+import ast
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
+
+SOURCE = "test/test_python_reachability.py"
+ENGINE_PROOF = "native-core-source-reachability"
+ENGINE_TEST = "phase02::tests::pinned_core_source_reachability"
+SDK_PACKAGE_PREFIX = f"{SOURCE}::test_analyzer_preserves_real_package_names["
+SDK_PACKAGE_ROOT = f"{SOURCE}::test_actual_analyzer_uses_nonstandard_package_root[True]"
+
+_ENGINE_LINES = {
+    "test_recursive_group_and_dead_call_chain": (72, 73),
+    "test_cross_module_aliases_have_caller_ownership": (93,),
+    "test_definition_time_and_callback_roots_are_positive": (111, 112),
+    "test_dead_reflection_is_not_itself_a_live_root": (218,),
+    "test_incomplete_parse_never_proves_unreachable": (267, 268, 269),
+    "test_static_export_list_does_not_protect_unrelated_private_group": (431,),
+    "test_star_import_in_a_plain_module_keeps_only_what_it_uses": (474, 475),
+}
+_CALLS = {
+    "from worker import beta as alias-alias()": ("from worker import beta as alias", "alias()"),
+    "import worker as alias-alias.beta()": ("import worker as alias", "alias.beta()"),
+}
+_DEFINITION_ROOTS = {
+    "def receiver(value=leaf()): return value",
+    "def receiver(value: leaf()): return value",
+    "def receiver() -> leaf(): return None",
+    "class Container:\\n    value = leaf()",
+}
+
+
+def engine_assertions(key):
+    if not key.startswith(f"{SOURCE}::"):
+        return None
+    test = key.split("::", 1)[1].split("[", 1)[0]
+    if test == "test_definition_time_and_callback_roots_are_positive":
+        if key.split("[", 1)[1][:-1] not in _DEFINITION_ROOTS:
+            return None
+    lines = _ENGINE_LINES.get(test)
+    return [f"{SOURCE}:{line}" for line in lines] if lines else None
+
+
+def _test_arguments(key):
+    node = key.split("::", 1)[1]
+    if "[" not in node:
+        return node, ()
+    name, parameters = node[:-1].split("[", 1)
+    if name == "test_definition_time_and_callback_roots_are_positive":
+        return name, (parameters.replace("\\n", "\n"),)
+    prefix, _, live = parameters.rpartition("-")
+    if live not in {"True", "False"}:
+        raise ValueError(f"Unexpected pinned reachability parameter in {key}")
+    return name, (live == "True", *(_CALLS[prefix] if prefix else ()))
+
+
+def native_reachability(report, root):
+    root = Path(root).resolve()
+    selected = report["selected_paths"]
+    coverage = report["coverage"]
+    if len(set(selected)) != len(selected) or coverage["selected_files"] != len(selected):
+        raise ValueError("Native coverage and selected paths disagree")
+    complete = coverage["status"] == "complete"
+    if complete != (not coverage["issues"] and coverage["extracted_files"] == len(selected)):
+        raise ValueError("Native reachability did not account for all selected sources")
+    modules = {}
+    functions = set()
+    definitions = list(report["definitions"].values())
+    for relative in selected:
+        path = root / relative
+        try:
+            tree = ast.parse(path.read_bytes(), filename=str(path))
+        except SyntaxError:
+            if not any(
+                issue["path"] == relative and issue["kind"] == "parse_error"
+                and (issue.get("line") or 0) > 0 and (issue.get("column") or 0) > 0
+                for issue in coverage["issues"]
+            ):
+                raise ValueError(f"Native coverage omitted the parse failure for {relative}")
+            continue
+        top_level = {
+            (node.name, node.lineno) for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        rows = [
+            row for row in definitions
+            if row["file"] == relative and row["type"] == "function"
+            and (row["name"].rsplit(".", 1)[-1], row["line"]) in top_level
+        ]
+        modules[path] = SimpleNamespace(names={row["name"].rsplit(".", 1)[0] for row in rows})
+        functions.update((row["file"], row["line"], row["name"]) for row in rows)
+
+    dead = set()
+    live = set()
+    if complete:
+        # The whole-symbol ledger contains explicit negative proofs. Some
+        # callable findings carry the weaker bounded-scope decision only in
+        # the reported finding. Preserve that decision without inferring
+        # anything from a missing row or from incomplete coverage.
+        for row in report["unused_functions"]:
+            identity = row["file"], row["line"], row["full_name"]
+            if (
+                identity in functions and row["dead_code_disposition"] == "reported"
+                and row.get("dead_code_classification") == "likely_dead"
+                and any(item["role"] == "supports_dead" for item in row["dead_code_evidence"])
+            ):
+                dead.add(identity[2])
+    for row in report["dead_code_evidence"]["symbols"]:
+        identity = (row["file"], row["line"], row["qualified_name"])
+        if identity not in functions:
+            continue
+        for item in row["evidence"]:
+            if item["certainty"] != "certain":
+                continue
+            if complete and item["kind"] in {"no_static_references", "no_reachable_callers"}:
+                dead.add(identity[2])
+            if item["kind"] == "direct_call":
+                live.add(identity[2])
+    if dead & live:
+        raise ValueError("Native reachability classified the same function as both live and dead")
+    return SimpleNamespace(
+        complete=complete,
+        index=SimpleNamespace(modules=modules),
+        unreachable_keys=dead,
+        proven_reachable_keys=live,
+        incomplete_reasons=coverage["issues"],
+    )
+
+
+def replay_core_engine(key, source, fixture, argv, env, trace):
+    test, parameters = _test_arguments(key)
+    original = source[test]
+    output = fixture / "receipt.json"
+    outcome = None
+    hashes = {}
+
+    def scan(definitions, files, root):
+        nonlocal outcome
+        if outcome is not None or root != fixture:
+            raise ValueError("Unexpected core reachability fixture replay")
+        paths = {path.relative_to(root).as_posix(): path for path in files}
+        if not paths or set(paths) != {
+            path.relative_to(root).as_posix() for path in root.rglob("*.py")
+        }:
+            raise ValueError("Pinned reachability fixture changed its source universe")
+        hashes.update({relative: hashlib.sha256(path.read_bytes()).hexdigest() for relative, path in paths.items()})
+        outcome = subprocess.run(
+            argv, env={**env, "SKARMORY_CORE_FIXTURE": str(root), "SKARMORY_CORE_REPORT": str(output)},
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        if outcome.returncode:
+            raise ValueError("Native core reachability probe failed")
+        report = json.loads(output.read_text(encoding="utf-8"))
+        if sorted(report["selected_paths"]) != sorted(paths):
+            raise ValueError("Native core probe did not select the original fixture paths")
+        port = native_reachability(report, root)
+        if port.complete and not set(definitions) <= {
+            row["name"] for row in report["definitions"].values()
+        }:
+            raise ValueError("Native core reachability lost an original definition identity")
+        return port
+
+    previous = sys.gettrace()
+    failure = None
+    try:
+        with patch.dict(original.__globals__, {"_analyze": scan}):
+            sys.settrace(trace)
+            original(fixture, *parameters)
+    except (AssertionError, OSError, ValueError) as error:
+        failure = str(error) or "Native core reachability differed from the pinned assertion"
+    finally:
+        sys.settrace(previous)
+    if outcome is None:
+        raise ValueError(f"Original reachability test did not call the native port: {failure}")
+    return outcome, hashes, {"assertion_error": failure}

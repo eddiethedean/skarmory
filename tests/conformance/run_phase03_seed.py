@@ -45,6 +45,7 @@ from phase03_dependencies import (
 from phase03_engine import (
     CLICK_CASE, CLICK_OMITTED, INCLUDE_SOURCE, engine_case, registered_engine_case, traced_engine_case,
 )
+from phase03_core_smoke import PREFIX as CORE_SMOKE_PREFIX, replay_core_smoke
 from phase03_factory import ACTIVE_PROXY_CASE, BOUNDED_FACTORY_CASES, PROXY_CASES, RECEIVER_ESCAPE_CASES
 from phase03_factory import METHOD_CASES as FACTORY_METHOD_CASES
 from phase03_factory import PREREQUISITE as FACTORY_METHOD_EXECUTION
@@ -802,6 +803,7 @@ def pytest_worker(args):
 
     benchmark = cases.pop(BENCHMARK_CASE, None)
     manifest_cases = {key: cases.pop(key) for key in tuple(cases) if key in MANIFEST_CASES}
+    smoke_cases = {key: cases.pop(key) for key in tuple(cases) if key.startswith(CORE_SMOKE_PREFIX)}
     corpus = {key: case for key, case in cases.items() if case["source"] == CORPUS_SOURCE}
     cases = {key: case for key, case in cases.items() if key not in corpus}
     sys.path.insert(0, str(args.upstream))
@@ -1424,10 +1426,14 @@ def pytest_worker(args):
     report.update(corpus_results)
     manifest_results = run_manifest_cases(args, manifest_cases, scan_candidate)
     report.update(manifest_results)
+    smoke_results = replay_core_smoke(args, smoke_cases, scan_candidate) if smoke_cases else {}
+    report.update(smoke_results)
     args.output.write_text(json.dumps(report), encoding="utf-8")
     return int(status) or int(
         benchmark is not None and report[BENCHMARK_CASE]["status"] != "passed"
-        or any(result["status"] != "passed" for result in (*corpus_results.values(), *manifest_results.values()))
+        or any(result["status"] != "passed" for result in (
+            *corpus_results.values(), *manifest_results.values(), *smoke_results.values(),
+        ))
     )
 
 
@@ -1577,6 +1583,15 @@ def write_receipt(args):
                 "reference": reference.get("corpus"),
                 "candidate": candidate.get("corpus"),
             }
+        if case_id.startswith(CORE_SMOKE_PREFIX):
+            result["smoke"] = {
+                "reference": reference.get("smoke"),
+                "candidate": candidate.get("smoke"),
+            }
+            original_hashes = (reference.get("smoke") or {}).get("fixture_sha256")
+            candidate_hashes = (candidate.get("smoke") or {}).get("fixture_sha256")
+            if not original_hashes or original_hashes != candidate_hashes:
+                errors.append(f"{case_id}: standalone source bytes differ between replays")
         if registered_engine_case(case_id, case):
             result["native_test"] = candidate.get("native_test")
         if (case_id == SDK_CLI_PARITY_CASE

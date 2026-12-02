@@ -222,6 +222,21 @@ possible uses. Normalized file facts preserve
 declaration policy across cache states and worker counts, and one leading
 UTF-8 byte-order mark is removed before parsing.
 
+### Core Python reachability qualification
+
+The core source replay runs the pinned recursion, cross-module aliases,
+definition-time calls, explicit exports, wildcard reads, and parse-failure
+assertions against Rust reports. The installed SDK replay includes the
+original package-name controls and preserves the distinction between positive
+package entry-point evidence and negative reachability evidence.
+
+The standalone smoke diagnostic stages the six original files and records
+coverage for each original confidence threshold. The native scan currently
+reports unresolved calls and a subscript in that fixture. The frozen Skylos
+package diagnostic selected all 1,065 tracked Python sources and extracted
+177. The other 888 sources reported unsupported constructs, so the native
+run cannot establish finding parity for the frozen package.
+
 ### Unused Python dependencies
 
 Enable Python `SKY-U005` with `skarmory --profile skylos-0.3 --quality .`,

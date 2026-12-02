@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 import tomllib
 from types import SimpleNamespace
 
+from phase03_core_reachability import SDK_PACKAGE_PREFIX, SDK_PACKAGE_ROOT, native_reachability
 from phase03_dispatch import CALLBACK_SOURCE, DISPATCH_PROOF, UNRESOLVED_RECEIVER, callback_definitions, verify_dispatch
 from phase03_registry import (
     SDK_PREFIX as REGISTRY_SDK_PREFIX, TYPE_SDK_ABSTENTIONS, TYPE_SDK_CASES, analyzer_definitions,
@@ -23,6 +24,7 @@ DOCUMENTATION_SOURCE_PROOF = "installed-sdk-documentation-source-evidence"
 STUB_SOURCE = "test/test_python_stub_declarations.py"
 STUB_SOURCE_PROOF = "installed-sdk-stub-source-and-declarations"
 _STUB_SIBLINGS = f"{STUB_SOURCE}::test_stub_sibling_cannot_replace_runtime_candidates["
+REUSED_ANALYZER = "test/test_analyzer.py::TestSkylos::test_instance_can_be_reused_without_leaking_prior_scan_state"
 _RUST_SOURCE = "test/test_dead_code_confidence.py"
 _RUST_TEST = "test_rust_dead_code_is_experimental_and_hidden_by_default"
 _RUST_CASE = f"{_RUST_SOURCE}::{_RUST_TEST}"
@@ -158,7 +160,9 @@ def patch_sdk_analysis(patch, item, analyze):
         def analyze(self, *args, **kwargs):
             path, options = _candidate_inputs(method_signature, self, *args, **kwargs)
             report = analyze(path, **options)
-            if item.nodeid.startswith(_PRAGMA_CASE):
+            if item.nodeid.startswith(SDK_PACKAGE_PREFIX) or item.nodeid == SDK_PACKAGE_ROOT:
+                self._python_reachability_report = native_reachability(json.loads(report), path)
+            elif item.nodeid.startswith(_PRAGMA_CASE):
                 # The helper enumerates definitions before returning the audited findings.
                 self.defs = {
                     key: SimpleNamespace(name=row["name"]) for key, row in json.loads(report)["definitions"].items()
@@ -183,7 +187,10 @@ def patch_sdk_analysis(patch, item, analyze):
             patch.setattr(item.module, name, CandidateAnalyzer)
     patch.setattr(reference, "analyze", analyze_function)
     patch.setattr(reference, "Skylos", CandidateAnalyzer)
-    patch.setattr(original_class, "analyze", reject_original)
+    if item.nodeid == REUSED_ANALYZER:
+        patch.setattr(original_class, "analyze", CandidateAnalyzer.analyze)
+    else:
+        patch.setattr(original_class, "analyze", reject_original)
 
 
 def class_binding_definitions(report):

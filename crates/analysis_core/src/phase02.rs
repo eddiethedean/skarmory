@@ -27,6 +27,8 @@ mod external_classes;
 mod javascript;
 mod package_entrypoints;
 mod runtime_evidence;
+#[cfg(test)]
+mod tests;
 pub use runtime_evidence::Input as EvidenceInput;
 mod unreachable;
 mod wildcards;
@@ -682,12 +684,18 @@ impl RetainedEvidence {
                     });
                     let classification = if evidence.iter().any(|event| {
                         event.certainty == "certain"
-                            && (matches!(event.kind, "top_level_execution" | "reachable_from_root")
-                                || uncertain && matches!(event.kind, "direct_call" | "trace_hit"))
+                            && (matches!(
+                                event.kind,
+                                "top_level_execution"
+                                    | "reachable_from_root"
+                                    | "package_entrypoint"
+                            ) || uncertain && matches!(event.kind, "direct_call" | "trace_hit"))
                     }) {
                         Some("alive")
                     } else if uncertain {
                         Some("uncertain")
+                    } else if decision.is_some() {
+                        Some("likely_dead")
                     } else {
                         None
                     };

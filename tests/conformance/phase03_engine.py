@@ -15,6 +15,14 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from phase03_core_reachability import (
+    ENGINE_PROOF as CORE_REACHABILITY_PROOF,
+    ENGINE_TEST as CORE_REACHABILITY_TEST,
+    SOURCE as CORE_REACHABILITY_SOURCE,
+    engine_assertions as core_reachability_assertions,
+    replay_core_engine,
+)
+
 from phase03_type_parameters import (
     ENGINE_CASES as TYPE_PARAMETER_CASES,
     ENGINE_PROOF as TYPE_PARAMETER_PROOF,
@@ -322,6 +330,7 @@ def traced_engine_case(key, case):
         key in TRACED_ENGINE_CASES
         or class_engine_case(key, case)
         or public_api_engine_case(key, case)
+        or core_reachability_assertions(key) is not None
     )
 
 
@@ -330,6 +339,7 @@ def registered_engine_case(key, case):
         key in ENGINE_CASES
         or class_engine_case(key, case)
         or public_api_engine_case(key, case)
+        or core_reachability_assertions(key) is not None
     )
 
 
@@ -1377,6 +1387,10 @@ def engine_case(args, key, case, env, trace=None):
         source_file, assertions, prerequisites, test = SOURCE, ASSERTIONS, PREREQUISITES, TEST
     elif key == BOM_CASE:
         source_file, assertions, prerequisites, test = BOM_SOURCE, BOM_ASSERTIONS, [BOM_PROOF], BOM_TEST
+    elif (core_assertions := core_reachability_assertions(key)) is not None:
+        source_file, assertions, prerequisites, test = (
+            CORE_REACHABILITY_SOURCE, core_assertions, [CORE_REACHABILITY_PROOF], CORE_REACHABILITY_TEST,
+        )
     elif key in INCLUDE_CASES:
         assertions, prerequisites = INCLUDE_CASES[key]
         source_file, test = INCLUDE_SOURCE, INCLUDE_TEST
@@ -1469,6 +1483,8 @@ def engine_case(args, key, case, env, trace=None):
             outcome, fixtures, details = replay_module_loader(key, source, fixture, argv, env, trace)
         elif key == BOM_CASE:
             outcome, fixtures, details = replay_bom(source, fixture, argv, env, trace)
+        elif core_reachability_assertions(key) is not None:
+            outcome, fixtures, details = replay_core_engine(key, source, fixture, argv, env, trace)
         elif key in INCLUDE_CASES:
             outcome, fixtures, details = replay_include_graph(key, source, fixture, argv, env, trace)
         elif key in TRUTH_CASES:
