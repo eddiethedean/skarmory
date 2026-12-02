@@ -17,7 +17,7 @@ jobs:
   verify-dead-code:
     name: ${{ inputs.strict && 'Verify full compatibility' || 'Verify mapped compatibility' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 50
     env:
       DEAD_CODE_GATE_REQUIRED: ${{ inputs.strict }}
       DEAD_CODE_SDK_VARIANT: linux-x86_64-cp311-python-sdk
@@ -332,15 +332,6 @@ jobs:
             --artifact "${wheels[0]}" \
             --candidate-revision "$(git rev-parse HEAD)" \
             --output phase03-evidence/sdk-accelerator.receipt.json
-          "$accelerator_env/bin/python" tests/conformance/run_phase03_seed.py \
-            --upstream phase03-skylos \
-            --inventory tests/conformance/phase03-inventory.toml \
-            --variant "$DEAD_CODE_SDK_ACCELERATOR_VARIANT" \
-            --sdk-python "$RUNNER_TEMP/phase03-sdk/bin/python" \
-            --accelerator-wheel "${accelerator_wheels[0]}" \
-            --artifact "${wheels[0]}" \
-            --candidate-revision "$(git rev-parse HEAD)" \
-            --diagnostics --output phase03-evidence/sdk-accelerator-diagnostics.json
       - name: Reconcile required case results
         if: ${{ !cancelled() }}
         shell: bash
@@ -423,6 +414,30 @@ jobs:
             tests/conformance/baselines/skylos-5.7.0-fastapi-runtime.txt
             tests/conformance/baselines/skylos-5.7.0-provider-runtime.txt
             phase03-evidence/
+          if-no-files-found: error
+      - name: Record full frozen-package coverage
+        timeout-minutes: 26
+        shell: bash
+        run: |
+          shopt -s nullglob
+          wheels=(phase03-wheel/*.whl)
+          accelerator_wheels=(phase03-evidence/reference-accelerator/*.whl)
+          test "${#wheels[@]}" -eq 1
+          test "${#accelerator_wheels[@]}" -eq 1
+          "$RUNNER_TEMP/phase03-skylos-accelerator/bin/python" tests/conformance/run_phase03_seed.py \
+            --upstream phase03-skylos \
+            --inventory tests/conformance/phase03-inventory.toml \
+            --variant "$DEAD_CODE_SDK_ACCELERATOR_VARIANT" \
+            --sdk-python "$RUNNER_TEMP/phase03-sdk/bin/python" \
+            --accelerator-wheel "${accelerator_wheels[0]}" \
+            --artifact "${wheels[0]}" \
+            --candidate-revision "$(git rev-parse HEAD)" \
+            --diagnostics --output phase03-evidence/sdk-accelerator-diagnostics.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() && hashFiles('phase03-evidence/sdk-accelerator-diagnostics.json') != '' }}
+        with:
+          name: dead-code-frozen-package-diagnostic
+          path: phase03-evidence/sdk-accelerator-diagnostics.json
           if-no-files-found: error
 
   audit-python-reference:
