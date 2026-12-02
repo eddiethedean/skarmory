@@ -700,6 +700,7 @@ fn optional_import_matcher(node: &StmtTry) -> Option<&Expr> {
     if node.is_star
         || primary.is_lazy
         || primary.level != 0
+        || primary.module.as_ref()?.as_str().contains('.')
         || !node.orelse.is_empty()
         || !node.finalbody.is_empty()
         || handler.name.is_some()
@@ -717,6 +718,7 @@ fn optional_import_matcher(node: &StmtTry) -> Option<&Expr> {
         Stmt::ImportFrom(fallback) => {
             !fallback.is_lazy
                 && fallback.level == 0
+                && !fallback.module.as_ref()?.as_str().contains('.')
                 && primary.module != fallback.module
                 && primary
                     .names
@@ -2398,6 +2400,25 @@ impl Lowering<'_> {
         Ok(true)
     }
 
+    fn lower_optional_import(
+        &self,
+        node: &StmtTry,
+        matcher: &Expr,
+        depth: usize,
+        in_loop: bool,
+    ) -> Result<StatementKind, FrontendError> {
+        let [ExceptHandler::ExceptHandler(handler)] = node.handlers.as_slice() else {
+            unreachable!("one optional import handler");
+        };
+        Ok(StatementKind::TryImportError {
+            body: self.suite(&node.body, depth, in_loop)?,
+            handler: self.suite(&handler.body, depth, in_loop)?,
+            otherwise: Vec::new(),
+            body_may_raise: true,
+            optional_matcher: Some(Box::new(self.expression(matcher, depth)?)),
+        })
+    }
+
     fn suite(
         &self,
         statements: &[Stmt],
@@ -3285,16 +3306,7 @@ impl Lowering<'_> {
                     if self.4
                         && let Some(matcher) = optional_import_matcher(node) =>
                 {
-                    let [ExceptHandler::ExceptHandler(handler)] = node.handlers.as_slice() else {
-                        unreachable!("one optional import handler");
-                    };
-                    StatementKind::TryImportError {
-                        body: self.suite(&node.body, next, in_loop)?,
-                        handler: self.suite(&handler.body, next, in_loop)?,
-                        otherwise: Vec::new(),
-                        body_may_raise: true,
-                        optional_matcher: Some(Box::new(expression(matcher)?)),
-                    }
+                    self.lower_optional_import(node, matcher, next, in_loop)?
                 }
                 Stmt::Try(node)
                     if self.4

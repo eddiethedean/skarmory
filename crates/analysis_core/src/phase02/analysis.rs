@@ -2082,19 +2082,8 @@ impl<'a> Graph<'a> {
                     otherwise,
                     body_may_raise,
                     optional_matcher,
-                } => match self.try_import_flow(
-                    scope,
-                    statement.at,
-                    body,
-                    *body_may_raise,
-                    optional_matcher.is_some(),
-                ) {
+                } => match import_error_flow(body, *body_may_raise) {
                     ImportErrorFlow::Never => {
-                        if optional_matcher.is_some() {
-                            for import in body {
-                                self.register_guarded_project_import(scope, import, false);
-                            }
-                        }
                         self.index(scope, body);
                         self.index_dormant(scope, handler);
                         self.index(scope, otherwise);
@@ -9400,24 +9389,6 @@ impl<'a> Graph<'a> {
         true
     }
 
-    fn try_import_flow(
-        &self,
-        scope: ScopeId,
-        at: Location,
-        body: &[Statement],
-        body_may_raise: bool,
-        optional: bool,
-    ) -> ImportErrorFlow {
-        if optional
-            && body
-                .iter()
-                .all(|statement| self.proven_guarded_project_import(scope, at, statement, false))
-        {
-            return ImportErrorFlow::Never;
-        }
-        import_error_flow(body, body_may_raise)
-    }
-
     fn record_optional_import(
         &mut self,
         scope: ScopeId,
@@ -14525,13 +14496,7 @@ impl<'a> Graph<'a> {
                     body_may_raise,
                     optional_matcher,
                 } => {
-                    let stops = match self.try_import_flow(
-                        scope,
-                        at,
-                        body,
-                        *body_may_raise,
-                        optional_matcher.is_some(),
-                    ) {
+                    let stops = match import_error_flow(body, *body_may_raise) {
                         ImportErrorFlow::Never => {
                             let body_stops = self.suite(scope, body);
                             if body_stops {

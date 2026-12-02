@@ -296,7 +296,7 @@ dictionary unpacking with fresh literal dictionaries and exact string keys.
 Chained ordering, identity, and equality comparisons preserve operand order
 and short-circuit after a proven false comparison. Unresolved operands and
 dispatch retain source-located coverage errors.
-Optional from-imports paired with the same fallback binding preserve both
+Optional top-level provider imports paired with the same fallback binding preserve both
 possible reads under a builtin `ImportError` handler. A reached local
 fallback call contributes possible-use evidence. Selected sources and shadowed
 handlers are checked before that evidence is accepted.
