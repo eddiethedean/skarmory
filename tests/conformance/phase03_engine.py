@@ -15,6 +15,12 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from phase03_core_discovery import (
+    CASES as CORE_DISCOVERY_CASES,
+    SOURCE as CORE_DISCOVERY_SOURCE,
+    TEST as CORE_DISCOVERY_TEST,
+    replay_core_discovery,
+)
 from phase03_core_reachability import (
     ENGINE_PROOF as CORE_REACHABILITY_PROOF,
     ENGINE_TEST as CORE_REACHABILITY_TEST,
@@ -319,7 +325,7 @@ TRACED_ENGINE_CASES = {
     *INCLUDE_CASES, *TRUTH_CASES, *EXTERNAL_CASES, *LAZY_CASES, *DEPRECATION_CASES,
     BUDGET_CASE, CLICK_CASE, ENTRYPOINT_CASE, WILDCARD_INDEX_CASE, *WILDCARD_FACTORY_CASES,
     *REGISTRY_CASES, *TYPE_ENGINE_CASES, *DISPATCH_ENGINE_CASES, *MODULE_LOADER_CASES,
-    *TYPE_PARAMETER_CASES, BOM_CASE,
+    *TYPE_PARAMETER_CASES, *CORE_DISCOVERY_CASES, BOM_CASE,
 }
 ENGINE_CASES = {CASE, IMPORT_ROOT_CASE, *TRACED_ENGINE_CASES, *EXCEPTION_CONTROLS}
 ROOT = Path(__file__).resolve().parents[2]
@@ -1387,6 +1393,9 @@ def engine_case(args, key, case, env, trace=None):
         source_file, assertions, prerequisites, test = SOURCE, ASSERTIONS, PREREQUISITES, TEST
     elif key == BOM_CASE:
         source_file, assertions, prerequisites, test = BOM_SOURCE, BOM_ASSERTIONS, [BOM_PROOF], BOM_TEST
+    elif key in CORE_DISCOVERY_CASES:
+        assertions, prerequisites = CORE_DISCOVERY_CASES[key]
+        source_file, test = CORE_DISCOVERY_SOURCE, CORE_DISCOVERY_TEST
     elif (core_assertions := core_reachability_assertions(key)) is not None:
         source_file, assertions, prerequisites, test = (
             CORE_REACHABILITY_SOURCE, core_assertions, [CORE_REACHABILITY_PROOF], CORE_REACHABILITY_TEST,
@@ -1467,7 +1476,8 @@ def engine_case(args, key, case, env, trace=None):
     ):
         raise ValueError(f"{key}: engine port must cover the reviewed assertion and fixture mapping")
     sys.path.insert(0, str(args.upstream))
-    sys.modules["skylos_fast"] = None
+    if key not in CORE_DISCOVERY_CASES:
+        sys.modules["skylos_fast"] = None
     source = runpy.run_path(str(args.upstream / source_file))
     if trace is not None:
         trace.pending.clear()
@@ -1483,6 +1493,8 @@ def engine_case(args, key, case, env, trace=None):
             outcome, fixtures, details = replay_module_loader(key, source, fixture, argv, env, trace)
         elif key == BOM_CASE:
             outcome, fixtures, details = replay_bom(source, fixture, argv, env, trace)
+        elif key in CORE_DISCOVERY_CASES:
+            outcome, fixtures, details = replay_core_discovery(key, source, fixture, argv, env, trace)
         elif core_reachability_assertions(key) is not None:
             outcome, fixtures, details = replay_core_engine(key, source, fixture, argv, env, trace)
         elif key in INCLUDE_CASES:

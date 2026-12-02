@@ -77,6 +77,30 @@ class FrozenReferenceTests(unittest.TestCase):
 
 
 class DiagnosticPortTests(unittest.TestCase):
+    def test_frozen_package_parity_requires_complete_coverage_and_identical_source(self):
+        from phase03_core_package import compare_frozen_package
+
+        hashes = {"__init__.py": "same"}
+        findings = {"unused_functions": {"count": 0, "sha256": "empty"}}
+        reference = {
+            "package_file_sha256": hashes,
+            "accelerated": {"python_findings": findings},
+            "fallback": {"python_findings": findings},
+        }
+        candidate = {
+            "package_file_sha256": hashes,
+            "coverage": {"status": "incomplete"},
+            "python_findings": findings,
+        }
+        self.assertIsNone(compare_frozen_package(reference, candidate))
+        candidate["coverage"]["status"] = "complete"
+        self.assertTrue(compare_frozen_package(reference, candidate))
+        candidate["python_findings"] = {"unused_functions": {"count": 1, "sha256": "different"}}
+        self.assertFalse(compare_frozen_package(reference, candidate))
+        candidate["package_file_sha256"] = {"__init__.py": "different"}
+        with self.assertRaisesRegex(ValueError, "package bytes differ"):
+            compare_frozen_package(reference, candidate)
+
     def test_sdk_diagnostics_and_release_ports_are_separate(self):
         args = SimpleNamespace(
             inventory=ROOT / "tests/conformance/phase03-inventory.toml",

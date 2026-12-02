@@ -17,12 +17,13 @@ jobs:
   verify-dead-code:
     name: ${{ inputs.strict && 'Verify full compatibility' || 'Verify mapped compatibility' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       DEAD_CODE_GATE_REQUIRED: ${{ inputs.strict }}
       DEAD_CODE_SDK_VARIANT: linux-x86_64-cp311-python-sdk
       DEAD_CODE_SDK_FASTAPI_VARIANT: linux-x86_64-cp311-python-sdk-fastapi-0.141.1
       DEAD_CODE_SDK_ACCELERATOR_VARIANT: linux-x86_64-cp311-python-and-skylos-fast-sdk
+      DEAD_CODE_ENGINE_ACCELERATOR_VARIANT: linux-x86_64-cp311-python-and-skylos-fast-engine
       DEAD_CODE_CLI_VARIANT: linux-x86_64-cp311-python-cli
       DEAD_CODE_ENGINE_VARIANT: linux-x86_64-cp311-python-engine
       DEAD_CODE_SDK_PY312_VARIANT: linux-x86_64-cp312-python-sdk
@@ -291,7 +292,7 @@ jobs:
             --artifact target/release/skarmory \
             --candidate-revision "$(git rev-parse HEAD)" \
             --output phase03-evidence/cli.receipt.json
-      - name: Run the pinned accelerator and fallback SDK parity case
+      - name: Run the pinned accelerator and fallback checks
         shell: bash
         run: |
           shopt -s nullglob
@@ -317,12 +318,29 @@ jobs:
           "$accelerator_env/bin/python" tests/conformance/run_phase03_seed.py \
             --upstream phase03-skylos \
             --inventory tests/conformance/phase03-inventory.toml \
+            --variant "$DEAD_CODE_ENGINE_ACCELERATOR_VARIANT" \
+            --accelerator-wheel "${accelerator_wheels[0]}" \
+            --artifact "$(<phase03-evidence/engine.path)" \
+            --candidate-revision "$(git rev-parse HEAD)" \
+            --output phase03-evidence/engine-accelerator.receipt.json
+          "$accelerator_env/bin/python" tests/conformance/run_phase03_seed.py \
+            --upstream phase03-skylos \
+            --inventory tests/conformance/phase03-inventory.toml \
             --variant "$DEAD_CODE_SDK_ACCELERATOR_VARIANT" \
             --sdk-python "$RUNNER_TEMP/phase03-sdk/bin/python" \
             --accelerator-wheel "${accelerator_wheels[0]}" \
             --artifact "${wheels[0]}" \
             --candidate-revision "$(git rev-parse HEAD)" \
             --output phase03-evidence/sdk-accelerator.receipt.json
+          "$accelerator_env/bin/python" tests/conformance/run_phase03_seed.py \
+            --upstream phase03-skylos \
+            --inventory tests/conformance/phase03-inventory.toml \
+            --variant "$DEAD_CODE_SDK_ACCELERATOR_VARIANT" \
+            --sdk-python "$RUNNER_TEMP/phase03-sdk/bin/python" \
+            --accelerator-wheel "${accelerator_wheels[0]}" \
+            --artifact "${wheels[0]}" \
+            --candidate-revision "$(git rev-parse HEAD)" \
+            --diagnostics --output phase03-evidence/sdk-accelerator-diagnostics.json
       - name: Reconcile required case results
         if: ${{ !cancelled() }}
         shell: bash
@@ -372,7 +390,7 @@ jobs:
               if error != "the case and variant inventory is not complete":
                   raise SystemExit(error)
           for layer in (
-              "SDK", "SDK_FASTAPI", "SDK_ACCELERATOR", "CLI", "ENGINE",
+              "SDK", "SDK_FASTAPI", "SDK_ACCELERATOR", "CLI", "ENGINE", "ENGINE_ACCELERATOR",
               "SDK_PY312", "ENGINE_PY312", "ENGINE_PY313",
           ):
               variant = os.environ[f"DEAD_CODE_{layer}_VARIANT"]

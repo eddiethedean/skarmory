@@ -230,12 +230,19 @@ assertions against Rust reports. The installed SDK replay includes the
 original package-name controls and preserves the distinction between positive
 package entry-point evidence and negative reachability evidence.
 
+Native discovery also agrees with both pinned backends for the empty
+directory, single Python source, nested exclusions, and Python-only frozen
+package controls. Mixed-extension discovery remains unqualified.
+
 The standalone smoke diagnostic stages the six original files and records
 coverage for each original confidence threshold. The native scan currently
 reports unresolved calls and a subscript in that fixture. The frozen Skylos
-package diagnostic selected all 1,065 tracked Python sources and extracted
-177. The other 888 sources reported unsupported constructs, so the native
-run cannot establish finding parity for the frozen package.
+package diagnostic records coverage and findings from the accelerator and
+Python fallback independently, along with hashes of the exact package
+inputs. The two reference backends agreed on the original mixed-language
+finding comparison and its Python projection. The local native replay
+selected all 1,065 Python sources and extracted 177. The other 888 sources
+reported unsupported constructs, leaving candidate finding parity blocked.
 
 ### Unused Python dependencies
 

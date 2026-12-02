@@ -45,6 +45,10 @@ from phase03_dependencies import (
 from phase03_engine import (
     CLICK_CASE, CLICK_OMITTED, INCLUDE_SOURCE, engine_case, registered_engine_case, traced_engine_case,
 )
+from phase03_core_discovery import CASES as DISCOVERY_CASES, VARIANT as DISCOVERY_VARIANT
+from phase03_core_package import (
+    CASE as FROZEN_PACKAGE_CASE, compare_frozen_package, replay_frozen_package,
+)
 from phase03_core_smoke import PREFIX as CORE_SMOKE_PREFIX, replay_core_smoke
 from phase03_factory import ACTIVE_PROXY_CASE, BOUNDED_FACTORY_CASES, PROXY_CASES, RECEIVER_ESCAPE_CASES
 from phase03_factory import METHOD_CASES as FACTORY_METHOD_CASES
@@ -123,6 +127,7 @@ from phase03_wildcards import (
 PORT = "tests/conformance/run_phase03_seed.py"
 WORKER_TIMEOUT_SECONDS = 300
 SDK_REFERENCE_TIMEOUT_SECONDS = 420
+FROZEN_PACKAGE_REFERENCE_TIMEOUT_SECONDS = 600
 BENCHMARK_SOURCE = "benchmarks/dead_code/manifest.json"
 BENCHMARK_ID = "basic-unused-symbols"
 BENCHMARK_CASE = f"{BENCHMARK_SOURCE}::{BENCHMARK_ID}"
@@ -372,7 +377,7 @@ def port_cases(args):
         raise ValueError(f"not a required Phase 0.3 variant: {args.variant}")
     variant = variants[args.variant]
     layer = variant["layer"]
-    accelerator = args.variant == ACCELERATOR_VARIANT
+    accelerator = args.variant in {ACCELERATOR_VARIANT, DISCOVERY_VARIANT}
     backend = "python-and-skylos-fast" if accelerator else "python"
     if layer not in {"sdk", "cli", "engine"} or variant["backend"] != backend:
         raise ValueError("the seed runner requires a Python backend SDK, CLI, or engine variant")
@@ -392,10 +397,18 @@ def port_cases(args):
     if layer == "sdk" and args.sdk_python is None:
         raise ValueError("--sdk-python is required for the SDK variant")
     accelerator_wheel = getattr(args, "accelerator_wheel", None)
-    if accelerator and (layer != "sdk" or set(cases) != {ACCELERATOR_CASE} or accelerator_wheel is None):
-        raise ValueError("the accelerator SDK variant requires its pinned case and --accelerator-wheel")
-    if not accelerator and (ACCELERATOR_CASE in cases or accelerator_wheel is not None):
-        raise ValueError("the accelerator case and wheel require the accelerator SDK variant")
+    accelerator_sdk_cases = {FROZEN_PACKAGE_CASE} if args.diagnostics else {ACCELERATOR_CASE}
+    if args.variant == ACCELERATOR_VARIANT and (layer != "sdk" or set(cases) != accelerator_sdk_cases):
+        raise ValueError("the accelerator SDK variant requires its exact case")
+    if args.variant == DISCOVERY_VARIANT and (layer != "engine" or set(cases) != DISCOVERY_CASES.keys()):
+        raise ValueError("the accelerator engine variant requires its exact discovery cases")
+    if accelerator and accelerator_wheel is None:
+        raise ValueError("the accelerator variant requires --accelerator-wheel")
+    if not accelerator and (
+        ({ACCELERATOR_CASE, FROZEN_PACKAGE_CASE} | DISCOVERY_CASES.keys()) & cases.keys()
+        or accelerator_wheel is not None
+    ):
+        raise ValueError("the accelerator cases and wheel require an accelerator variant")
     for key, case in cases.items():
         prerequisites = set(case["prerequisites"])
         if (SDK_QUALIFICATION_CONTROLS in prerequisites) != (key in SDK_CONTROL_CASES):
@@ -403,7 +416,7 @@ def port_cases(args):
         if (CLI_PACKAGE_IDENTITY in prerequisites) != (key in PACKAGE_CLI_CASES):
             raise ValueError(f"{key}: unexpected CLI package-identity control")
         if prerequisites.intersection({REFERENCE_ACCELERATOR, SDK_ACCELERATOR_PARITY}) != (
-            {REFERENCE_ACCELERATOR, SDK_ACCELERATOR_PARITY} if accelerator else set()
+            {REFERENCE_ACCELERATOR, SDK_ACCELERATOR_PARITY} if args.variant == ACCELERATOR_VARIANT else set()
         ):
             raise ValueError(f"{key}: missing or unexpected accelerator evidence requirement")
         if (key in SDK_CONTROL_CASES or SDK_SOURCE_ADMISSION in prerequisites) and layer != "sdk":
@@ -787,6 +800,14 @@ def pytest_worker(args):
     from phase03_review_assertions import observe_review
 
     _, _, variant, cases = port_cases(args)
+    accelerator = args.variant in {ACCELERATOR_VARIANT, DISCOVERY_VARIANT}
+    sys.path.insert(0, str(args.upstream))
+    if accelerator:
+        import tomllib
+        from phase03_reference import BASELINE
+
+        lock_digest = tomllib.loads(BASELINE.read_text(encoding="utf-8"))["accelerator"]["lockfile_sha256"]
+        verify_reference_accelerator(args.upstream, args.accelerator_wheel, lock_digest)
     if args.mode == "candidate" and variant["layer"] == "engine":
         env = environment()
         results = {
@@ -804,18 +825,11 @@ def pytest_worker(args):
     benchmark = cases.pop(BENCHMARK_CASE, None)
     manifest_cases = {key: cases.pop(key) for key in tuple(cases) if key in MANIFEST_CASES}
     smoke_cases = {key: cases.pop(key) for key in tuple(cases) if key.startswith(CORE_SMOKE_PREFIX)}
+    frozen_package = cases.pop(FROZEN_PACKAGE_CASE, None)
     corpus = {key: case for key, case in cases.items() if case["source"] == CORPUS_SOURCE}
     cases = {key: case for key, case in cases.items() if key not in corpus}
-    sys.path.insert(0, str(args.upstream))
-    accelerator = args.variant == ACCELERATOR_VARIANT
     if not accelerator:
         sys.modules["skylos_fast"] = None
-    else:
-        from phase03_reference import BASELINE
-        import tomllib
-
-        lock_digest = tomllib.loads(BASELINE.read_text(encoding="utf-8"))["accelerator"]["lockfile_sha256"]
-        verify_reference_accelerator(args.upstream, args.accelerator_wheel, lock_digest)
     from skylos.core.fast import FAST_AVAILABLE
 
     if FAST_AVAILABLE != accelerator:
@@ -1428,12 +1442,18 @@ def pytest_worker(args):
     report.update(manifest_results)
     smoke_results = replay_core_smoke(args, smoke_cases, scan_candidate) if smoke_cases else {}
     report.update(smoke_results)
+    if frozen_package is not None:
+        report[FROZEN_PACKAGE_CASE] = replay_frozen_package(
+            args, frozen_package, scan_candidate,
+            AssertionTrace(args.upstream, {frozen_package["source"]}),
+        )
     args.output.write_text(json.dumps(report), encoding="utf-8")
     return int(status) or int(
         benchmark is not None and report[BENCHMARK_CASE]["status"] != "passed"
         or any(result["status"] != "passed" for result in (
             *corpus_results.values(), *manifest_results.values(), *smoke_results.values(),
         ))
+        or frozen_package is not None and report[FROZEN_PACKAGE_CASE]["status"] != "passed"
     )
 
 
@@ -1505,6 +1525,8 @@ def write_receipt(args):
                         if mode == "reference" and variant["layer"] == "sdk" and args.fastapi_wheels is None
                         else WORKER_TIMEOUT_SECONDS
                     )
+                    if mode == "reference" and FROZEN_PACKAGE_CASE in cases:
+                        timeout = FROZEN_PACKAGE_REFERENCE_TIMEOUT_SECONDS
                     run = subprocess.run(command, cwd=args.upstream, env=env, timeout=timeout, check=False)
                     if run.returncode not in {0, 1}:
                         raise ValueError(f"{mode} conformance runner exited {run.returncode}")
@@ -1592,6 +1614,21 @@ def write_receipt(args):
             candidate_hashes = (candidate.get("smoke") or {}).get("fixture_sha256")
             if not original_hashes or original_hashes != candidate_hashes:
                 errors.append(f"{case_id}: standalone source bytes differ between replays")
+        if case_id == FROZEN_PACKAGE_CASE:
+            original_package = reference.get("frozen_package")
+            candidate_package = candidate.get("frozen_package")
+            result["frozen_package"] = {"reference": original_package, "candidate": candidate_package}
+            try:
+                parity = compare_frozen_package(original_package, candidate_package)
+            except ValueError as error:
+                errors.append(f"{case_id}: {error}")
+            else:
+                result["frozen_package"]["candidate_python_findings_match"] = parity
+                if parity is not None and result["reference_status"] == "passed":
+                    result["status"] = "passed" if parity else "failed"
+                    if parity:
+                        result["assertions"] = case["assertions"]
+                        result["prerequisites"] = dict.fromkeys(case["prerequisites"], "passed")
         if registered_engine_case(case_id, case):
             result["native_test"] = candidate.get("native_test")
         if (case_id == SDK_CLI_PARITY_CASE
