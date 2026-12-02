@@ -2723,6 +2723,7 @@ pub(super) fn statement_mentions_name(statement: &Statement, wanted: &str) -> bo
                     .any(mentions)
                 || suite_mentions(&definition.body)
         }
+        StatementKind::TypeAlias { name, .. } => name.text == wanted,
         StatementKind::Import(import) => import.local.text == wanted,
         StatementKind::ProviderWildcardImport(_) | StatementKind::ProjectWildcardImport { .. } => {
             true

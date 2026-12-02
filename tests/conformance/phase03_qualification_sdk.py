@@ -16,6 +16,7 @@ from phase03_registry import (
     type_abstentions, verify_cache_and_workers, verify_sdk_registry, verify_type_evidence,
 )
 from phase03_wildcards import SOURCE as WILDCARD_SOURCE, patch_wildcard_capture, wildcard_report
+from phase03_type_parameters import BRANCH_BASE, CLASS_BOUNDS, SDK_PROOF as TYPE_PARAMETER_SDK_PROOF
 
 SDK_SOURCE_ADMISSION = "installed-sdk-qualification-source-admission"
 DOCUMENTATION_SOURCE_PROOF = "installed-sdk-documentation-source-evidence"
@@ -540,6 +541,9 @@ def qualification_report(case, path, options, report, scan=None, *, allow_incomp
         report["analysis_summary"]["grep_verify"]["enabled"] is not options["grep_verify"]
     ):
         raise ValueError("Native scan did not preserve the pinned grep setting")
+    if TYPE_PARAMETER_SDK_PROOF in case.get("prerequisites", ()):
+        verify_type_parameter_fixture(key, target, options, report, scan)
+        verify_cache_worker_replay()
     if IMPORT_BINDING_CACHE_WORKER in case.get("prerequisites", ()) and scan is not None:
         verify_cache_worker_replay()
 
@@ -621,6 +625,41 @@ def qualification_report(case, path, options, report, scan=None, *, allow_incomp
         _verify_project_venv_report(target, report)
         verify_cache_worker_replay()
     return json.dumps(report)
+
+
+def verify_type_parameter_fixture(key, target, options, report, scan):
+    if options.get("conf") != 0 or options.get("grep_verify") is not False or scan is None:
+        raise ValueError("Type parameter qualification requires the original scan options and native controls")
+    names = {row["name"] for row in report["definitions"].values() if row["type"] == "type_parameter"}
+    unused = {(Path(row["file"]).name, row["full_name"]) for row in report["unused_imports"]}
+    if key == CLASS_BOUNDS:
+        if report["selected_paths"] != ["contract.py", "manager.py", "manager_runtime.py"]:
+            raise ValueError("Generic class bounds must scan the three original modules")
+        if options.get("trace_file") is not False or names != {
+            "contract.ParentClass.Inputs", "manager.Manager.ParentType", "manager_runtime.Manager.ParentType",
+        } or unused != {("manager_runtime.py", "os")}:
+            raise ValueError("Generic class bounds changed import reads or type parameter owners")
+    elif key == BRANCH_BASE:
+        if names != {"pkg.consumer.use.Values.active"} or unused != {("consumer.py", "pkg.left.convert")}:
+            raise ValueError("The class base read escaped its type parameter scope")
+        source_path = target / "pkg/consumer.py"
+        source = source_path.read_bytes()
+        original = b"    return Values\n"
+        if source.count(original) != 1:
+            raise ValueError("The pinned class base fixture lost its unique outer read control location")
+        with TemporaryDirectory(prefix="skarmory-type-parameter-outer-") as directory:
+            control = Path(directory).resolve()
+            for file in report["selected_paths"]:
+                path = control / file
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes((target / file).read_bytes())
+            (control / "pkg/consumer.py").write_bytes(source.replace(original, b"    return active, Values\n"))
+            control_report = scan(control, options)
+            _exact_coverage(control, control_report)
+            if any(row["full_name"] == "pkg.left.convert" for row in control_report["unused_imports"]):
+                raise ValueError("An independent runtime read did not retain the outer import")
+    else:
+        raise ValueError(f"Unexpected SDK type parameter case: {key}")
 
 
 def generated_import_fixture_prerequisite(case, path, options, report):

@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use skarmory_python::Location;
 use skarmory_python::phase02::{
     ComprehensionForm, ComprehensionIterator, Definition, DefinitionKind, DjangoBackendListEdit,
-    Expression, ExpressionKind, Import, Name, Statement, StatementKind, is_private_name,
+    Expression, ExpressionKind, Import, Name, Statement, StatementKind, TypeParameter,
+    is_private_name,
 };
 
 use super::config::{CONFIGURED_ENTRYPOINT, Entrypoint, EntrypointSuppression, FastapiRouterMode};
@@ -87,6 +88,9 @@ mod subclass_discovery;
 mod tensor_startup;
 mod terminal;
 mod traitlets;
+#[cfg(test)]
+mod type_parameter_tests;
+mod type_parameters;
 mod typing_generics;
 mod typing_protocols;
 mod wagtail;
@@ -131,6 +135,8 @@ enum Value {
     FrameworkCode(SymbolId),
     Provider(String),
     TypingTypeVariable,
+    NativeTypeParameter(SymbolId),
+    NativeTypeParameters(SymbolId),
     TypingGenericAlias,
     WarningPrintReplacement,
     WarningsContext,
@@ -549,6 +555,8 @@ enum Binding<'a> {
         before: Location,
     },
     Parameter,
+    TypeParameter(&'a TypeParameter, SymbolId),
+    TypeAlias,
     Deleted,
 }
 
@@ -1121,6 +1129,9 @@ pub(super) fn analyze_with_verification(
                 .iter()
                 .any(|file| file.facts.explicit_lazy_table_access),
         by_location: BTreeMap::new(),
+        type_parameters: BTreeMap::new(),
+        generic_base_owners: BTreeMap::new(),
+        annotation_scope: None,
         conditional_frame_calls: BTreeSet::new(),
         read: BTreeSet::new(),
         returned_callable_imports: BTreeSet::new(),
@@ -1490,6 +1501,9 @@ pub(super) fn analyze_with_verification(
 }
 
 struct Graph<'a> {
+    type_parameters: BTreeMap<SymbolId, Vec<SymbolId>>,
+    generic_base_owners: BTreeMap<(ScopeId, [usize; 2]), SymbolId>,
+    annotation_scope: Option<(ScopeId, SymbolId)>,
     files: &'a [AnalyzedFile],
     discovery: Option<&'a crate::preview_source::Project>,
     file_native_providers: BTreeSet<&'static str>,
@@ -1772,10 +1786,25 @@ impl<'a> Graph<'a> {
                         &definition.name,
                         Binding::Definition(definition, child),
                     );
+                    self.index_type_parameters(id, child, &definition.type_parameters);
+                    if !definition.type_parameters.is_empty() {
+                        for base in &definition.bases {
+                            self.generic_base_owners
+                                .insert((scope, position(base.at)), id);
+                        }
+                    }
                     for parameter in &definition.parameters {
                         self.bind(child, parameter, Binding::Parameter);
                     }
                     self.index(child, &definition.body);
+                }
+                StatementKind::TypeAlias {
+                    name,
+                    type_parameters,
+                    ..
+                } => {
+                    let id = self.bind(scope, name, Binding::TypeAlias);
+                    self.index_type_parameters(id, scope, type_parameters);
                 }
                 StatementKind::Import(import) => {
                     self.bind(scope, &import.local, Binding::Import(import));
@@ -2726,6 +2755,12 @@ impl<'a> Graph<'a> {
         // Compile-time mangling belongs to the lookup's lexical class,
         // including when lookup proceeds to a function outside that class.
         let key = self.lexical_binding_key(origin, name);
+        if let Some((scope, owner)) = self.annotation_scope
+            && scope == origin
+            && let Some(id) = self.find_type_parameter(owner, &key, name)
+        {
+            return LexicalBinding::Found(id);
+        }
         if let Some(owner) = self.scopes[origin].owner
             && let Binding::Definition(definition, _) = self.symbols[owner].binding
             && definition
@@ -2773,6 +2808,11 @@ impl<'a> Graph<'a> {
                     // in a branch omitted from the runtime binding index.
                     return LexicalBinding::UnboundLocal;
                 }
+            }
+            if let Some(owner) = row.owner
+                && let Some(id) = self.find_type_parameter(owner, &key, name)
+            {
+                return LexicalBinding::Found(id);
             }
             let Some(parent) = row.parent else {
                 return LexicalBinding::Missing;
@@ -2854,8 +2894,9 @@ impl<'a> Graph<'a> {
             Binding::Definition(def, _) if def.kind == DefinitionKind::Class => "class",
             Binding::Definition(..) => "function",
             Binding::Import(_) => "import",
-            Binding::Variable(..) | Binding::UnpackItem { .. } => "variable",
+            Binding::Variable(..) | Binding::UnpackItem { .. } | Binding::TypeAlias => "variable",
             Binding::Parameter => "parameter",
+            Binding::TypeParameter(..) => "type_parameter",
         };
         let file = &self.files[self.scopes[symbol.scope].file].path;
         let Location { line, column } = symbol.name.at;
@@ -2879,6 +2920,9 @@ impl<'a> Graph<'a> {
 
     fn full_name(&self, id: SymbolId) -> String {
         let symbol = &self.symbols[id];
+        if let Binding::TypeParameter(_, owner) = symbol.binding {
+            return format!("{}.{}", self.full_name(owner), symbol.name.text);
+        }
         let mut names = vec![symbol.name.text.as_str()];
         let mut scope = symbol.scope;
         while let Some(owner) = self.scopes[scope].owner {
@@ -3969,19 +4013,23 @@ impl<'a> Graph<'a> {
                 Value::Callable(Invocation::ordinary(id))
             }
             Binding::Variable(Some(value), before) => {
-                self.identity(scope, value, before, depth + 1)
+                self.in_binding_scope(|graph| graph.identity(scope, value, before, depth + 1))
             }
             Binding::UnpackItem {
                 value,
                 arity,
                 index,
                 before,
-            } => self
-                .literal_split_items(scope, value, before, depth + 1)
-                .filter(|items| items.len() == arity)
-                .and_then(|items| items.into_iter().nth(index))
-                .unwrap_or(Value::Unknown),
+            } => self.in_binding_scope(|graph| {
+                graph
+                    .literal_split_items(scope, value, before, depth + 1)
+                    .filter(|items| items.len() == arity)
+                    .and_then(|items| items.into_iter().nth(index))
+                    .unwrap_or(Value::Unknown)
+            }),
             Binding::Variable(None, _) => Value::Unknown,
+            Binding::TypeAlias => Value::Scalar,
+            Binding::TypeParameter(..) => Value::NativeTypeParameter(id),
             Binding::Deleted => Value::DeletedModuleBinding,
             Binding::Parameter => {
                 if self
@@ -5245,6 +5293,29 @@ impl<'a> Graph<'a> {
             base
         };
         match base {
+            Value::Callable(invocation)
+                if name == "__type_params__"
+                    && !invocation.verified
+                    && self.type_parameters.contains_key(&invocation.target)
+                    && (!self.is_class(invocation.target)
+                        || !self.has_unmodeled_class_write(invocation.target)
+                            && self
+                                .class_discovery_writes(invocation.target, access.0)
+                                .is_empty()
+                            && self
+                                .class_member_at(invocation.target, name, depth + 1, Some(access))
+                                .is_none()) =>
+            {
+                Value::NativeTypeParameters(invocation.target)
+            }
+            Value::NativeTypeParameter(id) if name == "__name__" => {
+                Value::Text(self.symbols[id].name.text.clone())
+            }
+            Value::NativeTypeParameter(id)
+                if matches!(name, "__bound__" | "__constraints__" | "__default__") =>
+            {
+                self.native_type_metadata(id, name, access)
+            }
             Value::Module(file) if name == "__dict__" && self.is_wildcard_module(file) => {
                 Value::ModuleNamespace(file)
             }
@@ -6252,6 +6323,21 @@ impl<'a> Graph<'a> {
         before: Location,
         depth: usize,
     ) -> Value {
+        if let Some(&owner) = self.generic_base_owners.get(&(scope, position(base.at)))
+            && self.annotation_scope != Some((scope, owner))
+        {
+            return self.with_annotation_scope(scope, owner, |graph| {
+                graph.class_base(scope, base, before, depth)
+            });
+        }
+        if let ExpressionKind::Subscript { value, index } = &base.kind
+            && self
+                .annotation_scope
+                .is_some_and(|(header, _)| header == scope)
+            && let Some(provider) = self.native_generic_builtin(scope, value, index, before)
+        {
+            return Value::Provider(provider);
+        }
         if self.phase03
             && matches!(&base.kind, ExpressionKind::Name(name) if name == "type"
                 && matches!(self.lexical_binding(scope, name, before, true), LexicalBinding::Missing))
@@ -6585,6 +6671,17 @@ impl<'a> Graph<'a> {
         depth: usize,
         evaluation: ValueEvaluation<'a>,
     ) -> Value {
+        // Several class models probe bases outside the statement walk. The
+        // expression still belongs to the declaring class's annotation scope.
+        if let Some(&owner) = self
+            .generic_base_owners
+            .get(&(scope, position(expression.at)))
+            && self.annotation_scope != Some((scope, owner))
+        {
+            return self.with_annotation_scope(scope, owner, |graph| {
+                graph.expression_value(scope, expression, before, depth, evaluation)
+            });
+        }
         if depth >= MAX_BINDING_CHAIN {
             self.issue(
                 self.scopes[scope].file,
@@ -8040,6 +8137,13 @@ impl<'a> Graph<'a> {
                     return recurse(self, stored);
                 }
                 let value = recurse(self, value);
+                if let Value::NativeTypeParameters(owner) = value
+                    && let ExpressionKind::Scalar(Some(index)) = index.kind
+                {
+                    return self
+                        .native_type_parameter_at(owner, index)
+                        .map_or(Value::Unknown, Value::NativeTypeParameter);
+                }
                 if self.is_current_command_module(scope, &value, index, before) {
                     return Value::Module(scope);
                 }
@@ -11042,6 +11146,16 @@ impl<'a> Graph<'a> {
                     return;
                 }
                 let key = self.identity(scope, index, before, 0);
+                if matches!((&mapping, &index.kind), (Value::NativeTypeParameters(owner), ExpressionKind::Scalar(Some(index))) if self.native_type_parameter_at(*owner, *index).is_some())
+                    || self
+                        .annotation_scope
+                        .is_some_and(|(header, _)| header == scope)
+                        && self
+                            .native_generic_builtin(scope, value, index, before)
+                            .is_some()
+                {
+                    return;
+                }
                 if self.read_only_registries
                     && let (Value::Mapping(items), Value::Text(key)) = (&mapping, &key)
                     && items
@@ -12352,6 +12466,18 @@ impl<'a> Graph<'a> {
                 .facts
                 .postponed_annotations;
         match &expr.kind {
+            ExpressionKind::Name(name)
+                if !evaluated
+                    && self
+                        .annotation_scope
+                        .is_some_and(|(header, _)| header == scope) =>
+            {
+                self.read_quoted_annotation_imports(scope, name, before, expr.at);
+                let value = self.probe_identity(scope, expr, before);
+                if let Value::Callable(Invocation { target, .. }) = value {
+                    self.edge(scope, target, "type_reference", "possible");
+                }
+            }
             ExpressionKind::Subscript { value, index } if self.phase03 => {
                 if evaluated
                     && let Value::Callable(invocation) = self.probe_identity(scope, value, before)
@@ -12590,18 +12716,26 @@ impl<'a> Graph<'a> {
                         self.rejected_django_callbacks.insert(target);
                         return true;
                     }
-                    for (index, annotation) in definition.annotations.iter().enumerate() {
-                        self.annotation(scope, annotation, at, true);
-                        if self.phase03
-                            && index < definition.parameter_annotation_count
-                            && !self.files[self.scopes[scope].file]
-                                .facts
-                                .postponed_annotations
-                        {
-                            let metadata = self.fastapi_annotation_metadata(scope, at, annotation);
-                            self.record_fastapi_dependency(target, annotation, metadata);
+                    self.with_annotation_scope(scope, target, |graph| {
+                        graph.read_type_parameter_annotations(
+                            scope,
+                            at,
+                            &definition.type_parameters,
+                        );
+                        for (index, annotation) in definition.annotations.iter().enumerate() {
+                            graph.annotation(scope, annotation, at, true);
+                            if graph.phase03
+                                && index < definition.parameter_annotation_count
+                                && !graph.files[graph.scopes[scope].file]
+                                    .facts
+                                    .postponed_annotations
+                            {
+                                let metadata =
+                                    graph.fastapi_annotation_metadata(scope, at, annotation);
+                                graph.record_fastapi_dependency(target, annotation, metadata);
+                            }
                         }
-                    }
+                    });
                     for expression in &definition.defaults {
                         self.walk(scope, expression, at);
                         if self.phase03 {
@@ -12616,8 +12750,10 @@ impl<'a> Graph<'a> {
                             || self.declare_native_enum(target)
                             || self.record_django_choice_declaration(target));
                     for base in &definition.bases {
-                        self.walk(scope, base, at);
-                        let value = self.class_base(scope, base, at, 0);
+                        let value = self.with_annotation_scope(scope, target, |graph| {
+                            graph.walk(scope, base, at);
+                            graph.class_base(scope, base, at, 0)
+                        });
                         valid_bases &= !matches!(value, Value::MissingFrameworkMember);
                         if let Value::Callable(Invocation { target: id, .. }) = value {
                             self.edge(scope, id, "base_class", "certain");
@@ -12629,7 +12765,9 @@ impl<'a> Graph<'a> {
                     if definition.kind == DefinitionKind::Class {
                         if self.phase03 {
                             if let Some(expression) = &definition.metaclass {
-                                self.walk(scope, expression, at);
+                                self.with_annotation_scope(scope, target, |graph| {
+                                    graph.walk(scope, expression, at)
+                                });
                             }
                             if valid_bases {
                                 self.apply_metaclass(scope, target, at);
@@ -12684,6 +12822,17 @@ impl<'a> Graph<'a> {
                     {
                         self.instance_receivers.insert(receiver, class);
                     }
+                }
+                StatementKind::TypeAlias {
+                    name,
+                    type_parameters,
+                    value,
+                } => {
+                    let target = self.by_location[&(scope, name.at.line, name.at.column)];
+                    self.with_annotation_scope(scope, target, |graph| {
+                        graph.read_type_parameter_annotations(scope, at, type_parameters);
+                        graph.annotation(scope, value, at, false);
+                    });
                 }
                 StatementKind::Assign {
                     names,
@@ -17831,7 +17980,7 @@ impl<'a> Graph<'a> {
                 {
                     (Category::Import, "SKY-U002", 100, "binding_is_unread")
                 }
-                Binding::Variable(_, _) | Binding::UnpackItem { .. }
+                Binding::Variable(_, _) | Binding::UnpackItem { .. } | Binding::TypeAlias
                     if !self.read.contains(&id)
                         && !self.declaration_contracts.contains_key(&id)
                         && !(self.framework_fields.contains(&id)
@@ -18047,6 +18196,20 @@ impl<'a> Graph<'a> {
             findings,
             definitions,
             evidence: retained,
+            #[cfg(test)]
+            read_imports: self
+                .read
+                .iter()
+                .filter_map(|&id| {
+                    let Binding::Import(import) = self.symbols[id].binding else {
+                        return None;
+                    };
+                    Some(import.member.as_ref().map_or_else(
+                        || import.module.clone(),
+                        |member| format!("{}.{member}", import.module),
+                    ))
+                })
+                .collect(),
             unreachable_function_evidence,
             fastapi_route_declarations,
             #[cfg(test)]
@@ -18191,12 +18354,21 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
         .parameters
         .iter()
         .map(|p| p.text.as_str())
+        .chain(
+            definition
+                .type_parameters
+                .iter()
+                .map(|p| p.name.text.as_str()),
+        )
         .collect();
     let mut nested_reads = BTreeSet::new();
     let mut expressions = Vec::new();
     let mut statements: Vec<_> = definition.body.iter().collect();
     while let Some(statement) = statements.pop() {
         match &statement.kind {
+            StatementKind::TypeAlias { name, .. } => {
+                assigned.insert(name.text.as_str());
+            }
             StatementKind::Define(child) => {
                 assigned.insert(child.name.text.as_str());
                 if let Some(target) = &child.default_binding {
@@ -18526,6 +18698,7 @@ fn suite_binds_name(body: &[Statement], name: &str) -> bool {
                     .is_some_and(|target| target.text == name)
         }
         StatementKind::Import(import) => import.local.text == name,
+        StatementKind::TypeAlias { name: alias, .. } => alias.text == name,
         StatementKind::ProviderWildcardImport(imports) => {
             imports.iter().any(|import| import.local.text == name)
         }

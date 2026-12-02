@@ -15,6 +15,13 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from phase03_type_parameters import (
+    ENGINE_CASES as TYPE_PARAMETER_CASES,
+    ENGINE_PROOF as TYPE_PARAMETER_PROOF,
+    ENGINE_TEST as TYPE_PARAMETER_TEST,
+    SOURCE as TYPE_PARAMETER_SOURCE,
+    replay_type_parameter_engine,
+)
 from phase03_wildcards import SOURCE as WILDCARD_SOURCE
 from phase03_class_engine import (
     PROOF as CLASS_BINDING_PROOF, TEST as CLASS_BINDING_TEST, class_engine_case, replay_class_engine,
@@ -298,6 +305,7 @@ TRACED_ENGINE_CASES = {
     *INCLUDE_CASES, *TRUTH_CASES, *EXTERNAL_CASES, *LAZY_CASES, *DEPRECATION_CASES,
     BUDGET_CASE, CLICK_CASE, ENTRYPOINT_CASE, WILDCARD_INDEX_CASE, *WILDCARD_FACTORY_CASES,
     *REGISTRY_CASES, *TYPE_ENGINE_CASES, *DISPATCH_ENGINE_CASES, *MODULE_LOADER_CASES,
+    *TYPE_PARAMETER_CASES,
 }
 ENGINE_CASES = {CASE, IMPORT_ROOT_CASE, *TRACED_ENGINE_CASES, *EXCEPTION_CONTROLS}
 ROOT = Path(__file__).resolve().parents[2]
@@ -1374,6 +1382,9 @@ def engine_case(args, key, case, env, trace=None):
     elif key in TYPE_ENGINE_CASES:
         source_file, _, _, assertions, inputs = TYPE_ENGINE_CASES[key]
         prerequisites, test = [inputs, TYPE_PROOF], REGISTRY_TEST
+    elif key in TYPE_PARAMETER_CASES:
+        assertions, _ = TYPE_PARAMETER_CASES[key]
+        source_file, prerequisites, test = TYPE_PARAMETER_SOURCE, [TYPE_PARAMETER_PROOF], TYPE_PARAMETER_TEST
     elif key in DISPATCH_ENGINE_CASES:
         _, _, assertions = DISPATCH_ENGINE_CASES[key]
         source_file, prerequisites, test = key.split("::", 1)[0], [DISPATCH_ENGINE_PROOF], DISPATCH_ENGINE_TEST
@@ -1433,6 +1444,8 @@ def engine_case(args, key, case, env, trace=None):
             outcome, fixtures, details = replay_registry(key, source, fixture, argv, env, trace)
         elif key in TYPE_ENGINE_CASES:
             outcome, fixtures, details = replay_type_engine(key, source, fixture, argv, env, trace)
+        elif key in TYPE_PARAMETER_CASES:
+            outcome, fixtures, details = replay_type_parameter_engine(key, source, fixture, argv, env, trace)
         elif key in DISPATCH_ENGINE_CASES:
             outcome, fixtures, details = replay_dispatch_engine(key, source, fixture, argv, env, trace)
         elif public_api_engine_case(key, case):

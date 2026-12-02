@@ -344,14 +344,27 @@ impl<'a> Python<'a> {
                     self.expression(registration, &bindings);
                 }
                 Stmt::Define(definition) => {
-                    for expression in definition
-                        .decorators
-                        .iter()
-                        .chain(&definition.defaults)
-                        .chain(&definition.annotations)
-                        .chain(&definition.bases)
-                    {
+                    for expression in definition.decorators.iter().chain(&definition.defaults) {
                         self.expression(expression, &bindings);
+                    }
+                    let scoped_bindings;
+                    let type_scope = if definition.type_parameters.is_empty() {
+                        &bindings
+                    } else {
+                        scoped_bindings = bindings
+                            .iter()
+                            .map(|(&key, value)| (key, value.clone()))
+                            .chain(
+                                definition
+                                    .type_parameters
+                                    .iter()
+                                    .map(|p| (p.name.text.as_str(), None)),
+                            )
+                            .collect();
+                        &scoped_bindings
+                    };
+                    for expression in definition.annotations.iter().chain(&definition.bases) {
+                        self.expression(expression, type_scope);
                     }
                     if let (Some(target), [value]) =
                         (&definition.default_binding, definition.defaults.as_slice())
@@ -368,6 +381,9 @@ impl<'a> Python<'a> {
                         }
                     }
                     bindings.insert(&definition.name.text, None);
+                }
+                Stmt::TypeAlias { name, .. } => {
+                    bindings.insert(&name.text, None);
                 }
                 Stmt::If {
                     test,
@@ -488,6 +504,9 @@ impl<'a> Python<'a> {
         for statement in body {
             if let Stmt::Define(definition) = &statement.kind {
                 let mut inner = bindings.clone();
+                for parameter in &definition.type_parameters {
+                    inner.insert(&parameter.name.text, None);
+                }
                 for parameter in &definition.parameters {
                     inner.insert(&parameter.text, None);
                 }
@@ -896,6 +915,9 @@ fn shadow<'a>(body: &'a [Statement], bindings: &mut Bindings<'a>) {
             }
             Stmt::Import(import) => {
                 bindings.insert(&import.local.text, None);
+            }
+            Stmt::TypeAlias { name, .. } => {
+                bindings.insert(&name.text, None);
             }
             Stmt::If {
                 body, otherwise, ..

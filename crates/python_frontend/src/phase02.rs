@@ -1,4 +1,4 @@
-//! Serializable source facts for the bounded Python 3.11 compatibility profile.
+//! Serializable source facts for the bounded Python compatibility profiles.
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ruff_python_ast::{
     Alias, BoolOp, CmpOp, ElifElseClause, ExceptHandler, Expr, ExprContext,
     InterpolatedStringElement, Mod, Operator, Pattern, Stmt, StmtFor, StmtFunctionDef, StmtTry,
-    UnaryOp,
+    TypeParam, TypeParams, UnaryOp,
 };
 use ruff_python_ast::{
     token::TokenKind,
@@ -15,7 +15,8 @@ use ruff_python_ast::{
 use ruff_text_size::{Ranged, TextSize};
 use serde::{Deserialize, Serialize};
 
-use crate::{FrontendError, Lines, Location, parse_source};
+use crate::{FrontendError, Lines, Location, parse_source_for_version};
+pub use ruff_python_ast::PythonVersion;
 
 mod unreachable;
 pub use unreachable::UnreachableTail;
@@ -168,6 +169,11 @@ pub struct Statement {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum StatementKind {
     Define(Definition),
+    TypeAlias {
+        name: Name,
+        type_parameters: Vec<TypeParameter>,
+        value: Expression,
+    },
     Import(Import),
     ProviderWildcardImport(Vec<Import>),
     ProjectWildcardImport {
@@ -375,6 +381,8 @@ pub struct Definition {
     pub annotations: Vec<Expression>,
     pub parameter_annotation_count: usize,
     pub bases: Vec<Expression>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_parameters: Vec<TypeParameter>,
 }
 
 impl Definition {
@@ -394,6 +402,13 @@ pub enum DefinitionKind {
 pub struct Name {
     pub text: String,
     pub at: Location,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TypeParameter {
+    pub name: Name,
+    pub bound: Option<Expression>,
+    pub default: Option<Expression>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -911,16 +926,28 @@ pub struct ComprehensionIterator {
 
 /// Extract Rust-owned facts and comment locations from the same parsed snapshot.
 pub fn extract(source: &str) -> Result<ModuleFacts, FrontendError> {
-    extract_module(source, false)
+    extract_module(source, false, PythonVersion::PY311)
 }
 
 /// Preserve a top-level project wildcard for finite source resolution.
 pub fn extract_with_project_wildcards(source: &str) -> Result<ModuleFacts, FrontendError> {
-    extract_module(source, true)
+    extract_phase03_for_version(source, PythonVersion::PY313)
 }
 
-fn extract_module(source: &str, project_wildcards: bool) -> Result<ModuleFacts, FrontendError> {
-    let (parsed, lines) = parse_source(source)?;
+/// Extract Phase 0.3 facts using a specified source grammar for conformance.
+pub fn extract_phase03_for_version(
+    source: &str,
+    target: PythonVersion,
+) -> Result<ModuleFacts, FrontendError> {
+    extract_module(source, true, target)
+}
+
+fn extract_module(
+    source: &str,
+    project_wildcards: bool,
+    target: PythonVersion,
+) -> Result<ModuleFacts, FrontendError> {
+    let (parsed, lines) = parse_source_for_version(source, target)?;
     let Mod::Module(syntax) = parsed.syntax() else {
         unreachable!("module mode always produces a module AST");
     };
@@ -2409,6 +2436,7 @@ impl Lowering<'_> {
                         annotations,
                         parameter_annotation_count,
                         bases: Vec::new(),
+                        type_parameters: self.type_parameters(node.type_params.as_deref(), next)?,
                     })
                 }
                 Stmt::ClassDef(node)
@@ -2512,7 +2540,20 @@ impl Lowering<'_> {
                             .map(|args| self.expressions(&args.args, next))
                             .transpose()?
                             .unwrap_or_default(),
+                        type_parameters: self.type_parameters(node.type_params.as_deref(), next)?,
                     })
+                }
+                Stmt::TypeAlias(node) if self.4 => {
+                    let Expr::Name(name) = node.name.as_ref() else {
+                        return Err(self
+                            .0
+                            .unsupported(statement, "type alias requires a source name"));
+                    };
+                    StatementKind::TypeAlias {
+                        name: self.binding_name(name.id.as_str(), name)?,
+                        type_parameters: self.type_parameters(node.type_params.as_deref(), next)?,
+                        value: self.annotation(&node.value, next)?,
+                    }
                 }
                 Stmt::Assign(node) => {
                     if self.4
@@ -3109,6 +3150,41 @@ impl Lowering<'_> {
         Ok(result)
     }
 
+    fn type_parameters(
+        &self,
+        parameters: Option<&TypeParams>,
+        depth: usize,
+    ) -> Result<Vec<TypeParameter>, FrontendError> {
+        let mut names = BTreeSet::new();
+        parameters
+            .into_iter()
+            .flat_map(|parameters| parameters.iter())
+            .map(|parameter| {
+                let (name, bound, default) = match parameter {
+                    TypeParam::TypeVar(node) => {
+                        (&node.name, node.bound.as_deref(), node.default.as_deref())
+                    }
+                    TypeParam::TypeVarTuple(node) => (&node.name, None, node.default.as_deref()),
+                    TypeParam::ParamSpec(node) => (&node.name, None, node.default.as_deref()),
+                };
+                if !names.insert(name.as_str()) {
+                    return Err(self
+                        .0
+                        .error("parse_error", name, "duplicate type parameter name"));
+                }
+                Ok(TypeParameter {
+                    name: self.binding_name(name.as_str(), name)?,
+                    bound: bound
+                        .map(|value| self.annotation(value, depth))
+                        .transpose()?,
+                    default: default
+                        .map(|value| self.annotation(value, depth))
+                        .transpose()?,
+                })
+            })
+            .collect()
+    }
+
     fn annotation(&self, expression: &Expr, depth: usize) -> Result<Expression, FrontendError> {
         self.check(expression, depth)?;
         let descend = |node: &Expr| self.annotation(node, depth + 1);
@@ -3137,6 +3213,7 @@ impl Lowering<'_> {
             }
             Expr::Tuple(node) => node.elts.iter().map(descend).collect::<Result<_, _>>()?,
             Expr::List(node) => node.elts.iter().map(descend).collect::<Result<_, _>>()?,
+            Expr::Starred(node) if self.4 => vec![descend(&node.value)?],
             _ => return self.expression(expression, depth),
         };
         Ok(Expression {

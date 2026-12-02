@@ -18,11 +18,14 @@ impl<'a> Graph<'a> {
             let [base] = class.bases.as_slice() else {
                 continue;
             };
+            let scope = symbol.scope;
             if class.kind != DefinitionKind::Class
                 || class.has_class_keywords()
                 || !class.decorators.is_empty()
                 || self
-                    .protocol_origin(symbol.scope, base, class.name.at, 0)
+                    .with_annotation_scope(scope, id, |graph| {
+                        graph.protocol_origin(scope, base, class.name.at, 0)
+                    })
                     .is_none()
             {
                 continue;

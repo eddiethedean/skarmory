@@ -17,7 +17,7 @@ jobs:
   verify-dead-code:
     name: ${{ inputs.strict && 'Verify full compatibility' || 'Verify mapped compatibility' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     env:
       DEAD_CODE_GATE_REQUIRED: ${{ inputs.strict }}
       DEAD_CODE_SDK_VARIANT: linux-x86_64-cp311-python-sdk
@@ -25,6 +25,9 @@ jobs:
       DEAD_CODE_SDK_ACCELERATOR_VARIANT: linux-x86_64-cp311-python-and-skylos-fast-sdk
       DEAD_CODE_CLI_VARIANT: linux-x86_64-cp311-python-cli
       DEAD_CODE_ENGINE_VARIANT: linux-x86_64-cp311-python-engine
+      DEAD_CODE_SDK_PY312_VARIANT: linux-x86_64-cp312-python-sdk
+      DEAD_CODE_ENGINE_PY312_VARIANT: linux-x86_64-cp312-python-engine
+      DEAD_CODE_ENGINE_PY313_VARIANT: linux-x86_64-cp313-python-engine
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -123,6 +126,47 @@ jobs:
             --artifact "$engine" \
             --candidate-revision "$(git rev-parse HEAD)" \
             --output phase03-evidence/engine.receipt.json
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        id: python312
+        with:
+          python-version: '3.12'
+          update-environment: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        id: python313
+        with:
+          python-version: '3.13'
+          update-environment: false
+      - name: Qualify type parameters on CPython 3.12 and 3.13
+        shell: bash
+        env:
+          PYTHON312: ${{ steps.python312.outputs.python-path }}
+          PYTHON313: ${{ steps.python313.outputs.python-path }}
+        run: |
+          shopt -s nullglob
+          wheels=(phase03-wheel/*.whl)
+          test "${#wheels[@]}" -eq 1
+          sdk_environment="$RUNNER_TEMP/phase03-sdk-312"
+          "$PYTHON312" -m venv "$sdk_environment"
+          "$sdk_environment/bin/python" -m pip install --no-deps "${wheels[0]}"
+          reference312="$RUNNER_TEMP/phase03-reference-312"
+          reference313="$RUNNER_TEMP/phase03-reference-313"
+          UV_PROJECT_ENVIRONMENT="$reference312" uv sync --directory phase03-skylos \
+            --python "$PYTHON312" --frozen --extra test --no-install-project
+          UV_PROJECT_ENVIRONMENT="$reference313" uv sync --directory phase03-skylos \
+            --python "$PYTHON313" --frozen --extra test --no-install-project
+          engine=$(<phase03-evidence/engine.path)
+          revision=$(git rev-parse HEAD)
+          common=(--upstream phase03-skylos --inventory tests/conformance/phase03-inventory.toml
+                  --candidate-revision "$revision")
+          "$reference312/bin/python" tests/conformance/run_phase03_seed.py "${common[@]}" \
+            --variant "$DEAD_CODE_SDK_PY312_VARIANT" --artifact "${wheels[0]}" \
+            --sdk-python "$sdk_environment/bin/python" --output phase03-evidence/sdk-py312.receipt.json
+          "$reference312/bin/python" tests/conformance/run_phase03_seed.py "${common[@]}" \
+            --variant "$DEAD_CODE_ENGINE_PY312_VARIANT" --artifact "$engine" \
+            --output phase03-evidence/engine-py312.receipt.json
+          "$reference313/bin/python" tests/conformance/run_phase03_seed.py "${common[@]}" \
+            --variant "$DEAD_CODE_ENGINE_PY313_VARIANT" --artifact "$engine" \
+            --output phase03-evidence/engine-py313.receipt.json
       - name: Record frozen Python reachability reference results
         working-directory: phase03-skylos-frozen
         env:
@@ -327,7 +371,10 @@ jobs:
           for error in report["errors"]:
               if error != "the case and variant inventory is not complete":
                   raise SystemExit(error)
-          for layer in ("SDK", "SDK_FASTAPI", "SDK_ACCELERATOR", "CLI", "ENGINE"):
+          for layer in (
+              "SDK", "SDK_FASTAPI", "SDK_ACCELERATOR", "CLI", "ENGINE",
+              "SDK_PY312", "ENGINE_PY312", "ENGINE_PY313",
+          ):
               variant = os.environ[f"DEAD_CODE_{layer}_VARIANT"]
               expected = {
                   case_id

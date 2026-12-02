@@ -103,6 +103,7 @@ from phase03_qualification_sdk import (
     qualification_report,
     validate_sdk_scope,
 )
+from phase03_type_parameters import SDK_PROOF as TYPE_PARAMETER_SDK_PROOF
 from phase03_dispatch import DISPATCH_PROOF, FINITE_FIXTURES, FINITE_SOURCE, UNRESOLVED_RECEIVER, dispatch_receipt
 from phase03_registry import (
     PINNED_INPUTS as REGISTRY_INPUTS, SDK_PREFIX as REGISTRY_PREFIX, SDK_PROOF as REGISTRY_PROOF,
@@ -1073,6 +1074,8 @@ def pytest_worker(args):
                     qualification.add(SDK_SOURCE_ADMISSION)
                     if DOCUMENTATION_SOURCE_PROOF in case["prerequisites"]:
                         qualification.add(DOCUMENTATION_SOURCE_PROOF)
+                    if TYPE_PARAMETER_SDK_PROOF in case["prerequisites"]:
+                        qualification.add(TYPE_PARAMETER_SDK_PROOF)
                     qualification.update(
                         generated_import_fixture_prerequisite(case, path, options, report)
                     )

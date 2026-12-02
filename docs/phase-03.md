@@ -179,6 +179,20 @@ literal markup, and changelog references remain controls. This evidence is
 separate from source declaration locations and does not imply that the callable
 was executed.
 
+### Python type parameters
+
+The Phase 0.3 dead-code profile recognizes Python 3.12 type aliases and
+generic classes and functions, and Python 3.13 type parameter defaults.
+Its native parser uses the Python 3.13 source grammar on every supported
+SDK interpreter and in the standalone CLI. The Phase 0.2 profile keeps
+its Python 3.11 grammar.
+
+Type parameter names belong to their declaration. Bounds, type parameter
+defaults, annotations, and generic class bases use that scope. Decorators
+and ordinary function defaults use the surrounding scope. The release
+inventory separately qualifies a default injected into the original
+CPython 3.12 AST and a default written in Python 3.13 source.
+
 ### Unused Python dependencies
 
 Enable Python `SKY-U005` with `skarmory --profile skylos-0.3 --quality .`,
