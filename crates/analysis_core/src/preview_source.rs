@@ -46,6 +46,7 @@ pub(super) struct Project {
     search: Vec<PathBuf>,
     files_by_path: BTreeMap<PathBuf, usize>,
     directories: BTreeMap<PathBuf, DirectoryEntries>,
+    git_visibility: Option<BTreeSet<PathBuf>>,
     ambiguous: BTreeSet<usize>,
     include_javascript: bool,
     extended_python: bool,
@@ -223,6 +224,7 @@ fn discover_selected(
         search: Vec::new(),
         files_by_path: BTreeMap::new(),
         directories: BTreeMap::new(),
+        git_visibility: None,
         ambiguous: BTreeSet::new(),
         include_javascript,
         extended_python: phase03,
@@ -263,6 +265,14 @@ fn discover_selected(
     } else {
         input.clone()
     };
+    if phase03 && !input_file {
+        match project.git_visible_sources() {
+            Ok(paths) => project.git_visibility = paths,
+            Err(error) => project
+                .issues
+                .push(Issue::new("git_source_discovery_error", ".", error)),
+        }
+    }
 
     let entry_path = project.entry_path(input_file.then_some(&input), entry);
     let mut search = Vec::new();
@@ -550,6 +560,22 @@ impl Project {
                 }
                 continue;
             }
+            if !kind.is_dir()
+                && self.admits_source(entry.file_name(), extensions)
+                && let Some(visible) = &self.git_visibility
+                && path
+                    .strip_prefix(&self.base)
+                    .is_ok_and(|relative| !visible.contains(relative))
+            {
+                let label = self.label(path);
+                if !selection.is_some_and(|selection| selection.explicitly_includes(&label)) {
+                    self.exclusions.push(Exclusion {
+                        path: label,
+                        reason: "gitignore",
+                    });
+                    continue;
+                }
+            }
             if kind.is_symlink() {
                 if entry.depth() == 0 {
                     self.issues.push(Issue::new(
@@ -830,6 +856,17 @@ impl Project {
 
     pub(super) fn verify(&self, stamps: impl IntoIterator<Item = Option<Stamp>>) -> Vec<Issue> {
         let mut issues = Vec::new();
+        if let Some(visible) = &self.git_visibility
+            && !self
+                .git_visible_sources()
+                .is_ok_and(|current| current.as_ref() == Some(visible))
+        {
+            issues.push(Issue::new(
+                "source_changed",
+                ".",
+                "Git source selection changed during analysis",
+            ));
+        }
         for (file, stamp) in self.files.iter().zip(stamps) {
             if let Some(stamp) = stamp
                 && !fs::symlink_metadata(&file.path)
@@ -1365,6 +1402,20 @@ impl Project {
         )
     }
 
+    fn git_visible_sources(
+        &self,
+    ) -> Result<Option<BTreeSet<PathBuf>>, crate::phase02::ConfigError> {
+        crate::phase02::workflow::git::source_visibility(&self.base).map(|visible| {
+            visible.map(|mut paths| {
+                paths.retain(|path| {
+                    path.file_name()
+                        .is_some_and(|name| self.admits_source(name, None))
+                });
+                paths
+            })
+        })
+    }
+
     pub(super) fn javascript_context(&self) -> impl Iterator<Item = PathBuf> + '_ {
         self.discovered_paths(|name, _| is_javascript_context(name))
     }
@@ -1762,13 +1813,27 @@ pub(super) fn read_snapshot(
     label: &str,
     discovered: Option<&Stamp>,
 ) -> Result<(Vec<u8>, Stamp), Issue> {
+    read_snapshot_bounded(path, label, discovered, source::MAX_SOURCE_BYTES)
+}
+
+pub(super) fn read_snapshot_bounded(
+    path: &Path,
+    label: &str,
+    discovered: Option<&Stamp>,
+    limit: u64,
+) -> Result<(Vec<u8>, Stamp), Issue> {
     inspect_snapshot(path, label, discovered, |file, length| {
         let mut bytes = Vec::new();
-        file.take(source::MAX_SOURCE_BYTES + 1)
+        file.take(limit.saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|error| Issue::new("read_error", label, error))?;
-        if bytes.len() as u64 > source::MAX_SOURCE_BYTES {
-            return Err(Issue::new("source_limit", label, "source exceeds 1 MiB"));
+        if bytes.len() as u64 > limit {
+            let message = if limit == source::MAX_SOURCE_BYTES {
+                "source exceeds 1 MiB".to_owned()
+            } else {
+                format!("source exceeds {limit} bytes")
+            };
+            return Err(Issue::new("source_limit", label, message));
         }
         if bytes.len() as u64 != length {
             return Err(Issue::new(

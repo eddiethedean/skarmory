@@ -30,6 +30,7 @@ _RUST_TEST = "test_rust_dead_code_is_experimental_and_hidden_by_default"
 _RUST_CASE = f"{_RUST_SOURCE}::{_RUST_TEST}"
 _RUST_ASSERTION = 204
 _RUST_OMITTED = (205, 207, 208, 214, 215, 216)
+_HIDDEN_PARAMETERS = f"{_RUST_SOURCE}::test_unused_parameters_are_hidden_by_default_with_a_count"
 _PRAGMA_CASE = "test/test_dispatched_hook_precision.py::test_ignored_unused_method_does_not_protect_its_helper["
 _HOOK_CASES = (
     "test/test_dispatched_hook_precision.py::test_dead_magic_method_does_not_protect_its_helper[",
@@ -180,6 +181,8 @@ def patch_sdk_analysis(patch, item, analyze):
 
     if item.nodeid == _RUST_CASE:
         patch.setattr(item, "obj", _python_part_of_rust_test(item.obj))
+    if item.nodeid == _HIDDEN_PARAMETERS:
+        patch.setattr(item.module, "scope_note_lines", lambda report: report["analysis_summary"].get("scope_notes", []))
     for name, value in list(vars(item.module).items()):
         if value is original:
             patch.setattr(item.module, name, analyze_function)

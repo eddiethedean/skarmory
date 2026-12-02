@@ -236,6 +236,16 @@ Native discovery also agrees with both pinned backends for the empty
 directory, single Python source, nested exclusions, and frozen package
 controls. The mixed-extension control admits the exact Python, Go,
 TypeScript and TSX allowlist without invoking language analysis.
+Directory scans in a Git worktree retain tracked sources and account for
+ignored untracked sources as exclusions. Explicit file targets and configured
+force-includes can still select an ignored Python source. The pinned source
+admission replay exercises the exact byte limit, excess bytes, and symlinks
+through the native snapshot reader.
+
+Complete project scans report the number of unused parameters hidden by the
+confidence filter when a signature-capped finding would otherwise be listed.
+Lowering the threshold to 50 restores those findings, with the signature
+confidence factor recorded separately from their findings classification.
 
 Complete directory scans expose a static import graph summary under
 `analysis_summary.static_import_graph`. The summary records conventional
@@ -253,9 +263,10 @@ inputs. The two reference backends agreed on the original mixed-language
 finding comparison and its Python projection. The frozen Linux reference
 build supplies the pinned Skylos Go engine to both reference backends.
 The local native replay selected all 1,065 Python sources and extracted
-186. The frontend now lowers bounded set literals and resolves membership
-where it can prove builtin hashing and equality. Unsupported constructs
-in the other 879 sources still block candidate finding parity.
+203. The frontend lowers bounded set literals and resolves membership where
+it can prove builtin hashing and equality. It also models a single builtin
+exception handler around a bounded statement. Unsupported constructs
+in the other 862 sources still block candidate finding parity.
 
 ### Unused Python dependencies
 

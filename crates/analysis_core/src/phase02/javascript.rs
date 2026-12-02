@@ -416,6 +416,7 @@ pub(super) fn analyze(
                 declaration_whitelist: None,
                 confidence: if has_importers { 65 } else { 80 },
                 deprecated_api: false,
+                signature_parameter: false,
                 rule_id: RULE,
                 reason: if has_importers {
                     DEAD_IMPORTERS

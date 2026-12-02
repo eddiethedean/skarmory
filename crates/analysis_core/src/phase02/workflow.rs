@@ -1,7 +1,7 @@
 //! Git comparisons, versioned dead-code baselines and coverage-aware gates.
 
 mod baseline;
-mod git;
+pub(crate) mod git;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

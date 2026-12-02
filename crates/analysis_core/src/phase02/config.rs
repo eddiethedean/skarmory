@@ -245,6 +245,12 @@ fn translate_glob(pattern: &str) -> String {
 }
 
 impl Selection {
+    pub(crate) fn explicitly_includes(&self, label: &str) -> bool {
+        self.include
+            .iter()
+            .any(|pattern| pattern.selection_matches_ancestor(label))
+    }
+
     pub(super) fn is_default_exclusion(&self, label: &str) -> bool {
         self.defaults
             && label
@@ -265,11 +271,7 @@ impl Selection {
         label: &str,
         applies: impl Fn(&Pattern) -> bool,
     ) -> Option<&'static str> {
-        if self
-            .include
-            .iter()
-            .any(|pattern| pattern.selection_matches_ancestor(label))
-        {
+        if self.explicitly_includes(label) {
             return None;
         }
         if self
@@ -1349,6 +1351,7 @@ expires = "not a date"
             declaration_whitelist: None,
             confidence: 90,
             deprecated_api: false,
+            signature_parameter: false,
             rule_id: "SKY-U001",
             reason: "no_call_path_from_root",
         };

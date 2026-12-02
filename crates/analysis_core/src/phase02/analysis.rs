@@ -666,7 +666,9 @@ fn expression_may_raise_import_error(expression: &Expression) -> bool {
                 || expression_may_raise_import_error(otherwise)
         }
         ExpressionKind::NamedAssignment { value, .. } => expression_may_raise_import_error(value),
-        ExpressionKind::Comprehension { .. } | ExpressionKind::SetLiteral(_) => true,
+        ExpressionKind::Comprehension { .. }
+        | ExpressionKind::SetLiteral(_)
+        | ExpressionKind::ExceptionMatcher(_) => true,
         ExpressionKind::Text(_)
         | ExpressionKind::Name(_)
         | ExpressionKind::IterationVariable(_)
@@ -678,6 +680,7 @@ fn expression_may_raise_import_error(expression: &Expression) -> bool {
         | ExpressionKind::DeferredBoolLambda
         | ExpressionKind::RegistryDeferredLambda
         | ExpressionKind::LiteralTextSet(_)
+        | ExpressionKind::TryOutcome
         | ExpressionKind::DeferredCallbackLambda
         | ExpressionKind::IdentityLambda
         | ExpressionKind::SecondArgumentIdentityLambda
@@ -8476,7 +8479,9 @@ impl<'a> Graph<'a> {
             | ExpressionKind::SingleArgumentExpansion { .. }
             | ExpressionKind::KeywordMappingCall { .. }
             | ExpressionKind::RepeatedKeywordCall { .. }
-            | ExpressionKind::ForwardingCall { .. } => Value::Unknown,
+            | ExpressionKind::ForwardingCall { .. }
+            | ExpressionKind::TryOutcome
+            | ExpressionKind::ExceptionMatcher(_) => Value::Unknown,
         }
     }
 
@@ -9080,6 +9085,39 @@ impl<'a> Graph<'a> {
 
     fn walk(&mut self, scope: ScopeId, expr: &Expression, before: Location) {
         self.walk_expression(scope, expr, before, false);
+    }
+
+    fn builtin_exception_matcher(
+        &mut self,
+        scope: ScopeId,
+        matcher: &Expression,
+        before: Location,
+    ) -> bool {
+        match &matcher.kind {
+            ExpressionKind::Sequence { items, list: false } => items
+                .iter()
+                .all(|item| self.builtin_exception_matcher(scope, item, before)),
+            ExpressionKind::Name(name)
+                if matches!(
+                    self.lexical_binding(scope, name, before, false),
+                    LexicalBinding::Missing
+                ) && matches!(
+                    self.lexical_binding(scope, "__builtins__", before, false),
+                    LexicalBinding::Missing
+                ) && !self.scopes[self.scopes[scope].file].open_wildcard =>
+            {
+                is_builtin_exception(name)
+                    && self
+                        .module_member_write("builtins", name, (scope, before))
+                        .is_none()
+            }
+            _ => matches!(
+                self.identity(scope, matcher, before, 0),
+                Value::Provider(provider) if provider.strip_prefix("builtins.").is_some_and(|name|
+                    is_builtin_exception(name)
+                        && self.module_member_write("builtins", name, (scope, before)).is_none())
+            ),
+        }
     }
 
     fn is_module_getattr_parameter(
@@ -11437,6 +11475,17 @@ impl<'a> Graph<'a> {
                     self.branch_depth -= 1;
                 }
             },
+            ExpressionKind::ExceptionMatcher(matcher) => {
+                self.walk(scope, matcher, before);
+                if !self.builtin_exception_matcher(scope, matcher, before) {
+                    self.scope_issue(
+                        scope,
+                        expr.at,
+                        "unresolved_exception_matcher",
+                        "exception handler type is outside the bounded builtin model",
+                    );
+                }
+            }
             ExpressionKind::SetLiteral(items) => {
                 for item in items {
                     self.walk(scope, item, before);
@@ -18320,7 +18369,7 @@ impl<'a> Graph<'a> {
                         }) {
                             100
                         } else {
-                            50
+                            super::SIGNATURE_PARAMETER_CONFIDENCE
                         },
                         "parameter_is_unread",
                     )
@@ -18407,6 +18456,8 @@ impl<'a> Graph<'a> {
                     confidence
                 },
                 deprecated_api,
+                signature_parameter: category == Category::Parameter
+                    && confidence == super::SIGNATURE_PARAMETER_CONFIDENCE,
                 rule_id,
                 reason,
             });
@@ -18433,6 +18484,7 @@ impl<'a> Graph<'a> {
                     declaration_whitelist: None,
                     confidence: 100,
                     deprecated_api: false,
+                    signature_parameter: false,
                     rule_id: "SKY-E002",
                     reason: "empty_or_docstring_only",
                 });
@@ -18891,6 +18943,7 @@ fn push_expression_children<'a>(expression: &'a Expression, expressions: &mut Ve
         ExpressionKind::NamedAssignment { value, .. } => expressions.push(value),
         ExpressionKind::Member(value, _)
         | ExpressionKind::Not(value)
+        | ExpressionKind::ExceptionMatcher(value)
         | ExpressionKind::IntegerHexFormat { value, .. }
         | ExpressionKind::IdentityDefaultLambda(value)
         | ExpressionKind::DeferredLambda(value)
@@ -18972,6 +19025,7 @@ fn push_expression_children<'a>(expression: &'a Expression, expressions: &mut Ve
         } => expressions.extend([element.as_ref(), container.as_ref()]),
         ExpressionKind::Name(_)
         | ExpressionKind::Text(_)
+        | ExpressionKind::TryOutcome
         | ExpressionKind::IterationVariable(_)
         | ExpressionKind::Bool(_)
         | ExpressionKind::Scalar(_)
@@ -19489,6 +19543,47 @@ fn literal_json_value(expression: &Expression, depth: usize) -> bool {
         }
         _ => false,
     }
+}
+
+fn is_builtin_exception(name: &str) -> bool {
+    matches!(
+        name,
+        "ArithmeticError"
+            | "AssertionError"
+            | "AttributeError"
+            | "BaseException"
+            | "BlockingIOError"
+            | "BrokenPipeError"
+            | "ConnectionError"
+            | "EOFError"
+            | "Exception"
+            | "FileExistsError"
+            | "FileNotFoundError"
+            | "ImportError"
+            | "IndexError"
+            | "IsADirectoryError"
+            | "KeyError"
+            | "LookupError"
+            | "MemoryError"
+            | "ModuleNotFoundError"
+            | "NameError"
+            | "NotADirectoryError"
+            | "NotImplementedError"
+            | "OSError"
+            | "OverflowError"
+            | "PermissionError"
+            | "ProcessLookupError"
+            | "RecursionError"
+            | "RuntimeError"
+            | "StopIteration"
+            | "TimeoutError"
+            | "TypeError"
+            | "UnicodeDecodeError"
+            | "UnicodeEncodeError"
+            | "UnicodeError"
+            | "ValueError"
+            | "ZeroDivisionError"
+    )
 }
 
 fn is_known_call(name: &str, phase03: bool) -> bool {

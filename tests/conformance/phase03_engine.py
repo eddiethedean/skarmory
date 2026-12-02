@@ -15,6 +15,13 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from phase03_confidence import (
+    ASSERTIONS as CONFIDENCE_ASSERTIONS, CASE as CONFIDENCE_CASE, PROOF as CONFIDENCE_PROOF,
+    SOURCE as CONFIDENCE_SOURCE, TEST as CONFIDENCE_TEST, replay_confidence_threshold,
+)
+from phase03_source_admission import (
+    CASES as SOURCE_ADMISSION_CASES, SOURCE as SOURCE_ADMISSION_SOURCE, replay_source_admission,
+)
 from phase03_module_graph import (
     CASES as MODULE_GRAPH_CASES, PROOF as MODULE_GRAPH_PROOF, SOURCE as MODULE_GRAPH_SOURCE,
     TEST as MODULE_GRAPH_TEST, replay_module_graph,
@@ -329,7 +336,8 @@ TRACED_ENGINE_CASES = {
     *INCLUDE_CASES, *TRUTH_CASES, *EXTERNAL_CASES, *LAZY_CASES, *DEPRECATION_CASES,
     BUDGET_CASE, CLICK_CASE, ENTRYPOINT_CASE, WILDCARD_INDEX_CASE, *WILDCARD_FACTORY_CASES,
     *REGISTRY_CASES, *TYPE_ENGINE_CASES, *DISPATCH_ENGINE_CASES, *MODULE_LOADER_CASES,
-    *TYPE_PARAMETER_CASES, *CORE_DISCOVERY_CASES, *MODULE_GRAPH_CASES, BOM_CASE,
+    *TYPE_PARAMETER_CASES, *CORE_DISCOVERY_CASES, *MODULE_GRAPH_CASES, *SOURCE_ADMISSION_CASES,
+    CONFIDENCE_CASE, BOM_CASE,
 }
 ENGINE_CASES = {CASE, IMPORT_ROOT_CASE, *TRACED_ENGINE_CASES, *EXCEPTION_CONTROLS}
 ROOT = Path(__file__).resolve().parents[2]
@@ -1404,6 +1412,15 @@ def engine_case(args, key, case, env, trace=None):
         source_file, assertions, prerequisites, test = (
             MODULE_GRAPH_SOURCE, MODULE_GRAPH_CASES[key], [MODULE_GRAPH_PROOF], MODULE_GRAPH_TEST,
         )
+    elif key in SOURCE_ADMISSION_CASES:
+        assertions, omitted, test, proof = SOURCE_ADMISSION_CASES[key]
+        source_file, prerequisites = SOURCE_ADMISSION_SOURCE, [proof]
+        if case["omitted_assertions"] != omitted:
+            raise ValueError(f"{key}: source admission omissions differ from the reviewed scope")
+    elif key == CONFIDENCE_CASE:
+        source_file, assertions, prerequisites, test = (
+            CONFIDENCE_SOURCE, CONFIDENCE_ASSERTIONS, [CONFIDENCE_PROOF], CONFIDENCE_TEST,
+        )
     elif (core_assertions := core_reachability_assertions(key)) is not None:
         source_file, assertions, prerequisites, test = (
             CORE_REACHABILITY_SOURCE, core_assertions, [CORE_REACHABILITY_PROOF], CORE_REACHABILITY_TEST,
@@ -1505,6 +1522,10 @@ def engine_case(args, key, case, env, trace=None):
             outcome, fixtures, details = replay_core_discovery(key, source, fixture, argv, env, trace)
         elif key in MODULE_GRAPH_CASES:
             outcome, fixtures, details = replay_module_graph(key, source, fixture, argv, env, trace)
+        elif key in SOURCE_ADMISSION_CASES:
+            outcome, fixtures, details = replay_source_admission(key, source, fixture, argv, env, trace)
+        elif key == CONFIDENCE_CASE:
+            outcome, fixtures, details = replay_confidence_threshold(source, fixture, argv, env, trace)
         elif core_reachability_assertions(key) is not None:
             outcome, fixtures, details = replay_core_engine(key, source, fixture, argv, env, trace)
         elif key in INCLUDE_CASES:

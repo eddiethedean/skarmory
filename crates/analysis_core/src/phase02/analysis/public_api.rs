@@ -2554,6 +2554,7 @@ pub(super) fn expression_mentions_name(expression: &Expression, wanted: &str) ->
             .any(|value| expression_mentions_name(value, wanted)),
         ExpressionKind::IntegerHexFormat { value, .. }
         | ExpressionKind::IdentityDefaultLambda(value)
+        | ExpressionKind::ExceptionMatcher(value)
         | ExpressionKind::DeferredLambda(value)
         | ExpressionKind::Not(value)
         | ExpressionKind::Await(value) => expression_mentions_name(value, wanted),
@@ -2608,7 +2609,8 @@ pub(super) fn expression_mentions_name(expression: &Expression, wanted: &str) ->
         | ExpressionKind::DeferredCallbackLambda
         | ExpressionKind::EmptyListComprehension
         | ExpressionKind::RegistryDeferredLambda
-        | ExpressionKind::LiteralTextSet(_) => false,
+        | ExpressionKind::LiteralTextSet(_)
+        | ExpressionKind::TryOutcome => false,
     }
 }
 

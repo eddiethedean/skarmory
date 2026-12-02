@@ -686,6 +686,67 @@ fn import_error_try(node: &StmtTry) -> Option<(&[Stmt], &[Stmt], &[Stmt])> {
     .then_some((&node.body, &handler.body, &node.orelse))
 }
 
+fn simple_exception_handler(node: &StmtTry, local: bool) -> Option<(&Expr, &[Stmt], bool)> {
+    let [ExceptHandler::ExceptHandler(handler)] = node.handlers.as_slice() else {
+        return None;
+    };
+    if node.is_star
+        || handler.name.is_some()
+        || !node.orelse.is_empty()
+        || !node.finalbody.is_empty()
+    {
+        return None;
+    }
+    let exception = handler.type_.as_deref()?;
+    if !matches!(exception, Expr::Name(_))
+        && !matches!(exception, Expr::Tuple(tuple) if !tuple.elts.is_empty()
+                    && tuple.elts.iter().all(|element| matches!(element, Expr::Name(_))))
+    {
+        return None;
+    }
+    let value = match node.body.as_slice() {
+        [Stmt::Pass(_)] => None,
+        [Stmt::Return(statement)] => statement.value.as_deref(),
+        [Stmt::Expr(statement)] => Some(statement.value.as_ref()),
+        [Stmt::Assign(statement)]
+            if local && matches!(statement.targets.as_slice(), [Expr::Name(_)]) =>
+        {
+            Some(statement.value.as_ref())
+        }
+        _ => return None,
+    };
+    struct NamedAssignment(bool);
+    impl<'ast> Visitor<'ast> for NamedAssignment {
+        fn visit_expr(&mut self, expression: &'ast Expr) {
+            if matches!(expression, Expr::Named(_)) {
+                self.0 = true;
+            } else if !self.0 {
+                visitor::walk_expr(self, expression);
+            }
+        }
+    }
+    let mut has_assignment = NamedAssignment(false);
+    if let Some(value) = value {
+        has_assignment.visit_expr(value);
+    }
+    if has_assignment.0 {
+        // Evaluation can fail after this binding has already taken effect.
+        return None;
+    }
+    let guaranteed_success = value.is_none_or(|value| {
+        matches!(
+            value,
+            Expr::NoneLiteral(_)
+                | Expr::BooleanLiteral(_)
+                | Expr::NumberLiteral(_)
+                | Expr::StringLiteral(_)
+                | Expr::BytesLiteral(_)
+                | Expr::EllipsisLiteral(_)
+        )
+    });
+    Some((exception, &handler.body, guaranteed_success))
+}
+
 fn try_body_may_raise_import_error(body: &[Stmt]) -> bool {
     body.iter().any(|statement| match statement {
         Stmt::Assign(node) => !matches!(
@@ -852,6 +913,8 @@ pub enum ExpressionKind {
     RegistryDeferredLambda,
     LiteralTextSet(Vec<String>),
     SetLiteral(Vec<Expression>),
+    TryOutcome,
+    ExceptionMatcher(Box<Expression>),
 }
 
 /// Parse the non-executable subset of a quoted type annotation.
@@ -3119,6 +3182,39 @@ impl Lowering<'_> {
                             kind: ExpressionKind::None,
                         }),
                         annotation: None,
+                    }
+                }
+                Stmt::Try(node)
+                    if self.4
+                        && let Some((exception, handler, guaranteed_success)) =
+                            simple_exception_handler(
+                                node,
+                                matches!(
+                                    self.1,
+                                    SyntaxScope::Function | SyntaxScope::AsyncFunction
+                                ),
+                            ) =>
+                {
+                    let matcher = expression(exception)?;
+                    let mut otherwise = vec![Statement {
+                        at: matcher.at,
+                        kind: StatementKind::Evaluate(Expression {
+                            at: matcher.at,
+                            kind: ExpressionKind::ExceptionMatcher(Box::new(matcher)),
+                        }),
+                    }];
+                    otherwise.extend(self.suite(handler, next, in_loop)?);
+                    StatementKind::If {
+                        test: Expression {
+                            at: self.0.locate(node.start()),
+                            kind: if guaranteed_success {
+                                ExpressionKind::Bool(true)
+                            } else {
+                                ExpressionKind::TryOutcome
+                            },
+                        },
+                        body: self.suite(&node.body, next, in_loop)?,
+                        otherwise,
                     }
                 }
                 Stmt::Match(node)

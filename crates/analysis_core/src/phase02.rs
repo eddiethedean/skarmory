@@ -38,6 +38,11 @@ pub mod workflow;
 const SOURCE_FACTORY_METHOD: &str = "source_factory_method";
 const SOURCE_PROXY_METHOD: &str = "source_proxy_method";
 const LISTING_POLICY_VERSION: u8 = 1;
+const SIGNATURE_PARAMETER_CONFIDENCE: u8 = 50;
+
+fn passes_confidence(category: Category, confidence: u8, threshold: u8) -> bool {
+    category == Category::File || confidence >= threshold
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Profile {
@@ -152,6 +157,7 @@ struct Finding {
     declaration_whitelist: Option<&'static str>,
     confidence: u8,
     deprecated_api: bool,
+    signature_parameter: bool,
     rule_id: &'static str,
     reason: &'static str,
 }
@@ -387,7 +393,10 @@ impl Diagnostic {
             severity: file.then_some("LOW"),
             confidence_factors: javascript_file
                 .then_some([finding.reason])
-                .or_else(|| finding.deprecated_api.then_some(["deprecated_api"])),
+                .or_else(|| finding.deprecated_api.then_some(["deprecated_api"]))
+                .or_else(|| {
+                    (phase03 && finding.signature_parameter).then_some(["signature_parameter"])
+                }),
             references: (finding.category == Category::Import).then_some(0),
             message,
             category: file.then_some("DEAD_CODE"),
@@ -514,6 +523,10 @@ struct Summary {
     coverage_status: &'static str,
     languages: BTreeMap<&'static str, usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    dead_code_below_threshold: Option<BelowThreshold>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    scope_notes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     static_import_graph: Option<module_graph::Summary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     excluded_folders: Option<Vec<String>>,
@@ -533,6 +546,17 @@ struct Summary {
     pr_impact: Option<workflow::Impact>,
     #[serde(skip_serializing_if = "Option::is_none")]
     baseline: Option<workflow::BaselineSummary>,
+}
+
+#[derive(Debug, Serialize)]
+struct BelowThreshold {
+    unused_parameters: HiddenParameters,
+}
+
+#[derive(Debug, Serialize)]
+struct HiddenParameters {
+    count: usize,
+    show_with: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -1215,7 +1239,7 @@ fn scan_selected(
         FactCache::for_project(
             directory,
             if project_wildcards {
-                "phase03-module-v83/ruff-0.0.12/py313/utf8-universal"
+                "phase03-module-v84/ruff-0.0.12/py313/utf8-universal"
             } else {
                 "phase02-module-v39/ruff-0.0.12/py311/utf8-universal"
             },
@@ -1448,7 +1472,7 @@ fn scan_selected(
         partial_sources: phase03
             && (path.is_file()
                 || project.exclusions.iter().any(|exclusion| {
-                    exclusion.reason == "configured_exclusion"
+                    matches!(exclusion.reason, "configured_exclusion" | "gitignore")
                         && !config.selection.is_default_exclusion(&exclusion.path)
                 })),
         changed_file_report: phase03 && !matches!(scope, ScanScope::Project),
@@ -1724,6 +1748,8 @@ fn scan_selected(
     };
 
     let mut categories = Categories::default();
+    let mut hidden_parameters = 0;
+    let mut has_signature_parameter = false;
     let mut suppressed = Vec::new();
     let mut whitelisted = Vec::new();
     analysis.findings.sort_by(|left, right| {
@@ -1861,7 +1887,17 @@ fn scan_selected(
                 continue;
             }
             // Skylos applies the confidence threshold to bindings and keeps file findings.
-            if finding.category == Category::File || finding.confidence >= config.confidence {
+            if phase03
+                && python_complete
+                && matches!(scope, ScanScope::Project)
+                && finding.category == Category::Parameter
+                && (SIGNATURE_PARAMETER_CONFIDENCE..config.confidence).contains(&finding.confidence)
+            {
+                hidden_parameters += 1;
+                has_signature_parameter |= finding.signature_parameter
+                    && finding.confidence == SIGNATURE_PARAMETER_CONFIDENCE;
+            }
+            if passes_confidence(finding.category, finding.confidence, config.confidence) {
                 categories.get_mut(finding.category).push(Diagnostic::new(
                     finding,
                     "no use in the declared source scope".into(),
@@ -1970,6 +2006,26 @@ fn scan_selected(
             retained_evidence.classifications(),
         )
     });
+    let (dead_code_below_threshold, scope_notes) = if has_signature_parameter {
+        let count = hidden_parameters;
+        let show_with = format!("--confidence {SIGNATURE_PARAMETER_CONFIDENCE}");
+        let noun = if count == 1 {
+            "unused parameter is"
+        } else {
+            "unused parameters are"
+        };
+        let note = format!(
+            "{count} {noun} below the default confidence threshold. Use {show_with} to see them."
+        );
+        (
+            Some(BelowThreshold {
+                unused_parameters: HiddenParameters { count, show_with },
+            }),
+            vec![note],
+        )
+    } else {
+        (None, Vec::new())
+    };
     Ok(Report {
         schema_version: if phase03 { 2 } else { 1 },
         profile: if phase03 {
@@ -1983,6 +2039,8 @@ fn scan_selected(
             analysis_error_count: issues.len(),
             coverage_status: status,
             languages,
+            dead_code_below_threshold,
+            scope_notes,
             static_import_graph: analysis.static_import_graph.filter(|_| python_complete),
             excluded_folders: phase03.then(|| options.excludes.clone()),
             fastapi_route_declarations: analysis.fastapi_route_declarations,

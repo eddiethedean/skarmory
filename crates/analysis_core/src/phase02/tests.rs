@@ -1,6 +1,204 @@
 use super::*;
 
 #[test]
+#[ignore = "invoked by the pinned confidence threshold adapter"]
+fn pinned_confidence_threshold() {
+    #[derive(serde::Deserialize)]
+    struct Candidate {
+        name: String,
+        confidence: u8,
+    }
+    #[derive(serde::Deserialize)]
+    struct Request {
+        threshold: u8,
+        candidates: Vec<Candidate>,
+    }
+    let input = std::env::var_os("SKARMORY_CONFIDENCE_INPUT").unwrap();
+    let output = std::env::var_os("SKARMORY_CONFIDENCE_OUTPUT").unwrap();
+    let request: Request = serde_json::from_slice(&std::fs::read(input).unwrap()).unwrap();
+    let listed: Vec<_> = request
+        .candidates
+        .into_iter()
+        .filter(|entry| passes_confidence(Category::Function, entry.confidence, request.threshold))
+        .map(|entry| json!({"name": entry.name, "confidence": entry.confidence}))
+        .collect();
+    std::fs::write(
+        output,
+        serde_json::to_vec(&json!({"unused_functions": listed})).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+#[ignore = "invoked by the pinned exclusion matcher adapter"]
+fn pinned_source_exclusion_matcher() {
+    let root = PathBuf::from(std::env::var_os("SKARMORY_DISCOVERY_ROOT").unwrap());
+    let output = std::env::var_os("SKARMORY_DISCOVERY_OUTPUT").unwrap();
+    let excludes = std::env::var("SKARMORY_DISCOVERY_EXCLUDES").unwrap();
+    let path = std::env::var("SKARMORY_DISCOVERY_LABEL").unwrap();
+    let options = Options {
+        profile: Profile::SkylosPhase03,
+        excludes: serde_json::from_str(&excludes).unwrap(),
+        ..Options::default()
+    };
+    let config = config::load_for_scan(&root, &options, None).unwrap();
+    let rejection = config.selection.exclusion(&path);
+    std::fs::write(
+        output,
+        serde_json::to_vec(&json!({"reason": rejection})).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn builtin_exception_paths_keep_reachable_handlers_and_withhold_unknown_handler_proofs() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let input = root.join("worker.py");
+    let code = concat!(
+        "def dormant(): return 0\n",
+        "def fallback(): return 1\n",
+        "def constant():\n",
+        "    try:\n        return 2\n",
+        "    except ValueError:\n        return dormant()\n",
+        "def parse(value):\n",
+        "    try:\n        return int(value)\n",
+        "    except (ValueError, OSError):\n        return fallback()\n",
+        "constant()\nparse(input())\n",
+    );
+    std::fs::write(&input, code).unwrap();
+    let options = Options {
+        profile: Profile::SkylosPhase03,
+        grep_verify: Some(false),
+        ..Options::default()
+    };
+    let scan_json = |options: &Options| serde_json::to_value(scan(root, options).unwrap()).unwrap();
+    let known = scan_json(&options);
+    assert_eq!(
+        known["coverage"]["status"], "complete",
+        "{}",
+        known["coverage"]
+    );
+    let names = known["unused_functions"].as_array().unwrap();
+    assert!(names.iter().any(|finding| finding["name"] == "dormant"));
+    assert!(!names.iter().any(|finding| finding["name"] == "fallback"));
+
+    let cache = tempfile::tempdir().unwrap();
+    let cached = Options {
+        cache_dir: Some(cache.path().to_owned()),
+        workers: 2,
+        ..options
+    };
+    for _ in 0..2 {
+        let replay = scan_json(&cached);
+        assert_eq!(replay["coverage"], known["coverage"]);
+        assert_eq!(replay["unused_functions"], known["unused_functions"]);
+    }
+    std::fs::write(&input, format!("ValueError = 0\n{code}")).unwrap();
+    let unknown = scan_json(&cached);
+    assert_eq!(unknown["coverage"]["status"], "incomplete");
+    assert!(
+        unknown["coverage"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| {
+                issue["kind"] == "unresolved_exception_matcher" && issue["line"] == 12
+            })
+    );
+}
+
+#[test]
+fn phase03_uses_git_visibility_and_respects_explicit_sources() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    for name in ["tracked.py", "ignored.py", "visible.py"] {
+        std::fs::write(root.join(name), "def helper(): return 1\n").unwrap();
+    }
+    std::fs::write(root.join(".gitignore"), "tracked.py\nignored.py\n").unwrap();
+    git(&["add", "-f", "tracked.py"]);
+    let options = Options {
+        profile: Profile::SkylosPhase03,
+        grep_verify: Some(false),
+        ..Options::default()
+    };
+    let report = scan(root, &options).unwrap();
+    assert!(report.is_complete());
+    assert_eq!(report.selected_paths, ["tracked.py", "visible.py"]);
+    assert!(
+        report
+            .exclusions
+            .iter()
+            .any(|entry| entry.path == "ignored.py" && entry.reason == "gitignore")
+    );
+
+    let explicit = scan(&root.join("ignored.py"), &options).unwrap();
+    assert!(explicit.is_complete());
+    assert_eq!(explicit.selected_paths, ["ignored.py"]);
+
+    let forced = Options {
+        includes: vec!["ignored.py".into()],
+        ..options
+    };
+    let all = scan(root, &forced).unwrap();
+    assert!(all.is_complete());
+    assert_eq!(
+        all.selected_paths,
+        ["ignored.py", "tracked.py", "visible.py"]
+    );
+}
+
+#[test]
+#[ignore = "invoked by the pinned source admission adapter"]
+fn pinned_source_snapshot() {
+    let input = PathBuf::from(std::env::var_os("SKARMORY_SOURCE_SNAPSHOT").unwrap());
+    let root = PathBuf::from(std::env::var_os("SKARMORY_SOURCE_ROOT").unwrap());
+    let output = std::env::var_os("SKARMORY_SOURCE_RECEIPT").unwrap();
+    let limit = std::env::var("SKARMORY_SOURCE_LIMIT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let label = input.strip_prefix(&root).unwrap().to_str().unwrap();
+    let snapshot = preview_source::reject_symlink_components(&root, input.parent().unwrap())
+        .map_err(|message| Issue::new("unsupported_file", label, message))
+        .and_then(|()| preview_source::read_snapshot_bounded(&input, label, None, limit));
+    let receipt = match snapshot {
+        Ok((bytes, _)) => {
+            let text = source::decode(bytes, label).unwrap();
+            let facts = extract_with_project_wildcards(&text).unwrap();
+            let definitions: Vec<_> = facts
+                .body
+                .iter()
+                .filter_map(|stmt| {
+                    if let skarmory_python::phase02::StatementKind::Define(definition) = &stmt.kind
+                    {
+                        Some(&definition.name.text)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            json!({"source_lines": text.split_inclusive('\n').collect::<Vec<_>>(), "definitions": definitions, "issue": null})
+        }
+        Err(issue) => json!({"source_lines": [], "definitions": [], "issue": issue}),
+    };
+    std::fs::write(output, serde_json::to_vec(&receipt).unwrap()).unwrap();
+}
+
+#[test]
 fn python_set_literals_resolve_only_builtin_hashing_and_comparisons() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
@@ -221,7 +419,18 @@ fn pinned_core_source_discovery() {
         ..Options::default()
     };
     let config = config::load_for_scan(&root, &options, None).unwrap();
-    let project = preview_source::discover_extensions(&root, &config.selection, &extensions);
+    let project = if std::env::var_os("SKARMORY_DISCOVERY_GIT").is_some() {
+        preview_source::discover_sources(
+            &root,
+            &[],
+            FileEntry::None,
+            Some(&config.selection),
+            false,
+            true,
+        )
+    } else {
+        preview_source::discover_extensions(&root, &config.selection, &extensions)
+    };
     let files: Vec<_> = project.files.iter().map(|file| &file.label).collect();
     let receipt = serde_json::json!({
         "files": files,
