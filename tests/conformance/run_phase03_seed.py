@@ -1568,8 +1568,14 @@ def write_receipt(args):
             result["reference_completed_combined_assertion"] = reference["completed_combined_assertion"]
         if args.diagnostics:
             expected_reference = "xfailed" if "reference_xfail" in case else "passed"
-            if (result["reference_status"] != expected_reference
-                    or result["status"] not in {"failed", "blocked", "passed"}):
+            captured_incomplete_reference = (
+                case_id == FROZEN_PACKAGE_CASE
+                and result["reference_status"] == "blocked"
+                and result["reference_assertions"] == case["assertions"]
+                and "frozen_package" in reference
+            )
+            reference_recorded = result["reference_status"] == expected_reference or captured_incomplete_reference
+            if not reference_recorded or result["status"] not in {"failed", "blocked", "passed"}:
                 errors.append(f"{case_id}: missing or non-executed diagnostic result")
             if "diagnostic_failure" in candidate:
                 result["candidate_failure"] = candidate["diagnostic_failure"]
@@ -1618,6 +1624,8 @@ def write_receipt(args):
             original_package = reference.get("frozen_package")
             candidate_package = candidate.get("frozen_package")
             result["frozen_package"] = {"reference": original_package, "candidate": candidate_package}
+            if reference.get("reference_failure"):
+                result["reference_failure"] = reference["reference_failure"]
             try:
                 parity = compare_frozen_package(original_package, candidate_package)
             except ValueError as error:

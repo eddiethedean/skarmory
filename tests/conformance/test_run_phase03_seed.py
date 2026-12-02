@@ -84,8 +84,8 @@ class DiagnosticPortTests(unittest.TestCase):
         findings = {"unused_functions": {"count": 0, "sha256": "empty"}}
         reference = {
             "package_file_sha256": hashes,
-            "accelerated": {"python_findings": findings},
-            "fallback": {"python_findings": findings},
+            "accelerated": {"coverage": {"status": "complete"}, "python_findings": findings},
+            "fallback": {"coverage": {"status": "complete"}, "python_findings": findings},
         }
         candidate = {
             "package_file_sha256": hashes,
@@ -95,6 +95,9 @@ class DiagnosticPortTests(unittest.TestCase):
         self.assertIsNone(compare_frozen_package(reference, candidate))
         candidate["coverage"]["status"] = "complete"
         self.assertTrue(compare_frozen_package(reference, candidate))
+        reference["fallback"]["coverage"]["status"] = "incomplete"
+        self.assertIsNone(compare_frozen_package(reference, candidate))
+        reference["fallback"]["coverage"]["status"] = "complete"
         candidate["python_findings"] = {"unused_functions": {"count": 1, "sha256": "different"}}
         self.assertFalse(compare_frozen_package(reference, candidate))
         candidate["package_file_sha256"] = {"__init__.py": "different"}

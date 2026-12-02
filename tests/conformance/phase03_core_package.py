@@ -78,6 +78,7 @@ def replay_frozen_package(args, case, scan_candidate, trace):
                         "status": "complete" if count == source_count and errors == 0 else "incomplete",
                         "selected_files": count,
                         "analysis_error_count": errors,
+                        "issues": report.get("analysis_errors", []),
                     },
                     "python_findings": finding_digests(report, package, python_only=True),
                     "mixed_findings": finding_digests(report, package, python_only=False),
@@ -97,14 +98,15 @@ def replay_frozen_package(args, case, scan_candidate, trace):
         accelerated, fallback = receipt["accelerated"], receipt["fallback"]
         receipt["mixed_findings_match"] = accelerated["mixed_findings"] == fallback["mixed_findings"]
         receipt["python_findings_match"] = accelerated["python_findings"] == fallback["python_findings"]
-        passed = (
+        assertions_passed = (
             failure is None and set(ASSERTIONS) <= trace.completed
             and receipt["mixed_findings_match"] and receipt["python_findings_match"]
-            and all(row["coverage"]["status"] == "complete" for row in (accelerated, fallback))
         )
+        complete = all(row["coverage"]["status"] == "complete" for row in (accelerated, fallback))
         return {
-            "status": "passed" if passed else "failed",
-            "assertions": ASSERTIONS if passed else [],
+            "status": ("passed" if complete else "blocked") if assertions_passed else "failed",
+            "assertions": ASSERTIONS if assertions_passed else [],
+            "reference_failure": failure,
             "frozen_package": receipt,
         }
 
@@ -141,5 +143,7 @@ def compare_frozen_package(reference, candidate):
         raise ValueError("Frozen package bytes differ between replays")
     findings = candidate.get("python_findings")
     if candidate["coverage"]["status"] != "complete" or findings is None:
+        return None
+    if any(reference[backend]["coverage"]["status"] != "complete" for backend in ("accelerated", "fallback")):
         return None
     return all(findings == reference[backend]["python_findings"] for backend in ("accelerated", "fallback"))

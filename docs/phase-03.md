@@ -242,7 +242,9 @@ reports unresolved calls and a subscript in that fixture. The frozen Skylos
 package diagnostic records coverage and findings from the accelerator and
 Python fallback independently, along with hashes of the exact package
 inputs. The two reference backends agreed on the original mixed-language
-finding comparison and its Python projection. The local native replay
+finding comparison and its Python projection. On Linux, each backend
+reported one analysis error, so the matching findings are an incomplete
+observation. The local native replay
 selected all 1,065 Python sources and extracted 177. The other 888 sources
 reported unsupported constructs, leaving candidate finding parity blocked.
 
