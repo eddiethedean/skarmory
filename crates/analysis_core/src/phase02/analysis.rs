@@ -895,6 +895,7 @@ struct DirectArguments {
     bound_class: Option<SymbolId>,
     values: BTreeMap<String, Value>,
     forwarded: BTreeMap<String, SymbolId>,
+    fresh_text_dictionaries: BTreeSet<String>,
     list_arguments: BTreeSet<String>,
     unittest_methods: BTreeMap<String, String>,
     fresh_provider: Option<source_provider_calls::FreshProviderArgument>,
@@ -1252,6 +1253,7 @@ pub(super) fn analyze_with_verification(
         direct_argument_audit: Vec::new(),
         executor_arguments: BTreeMap::new(),
         parameter_calls: Vec::new(),
+        dictionary_parameter_reads: Vec::new(),
         text_parameter_calls: Vec::new(),
         protocol_parameters: BTreeMap::new(),
         static_parameter_calls: Vec::new(),
@@ -1654,6 +1656,7 @@ struct Graph<'a> {
     direct_argument_audit: Vec<(String, bool, BTreeMap<String, String>)>,
     executor_arguments: BTreeMap<SymbolId, Vec<DirectArguments>>,
     parameter_calls: Vec<ParameterCall>,
+    dictionary_parameter_reads: Vec<ParameterCall>,
     text_parameter_calls: Vec<ParameterCall>,
     protocol_parameters: BTreeMap<SymbolId, class_protocols::Argument>,
     static_parameter_calls: Vec<class_parameter_calls::StaticParameterCall>,
@@ -10853,6 +10856,17 @@ impl<'a> Graph<'a> {
                     }
                     Value::Provider(name)
                         if self.phase03
+                            && name == "uuid.uuid4" && arguments.is_empty() && keywords.is_empty()
+                            && self.module_member_write("uuid", "uuid4", (scope, before)).is_none()
+                            && self.module_member_write("uuid", "UUID", (scope, before)).is_none()
+                            && self.module_member_write("uuid", "os", (scope, before)).is_none()
+                            && self.module_member_write("os", "urandom", (scope, before)).is_none() =>
+                    {
+                        // The unmodified factory takes no project objects and
+                        // returns a standard-library UUID.
+                    }
+                    Value::Provider(name)
+                        if self.phase03
                             && name == "math.sqrt"
                             && keywords.is_empty()
                             && matches!(arguments.as_slice(), [argument]
@@ -11168,6 +11182,11 @@ impl<'a> Graph<'a> {
                             return;
                         }
                         if self.phase03 && self.defer_django_widget_data_get(scope, expr) {
+                            return;
+                        }
+                        if self.phase03 && self.defer_dictionary_parameter_read(function,
+                            CallArguments { scope, before, at: expr.at,
+                                positional: arguments, keywords }) {
                             return;
                         }
                         let parameter = self.parameter_binding(scope, function, before);
@@ -11895,6 +11914,7 @@ impl<'a> Graph<'a> {
                     .owner
                     .is_some_and(|owner| self.conditional.contains_key(&owner));
             let mut forwarded = BTreeMap::new();
+            let mut fresh_text_dictionaries = BTreeSet::new();
             let mut list_arguments = BTreeSet::new();
             let mut unittest_methods = BTreeMap::new();
             let Binding::Definition(definition, _) = self.symbols[callee].binding else {
@@ -11949,6 +11969,16 @@ impl<'a> Graph<'a> {
                     }
                     if self.exact_list_expression(caller, argument, before, 0) {
                         list_arguments.insert(parameter.clone());
+                    }
+                    if matches!(&argument.kind, ExpressionKind::Dictionary(items)
+                    if items.as_chunks::<2>().1.is_empty()
+                        && items.as_chunks::<2>().0.iter().all(|[key, value]| {
+                            matches!(key.kind, ExpressionKind::Text(_))
+                                && matches!(value.kind, ExpressionKind::None | ExpressionKind::Bool(_)
+                                    | ExpressionKind::Scalar(_) | ExpressionKind::Text(_))
+                        }))
+                    {
+                        fresh_text_dictionaries.insert(parameter.clone());
                     }
                     if let Some(Value::Instance(class)) = values.get(parameter)
                         && self.framework_class_role(*class, &mut BTreeSet::new(), 0)
@@ -12006,6 +12036,7 @@ impl<'a> Graph<'a> {
                     },
                     values,
                     forwarded,
+                    fresh_text_dictionaries,
                     list_arguments,
                     unittest_methods,
                     fresh_provider,
@@ -12219,6 +12250,7 @@ impl<'a> Graph<'a> {
                     bound_class: None,
                     values,
                     forwarded: BTreeMap::new(),
+                    fresh_text_dictionaries: BTreeSet::new(),
                     list_arguments: BTreeSet::new(),
                     unittest_methods: BTreeMap::new(),
                     fresh_provider: None,
@@ -16289,6 +16321,87 @@ impl<'a> Graph<'a> {
         }
     }
 
+    fn defer_dictionary_parameter_read(
+        &mut self,
+        function: &Expression,
+        call: CallArguments<'_>,
+    ) -> bool {
+        const MAX_READ_STEPS: usize = 4_096;
+        let ExpressionKind::Member(receiver, method) = &function.kind else {
+            return false;
+        };
+        if method != "get"
+            || !call.keywords.is_empty()
+            || !matches!(
+                call.positional,
+                [Expression {
+                    kind: ExpressionKind::Text(_),
+                    ..
+                }]
+            )
+        {
+            return false;
+        }
+        let Some(parameter) = self.parameter_binding(call.scope, receiver, call.before) else {
+            return false;
+        };
+        let symbol = &self.symbols[parameter];
+        if symbol.scope != call.scope
+            || self.scopes[call.scope]
+                .names
+                .get(symbol.name.text.as_str())
+                .map(Vec::as_slice)
+                != Some(&[parameter])
+        {
+            return false;
+        }
+        let name = symbol.name.text.as_str();
+        // Confine the dictionary to this read. Another occurrence could
+        // give the function an alias or expose it to a writer.
+        let mut allowed_read = false;
+        for statement in self.scopes[call.scope].body {
+            if position(statement.at) != position(call.before) {
+                if public_api::statement_mentions_name(statement, name) {
+                    return false;
+                }
+                continue;
+            }
+            let value = match &statement.kind {
+                StatementKind::Assign {
+                    value: Some(value),
+                    annotation: None,
+                    ..
+                }
+                | StatementKind::Evaluate(value)
+                | StatementKind::Return(Some(value)) => value,
+                _ => return false,
+            };
+            let mut pending = vec![value];
+            let mut reads = 0;
+            for _ in 0..MAX_READ_STEPS {
+                let Some(expression) = pending.pop() else {
+                    break;
+                };
+                if matches!(&expression.kind, ExpressionKind::Name(found) if found == name) {
+                    reads += 1;
+                    if reads > 1 {
+                        return false;
+                    }
+                }
+                push_expression_children(expression, &mut pending);
+            }
+            allowed_read = pending.is_empty() && reads == 1;
+        }
+        if allowed_read {
+            self.dictionary_parameter_reads.push(ParameterCall {
+                scope: call.scope,
+                parameter,
+                at: call.at,
+            });
+        }
+        allowed_read
+    }
+
     fn exported_class_members(
         &mut self,
         class: SymbolId,
@@ -18104,6 +18217,43 @@ impl<'a> Graph<'a> {
                         } else {
                             "callable parameter is outside the bounded model"
                         },
+                    )
+                    .at(call.at),
+                );
+            }
+        }
+
+        for call in self
+            .dictionary_parameter_reads
+            .iter()
+            .filter(|call| reachable_scopes.contains(&call.scope))
+        {
+            let parameter = &self.symbols[call.parameter];
+            let owner = self.scopes[parameter.scope]
+                .owner
+                .expect("parameter has an owner");
+            let mut callers = self
+                .direct_arguments
+                .get(&owner)
+                .into_iter()
+                .flatten()
+                .filter(|caller| reachable_scopes.contains(&caller.caller))
+                .peekable();
+            if independently_retained.contains(&owner)
+                || callers.peek().is_none()
+                || !callers.all(|caller| {
+                    caller.arguments_bound
+                        && !caller.verified
+                        && caller
+                            .fresh_text_dictionaries
+                            .contains(&parameter.name.text)
+                })
+            {
+                self.issues.push(
+                    Issue::new(
+                        "unresolved_call",
+                        &self.files[self.scopes[call.scope].file].path,
+                        "dictionary read requires a fresh builtin dictionary at every caller",
                     )
                     .at(call.at),
                 );

@@ -51,6 +51,43 @@ fn pinned_source_exclusion_matcher() {
 }
 
 #[test]
+fn dictionary_parameter_read_requires_fresh_literals_at_every_reachable_caller() {
+    let project = tempfile::tempdir().unwrap();
+    let source = project.path().join("app.py");
+    let code = concat!(
+        "def read(payload):\n",
+        "    value = payload.get('id')\n",
+        "    return value\n",
+        "read({'id': 'known'})\n",
+    );
+    let options = Options {
+        profile: Profile::SkylosPhase03,
+        grep_verify: Some(false),
+        ..Options::default()
+    };
+    std::fs::write(&source, code).unwrap();
+    let bounded = scan(project.path(), &options).unwrap();
+    assert_eq!(
+        bounded.coverage.status, "complete",
+        "{:?}",
+        bounded.coverage.issues
+    );
+
+    std::fs::write(&source, format!("{code}read(object())\n")).unwrap();
+    let unknown = scan(project.path(), &options).unwrap();
+    assert_eq!(unknown.coverage.status, "incomplete");
+    assert!(
+        unknown
+            .coverage
+            .issues
+            .iter()
+            .any(|issue| issue.kind == "unresolved_call"
+                && issue.line == Some(2)
+                && issue.message.contains("fresh builtin dictionary"))
+    );
+}
+
+#[test]
 fn builtin_exception_paths_keep_reachable_handlers_and_withhold_unknown_handler_proofs() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();

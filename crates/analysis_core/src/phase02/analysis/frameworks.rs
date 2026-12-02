@@ -2295,6 +2295,7 @@ impl Graph<'_> {
                 bound_class: None,
                 values,
                 forwarded: BTreeMap::new(),
+                fresh_text_dictionaries: BTreeSet::new(),
                 list_arguments: BTreeSet::new(),
                 unittest_methods: BTreeMap::new(),
                 fresh_provider: None,

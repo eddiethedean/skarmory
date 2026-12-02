@@ -260,7 +260,10 @@ replays the original synthetic module graph inputs against the native model.
 
 The standalone smoke diagnostic stages the six original files and records
 coverage for each original confidence threshold. The native scan currently
-reports unresolved calls and a subscript in that fixture. The frozen Skylos
+reports unresolved calls and a subscript in that fixture. The pinned
+package-service-layers benchmark exercises a standard-library UUID call
+and a dictionary read whose reachable callers all supply fresh literals.
+The frozen Skylos
 package diagnostic records coverage and findings from the accelerator and
 Python fallback independently, along with hashes of the exact package
 inputs. The two reference backends agreed on the original mixed-language
