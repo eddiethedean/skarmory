@@ -301,9 +301,10 @@ possible reads under a builtin `ImportError` handler. A reached local
 fallback call contributes possible-use evidence. Selected sources and shadowed
 handlers are checked before that evidence is accepted.
 Python syntax failures retain the native message and source location in
-`coverage.issues`. The SDK reports the Skylos syntax error fields in
-`analysis_errors`, including the interpreter version and absolute source
-path. An incomplete scan records why a grade is unavailable.
+`coverage.issues`. SDK scans of the full reporting scope use the Skylos syntax
+error fields in `analysis_errors`, including the interpreter version and absolute source
+path. Changed-file and Git diff reports keep project-relative diagnostics.
+An incomplete scan records why a grade is unavailable.
 A resolved standard-library `TypedDict` accepts a literal `total` flag and
 retains its declared fields. A fresh annotated local dictionary preserves an
 adjacent store with a literal string key and scalar value.

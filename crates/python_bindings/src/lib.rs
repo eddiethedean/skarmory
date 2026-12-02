@@ -165,10 +165,6 @@ fn evidence_input(path: Option<PathBuf>, disabled: bool) -> phase02::EvidenceInp
 #[pyfunction]
 fn scan_skylos(py: Python<'_>, path: PathBuf, options: SkylosOptions) -> PyResult<String> {
     let phase03 = options.phase03;
-    let sdk_version = phase03.then(|| {
-        let version = py.version_info();
-        format!("{}.{}.{}", version.major, version.minor, version.patch)
-    });
     let compact = options
         .workflow
         .as_ref()
@@ -177,6 +173,14 @@ fn scan_skylos(py: Python<'_>, path: PathBuf, options: SkylosOptions) -> PyResul
         .workflow
         .map(WorkflowOptions::settings)
         .transpose()?;
+    let sdk_version = (phase03
+        && settings
+            .as_ref()
+            .is_none_or(|settings| settings.changed_files.is_none() && settings.diff.is_none()))
+    .then(|| {
+        let version = py.version_info();
+        format!("{}.{}.{}", version.major, version.minor, version.patch)
+    });
     let options = phase02::Options {
         profile: if phase03 {
             phase02::Profile::SkylosPhase03
