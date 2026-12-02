@@ -84,6 +84,7 @@ mod source_properties;
 mod source_provider_calls;
 mod source_registry;
 mod starlette;
+mod stubs;
 mod subclass_discovery;
 mod tensor_startup;
 mod terminal;
@@ -128,6 +129,10 @@ enum Value {
     Coroutine(Invocation),
     ScheduledTask,
     Module(usize),
+    StubModule {
+        visible: ScopeId,
+        loaded: ScopeId,
+    },
     InitializedStdlibOs,
     CommandNamespace(ScopeId),
     ModuleNamespace(ScopeId),
@@ -815,6 +820,7 @@ struct Symbol<'a> {
     name: &'a Name,
     binding: Binding<'a>,
     stub_declaration: bool,
+    runtime_annotation_only: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1116,6 +1122,7 @@ pub(super) fn analyze_with_verification(
         wildcard_modules: framework.wildcard_modules,
         read_only_registries: false,
         modules: BTreeMap::new(),
+        stub_modules: BTreeMap::new(),
         nested_packages: if phase03 {
             NestedPackages::index(files)
         } else {
@@ -1322,12 +1329,14 @@ pub(super) fn analyze_with_verification(
         graph.push_scope(file, None, None, &source.facts.body);
     }
     for (file, source) in files.iter().enumerate() {
-        if !source.is_runtime_module() {
-            // Selected stubs and windowed scripts have their own scopes.
-            // Runtime module lookup still requires a selected .py provider.
+        let modules = if source.is_stub() {
+            &mut graph.stub_modules
+        } else if source.is_runtime_module() {
+            &mut graph.modules
+        } else {
             continue;
-        }
-        if graph.modules.insert(source.module.as_str(), file).is_some() {
+        };
+        if modules.insert(source.module.as_str(), file).is_some() {
             graph.issue(
                 file,
                 Location { line: 1, column: 1 },
@@ -1522,6 +1531,7 @@ struct Graph<'a> {
     wildcard_import_path: Vec<SymbolId>,
     wildcard_reads: BTreeSet<(ScopeId, SymbolId, bool)>,
     modules: BTreeMap<&'a str, usize>,
+    stub_modules: BTreeMap<&'a str, ScopeId>,
     nested_packages: NestedPackages<'a>,
     scopes: Vec<Scope<'a>>,
     symbols: Vec<Symbol<'a>>,
@@ -1764,6 +1774,7 @@ impl<'a> Graph<'a> {
             name,
             binding,
             stub_declaration: false,
+            runtime_annotation_only: false,
         });
         if !matches!(self.symbols[id].binding, Binding::Import(import) if import.wildcard_member) {
             self.by_location
@@ -1896,6 +1907,7 @@ impl<'a> Graph<'a> {
                             self.bind(scope, name, binding)
                         };
                         self.symbols[id].stub_declaration = stub_declaration;
+                        self.symbols[id].runtime_annotation_only = runtime_annotation_only;
                     }
                 }
                 StatementKind::SetClassGlobal { name, value } => {
@@ -2979,8 +2991,12 @@ impl<'a> Graph<'a> {
     }
 
     fn absolute_import_module<'b>(&self, file: ScopeId, module: &'b str) -> Cow<'b, str> {
+        let selected = |name: &str| {
+            self.modules.contains_key(name)
+                || self.files[file].is_stub() && self.stub_modules.contains_key(name)
+        };
         let resolved = self.nested_packages.resolve(file, module);
-        if self.modules.contains_key(resolved.as_ref()) {
+        if selected(resolved.as_ref()) {
             return resolved;
         }
         if let Some(package) = self
@@ -2988,7 +3004,7 @@ impl<'a> Graph<'a> {
             .and_then(|project| project.selected_package_prefix())
         {
             let qualified = format!("{package}.{module}");
-            if self.modules.contains_key(qualified.as_str()) {
+            if selected(&qualified) {
                 return Cow::Owned(qualified);
             }
         }
@@ -3120,6 +3136,9 @@ impl<'a> Graph<'a> {
             let Some(module) = self.import_module(source, import) else {
                 continue;
             };
+            if self.stub_import_target(source, import, &module).is_some() {
+                continue;
+            }
             let unconditional = symbol.scope == source && !self.conditional.contains_key(&id);
             let module_file = self.modules.get(module.as_str()).copied();
             let fallback =
@@ -3422,6 +3441,18 @@ impl<'a> Graph<'a> {
             );
             return None;
         };
+        if let Some(target) = self.stub_import_target(source, import, module) {
+            if matches!(target, stubs::ImportTarget::Missing) {
+                let name = import.member.as_deref().unwrap_or(&import.local.text);
+                self.import_issue(
+                    scope,
+                    source,
+                    import,
+                    format!("stub import of {name:?} from {module:?} has no selected declaration"),
+                );
+            }
+            return None;
+        }
         let own_module = &self.files[source].module;
         let module_file = self.modules.get(module).copied();
         let before = self.import_member_position(source_scope, module, import);
@@ -4128,6 +4159,9 @@ impl<'a> Graph<'a> {
                 let Some(module) = self.import_module(file, import) else {
                     return Value::Unknown;
                 };
+                if let Some(target) = self.stub_import_target(file, import, &module) {
+                    return self.stub_import_value(target, depth);
+                }
                 if let Some(member) = import.member.as_deref() {
                     let before = self
                         .import_member_position(scope, &module, import)
@@ -5350,6 +5384,9 @@ impl<'a> Graph<'a> {
             }
             Value::NativeTypeAlias(id) if name == "__type_params__" => {
                 Value::NativeTypeParameters(id)
+            }
+            Value::StubModule { visible, loaded } => {
+                self.stub_module_member(visible, loaded, name, access, depth)
             }
             Value::Module(file) if name == "__dict__" && self.is_wildcard_module(file) => {
                 Value::ModuleNamespace(file)
@@ -8977,7 +9014,7 @@ impl<'a> Graph<'a> {
         if self.in_stub_declaration_scope(scope) {
             // Stub suites describe conditional declarations. Visit references
             // and analyze both branches when the guard cannot be resolved.
-            self.annotation(scope, test, before, false);
+            self.read_stub_references(scope, test, before);
             return match self.probe_identity(scope, test, before) {
                 Value::Bool(value) => Some(value),
                 _ => None,
@@ -13896,9 +13933,9 @@ impl<'a> Graph<'a> {
         {
             // This is a type declaration with no executable decorator
             // implementation. It still owns the reference in this scope.
-            self.annotation(scope, function, before, false);
+            self.read_stub_references(scope, function, before);
             for value in args.iter().chain(keywords.iter().map(|(_, value)| value)) {
-                self.annotation(scope, value, before, false);
+                self.read_stub_references(scope, value, before);
             }
             return false;
         }
@@ -16305,6 +16342,23 @@ impl<'a> Graph<'a> {
         access: (ScopeId, Location),
         mode: ModuleMemberAccess<'_>,
     ) -> Value {
+        if !self.files[file].is_runtime_module() {
+            if let Some(write) = self.module_global_write(file, name, END, access) {
+                return self.module_global_value(access.0, access.1, write);
+            }
+            if let Some(binding) = self.local(file, name, END)
+                && !matches!(self.symbols[binding].binding, Binding::Deleted)
+            {
+                return self.binding(binding, END, 0);
+            }
+            if let Some(hook) = self.local(file, "__getattr__", END)
+                && let LazyMember::Branch(branch) = self.lazy_lookup(hook, name, END)
+            {
+                self.read.insert(hook);
+                return self.execute_lazy_branch(file, &branch);
+            }
+            return Value::Unknown;
+        }
         if let ModuleMember::Lazy(hook, branch) =
             self.selected_module_member(file, name, END, access, mode)
         {
@@ -16337,7 +16391,7 @@ impl<'a> Graph<'a> {
             }
         }
         for (file, source) in self.files.iter().enumerate() {
-            if !source.is_runtime_module() {
+            if source.is_stub() {
                 continue;
             }
             let initialization_imports = OnceCell::new();
@@ -17989,7 +18043,14 @@ impl<'a> Graph<'a> {
                 definition.dispatch_callers = dispatch_callers.remove(&id).unwrap_or_default();
                 definitions.insert(key, definition);
             }
-            if symbol.stub_declaration || name == "_" || conventional_dunder(name) {
+            if symbol.stub_declaration
+                || name == "_"
+                || conventional_dunder(name)
+                || symbol.runtime_annotation_only
+                    && scope.names.get(name.as_str()).is_some_and(|bindings| {
+                        bindings.iter().any(|binding| self.read.contains(binding))
+                    })
+            {
                 continue;
             }
             let public = !name.starts_with('_');
@@ -18651,110 +18712,15 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
     let mut reads = BTreeSet::new();
     while let Some(expression) = expressions.pop() {
         match &expression.kind {
-            ExpressionKind::NamedAssignment { name, value } => {
+            ExpressionKind::NamedAssignment { name, .. } => {
                 assigned.insert(name.text.as_str());
-                expressions.push(value);
             }
             ExpressionKind::Name(name) => {
                 reads.insert(name.as_str());
             }
-            ExpressionKind::Member(value, _)
-            | ExpressionKind::Not(value)
-            | ExpressionKind::IntegerHexFormat { value, .. }
-            | ExpressionKind::IdentityDefaultLambda(value)
-            | ExpressionKind::DeferredLambda(value)
-            | ExpressionKind::Await(value) => expressions.push(value),
-            ExpressionKind::Call {
-                function,
-                arguments,
-                keywords,
-            }
-            | ExpressionKind::SingleArgumentExpansion {
-                function,
-                arguments,
-                keywords,
-            } => {
-                expressions.push(function);
-                expressions.extend(arguments);
-                expressions.extend(keywords.iter().map(|(_, value)| value));
-            }
-            ExpressionKind::ForwardingCall {
-                function,
-                positional,
-                keywords,
-            } => {
-                expressions.extend([function.as_ref(), positional.as_ref(), keywords.as_ref()]);
-            }
-            ExpressionKind::KeywordMappingCall {
-                function,
-                arguments,
-                mapping,
-            } => {
-                expressions.extend([function.as_ref(), mapping.as_ref()]);
-                expressions.extend(arguments);
-            }
-            ExpressionKind::RepeatedKeywordCall {
-                function,
-                arguments,
-            } => {
-                expressions.push(function);
-                expressions.extend(arguments);
-            }
-            ExpressionKind::Sequence { items: values, .. }
-            | ExpressionKind::Dictionary(values)
-            | ExpressionKind::FormattedString(values)
-            | ExpressionKind::Boolean { values, .. }
-            | ExpressionKind::Addition(values)
-            | ExpressionKind::Divide(values)
-            | ExpressionKind::RegistryProduct(values)
-            | ExpressionKind::BitwiseUnion(values)
-            | ExpressionKind::PercentFormat(values)
-            | ExpressionKind::SuffixSlice(values)
-            | ExpressionKind::PrefixSlice(values)
-            | ExpressionKind::Operands(values) => expressions.extend(values),
-            ExpressionKind::Comprehension {
-                iterators,
-                elements,
-                ..
-            } => {
-                expressions.extend(elements);
-                for iterator in iterators {
-                    expressions.push(&iterator.iterable);
-                    expressions.extend(&iterator.filters);
-                }
-            }
-            ExpressionKind::Compare { left, right, .. }
-            | ExpressionKind::OrderingComparison { left, right } => {
-                expressions.extend([left.as_ref(), right.as_ref()]);
-            }
-            ExpressionKind::Subscript { value, index } => {
-                expressions.extend([value.as_ref(), index.as_ref()]);
-            }
-            ExpressionKind::Conditional {
-                test,
-                body,
-                otherwise,
-            } => expressions.extend([test.as_ref(), body.as_ref(), otherwise.as_ref()]),
-            ExpressionKind::Membership {
-                element, container, ..
-            } => expressions.extend([element.as_ref(), container.as_ref()]),
-            ExpressionKind::Text(_)
-            | ExpressionKind::IterationVariable(_)
-            | ExpressionKind::Bool(_)
-            | ExpressionKind::Scalar(_)
-            | ExpressionKind::None
-            | ExpressionKind::ConstantLambda
-            | ExpressionKind::NullaryConstantLambda
-            | ExpressionKind::DeferredBoolLambda
-            | ExpressionKind::RegistryDeferredLambda
-            | ExpressionKind::LiteralTextSet(_)
-            | ExpressionKind::DeferredCallbackLambda
-            | ExpressionKind::IdentityLambda
-            | ExpressionKind::SecondArgumentIdentityLambda
-            | ExpressionKind::VariadicIdentityFactoryLambda
-            | ExpressionKind::EmptyListComprehension
-            | ExpressionKind::IdentityDecoratorLambda => {}
+            _ => {}
         }
+        push_expression_children(expression, &mut expressions);
     }
     reads.retain(|name| {
         !assigned.contains(name) && !definition.global_reads.iter().any(|global| global == name)
@@ -18765,6 +18731,109 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
     }
     reads.extend(nested_reads);
     reads
+}
+
+fn push_expression_children<'a>(expression: &'a Expression, expressions: &mut Vec<&'a Expression>) {
+    match &expression.kind {
+        ExpressionKind::NamedAssignment { value, .. } => expressions.push(value),
+        ExpressionKind::Member(value, _)
+        | ExpressionKind::Not(value)
+        | ExpressionKind::IntegerHexFormat { value, .. }
+        | ExpressionKind::IdentityDefaultLambda(value)
+        | ExpressionKind::DeferredLambda(value)
+        | ExpressionKind::Await(value) => expressions.push(value),
+        ExpressionKind::Call {
+            function,
+            arguments,
+            keywords,
+        }
+        | ExpressionKind::SingleArgumentExpansion {
+            function,
+            arguments,
+            keywords,
+        } => {
+            expressions.push(function);
+            expressions.extend(arguments);
+            expressions.extend(keywords.iter().map(|(_, value)| value));
+        }
+        ExpressionKind::ForwardingCall {
+            function,
+            positional,
+            keywords,
+        } => {
+            expressions.extend([function.as_ref(), positional.as_ref(), keywords.as_ref()]);
+        }
+        ExpressionKind::KeywordMappingCall {
+            function,
+            arguments,
+            mapping,
+        } => {
+            expressions.extend([function.as_ref(), mapping.as_ref()]);
+            expressions.extend(arguments);
+        }
+        ExpressionKind::RepeatedKeywordCall {
+            function,
+            arguments,
+        } => {
+            expressions.push(function);
+            expressions.extend(arguments);
+        }
+        ExpressionKind::Sequence { items: values, .. }
+        | ExpressionKind::Dictionary(values)
+        | ExpressionKind::FormattedString(values)
+        | ExpressionKind::Boolean { values, .. }
+        | ExpressionKind::Addition(values)
+        | ExpressionKind::Divide(values)
+        | ExpressionKind::RegistryProduct(values)
+        | ExpressionKind::BitwiseUnion(values)
+        | ExpressionKind::PercentFormat(values)
+        | ExpressionKind::SuffixSlice(values)
+        | ExpressionKind::PrefixSlice(values)
+        | ExpressionKind::Operands(values) => expressions.extend(values),
+        ExpressionKind::Comprehension {
+            iterators,
+            elements,
+            ..
+        } => {
+            expressions.extend(elements);
+            for iterator in iterators {
+                expressions.push(&iterator.iterable);
+                expressions.extend(&iterator.filters);
+            }
+        }
+        ExpressionKind::Compare { left, right, .. }
+        | ExpressionKind::OrderingComparison { left, right } => {
+            expressions.extend([left.as_ref(), right.as_ref()]);
+        }
+        ExpressionKind::Subscript { value, index } => {
+            expressions.extend([value.as_ref(), index.as_ref()]);
+        }
+        ExpressionKind::Conditional {
+            test,
+            body,
+            otherwise,
+        } => expressions.extend([test.as_ref(), body.as_ref(), otherwise.as_ref()]),
+        ExpressionKind::Membership {
+            element, container, ..
+        } => expressions.extend([element.as_ref(), container.as_ref()]),
+        ExpressionKind::Name(_)
+        | ExpressionKind::Text(_)
+        | ExpressionKind::IterationVariable(_)
+        | ExpressionKind::Bool(_)
+        | ExpressionKind::Scalar(_)
+        | ExpressionKind::None
+        | ExpressionKind::ConstantLambda
+        | ExpressionKind::NullaryConstantLambda
+        | ExpressionKind::DeferredBoolLambda
+        | ExpressionKind::RegistryDeferredLambda
+        | ExpressionKind::LiteralTextSet(_)
+        | ExpressionKind::DeferredCallbackLambda
+        | ExpressionKind::IdentityLambda
+        | ExpressionKind::SecondArgumentIdentityLambda
+        | ExpressionKind::VariadicIdentityFactoryLambda
+        | ExpressionKind::EmptyListComprehension
+        | ExpressionKind::IdentityDecoratorLambda => {}
+    }
 }
 
 // Function locals are declared at compile time, including bindings in

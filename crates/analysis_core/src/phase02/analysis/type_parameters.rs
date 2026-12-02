@@ -343,6 +343,7 @@ impl<'a> Graph<'a> {
                 name: &parameter.name,
                 binding: Binding::TypeParameter(parameter, owner),
                 stub_declaration: self.symbols[owner].stub_declaration,
+                runtime_annotation_only: false,
             });
         }
         self.type_parameters.insert(owner, bindings);

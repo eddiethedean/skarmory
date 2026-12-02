@@ -211,10 +211,14 @@ bodies, and classes made up of declaration-only suites. This includes
 conditional class declarations guarded by static expressions. Concrete stub
 implementations and their local bindings retain the ordinary checks. Runtime
 `.py` and `.pyw` sources use the same rules for placeholder bodies and
-annotation-only bindings.
+annotation-only bindings. Reads of a module binding also count for its
+annotation-only declaration. Windowed scripts retain the names in their
+own explicit `__all__`.
 
 Runtime and stub siblings have distinct source identities. Runtime imports
-use the implementation when present. Normalized file facts preserve
+use the implementation when present, while imports within stubs can resolve
+declarations in selected stub modules. References in stub guards count as
+possible uses. Normalized file facts preserve
 declaration policy across cache states and worker counts, and one leading
 UTF-8 byte-order mark is removed before parsing.
 
