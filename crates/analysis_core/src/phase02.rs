@@ -526,6 +526,8 @@ struct Summary {
     analysis_error_count: usize,
     coverage_status: &'static str,
     languages: BTreeMap<&'static str, usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    by_directory: Vec<DirectoryRollup>,
     #[serde(skip_serializing_if = "Option::is_none")]
     dead_code_below_threshold: Option<BelowThreshold>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -550,6 +552,23 @@ struct Summary {
     pr_impact: Option<workflow::Impact>,
     #[serde(skip_serializing_if = "Option::is_none")]
     baseline: Option<workflow::BaselineSummary>,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct DirectoryRollup {
+    path: String,
+    total: usize,
+    files: usize,
+    #[serde(skip_serializing_if = "count_is_zero")]
+    dead_code: usize,
+    #[serde(skip_serializing_if = "count_is_zero")]
+    quality: usize,
+    rules: BTreeMap<&'static str, usize>,
+    severities: BTreeMap<&'static str, usize>,
+}
+
+fn count_is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 #[derive(Debug, Serialize)]
@@ -941,7 +960,7 @@ pub struct Report {
 }
 
 impl Report {
-    fn group_unused_class_methods(&mut self) {
+    fn finalize_findings(&mut self) {
         if let Some(evidence) = &mut self.analysis_summary.dead_code_evidence {
             let grouped = self
                 .categories
@@ -961,7 +980,55 @@ impl Report {
                     method.name = Some(format!("{class}.{name}"));
                 }
             }
+            self.analysis_summary.by_directory = self.directory_rollups();
         }
+    }
+
+    fn directory_rollups(&self) -> Vec<DirectoryRollup> {
+        let dead = self.categories.iter().map(|row| {
+            (
+                row.file.as_str(),
+                row.rule_id,
+                row.severity.unwrap_or("LOW"),
+                true,
+            )
+        });
+        let quality = self.quality.iter().flatten().map(|row| {
+            (
+                row.relative_file.as_deref().unwrap_or(&row.file),
+                row.rule_id,
+                row.severity,
+                false,
+            )
+        });
+        let mut directories = BTreeMap::<&str, (DirectoryRollup, BTreeSet<&str>)>::new();
+        for (file, rule, severity, dead_code) in dead.chain(quality) {
+            let directory = Path::new(file)
+                .parent()
+                .and_then(Path::to_str)
+                .filter(|path| !path.is_empty())
+                .unwrap_or(".");
+            let (row, files) = directories.entry(directory).or_default();
+            files.insert(file);
+            row.total += 1;
+            if dead_code {
+                row.dead_code += 1;
+            } else {
+                row.quality += 1;
+            }
+            *row.rules.entry(rule).or_default() += 1;
+            *row.severities.entry(severity).or_default() += 1;
+        }
+        let mut rollups: Vec<_> = directories
+            .into_iter()
+            .map(|(path, (mut row, files))| {
+                row.path = preview_source::display(Path::new(path));
+                row.files = files.len();
+                row
+            })
+            .collect();
+        rollups.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.path.cmp(&b.path)));
+        rollups
     }
 
     pub fn is_complete(&self) -> bool {
@@ -1249,7 +1316,7 @@ enum ScanScope {
 
 pub fn scan(path: &Path, options: &Options) -> Result<Report, ConfigError> {
     let mut report = scan_with_context(path, options, None, None)?;
-    report.group_unused_class_methods();
+    report.finalize_findings();
     Ok(report)
 }
 
@@ -1318,7 +1385,7 @@ fn scan_selected(
         FactCache::for_project(
             directory,
             if project_wildcards {
-                "phase03-module-v86/ruff-0.0.12/py313/utf8-universal"
+                "phase03-module-v87/ruff-0.0.12/py313/utf8-universal"
             } else {
                 "phase02-module-v39/ruff-0.0.12/py311/utf8-universal"
             },
@@ -2119,6 +2186,7 @@ fn scan_selected(
             analysis_error_count: issues.len(),
             coverage_status: status,
             languages,
+            by_directory: Vec::new(),
             dead_code_below_threshold,
             scope_notes,
             static_import_graph: analysis.static_import_graph.filter(|_| python_complete),

@@ -264,6 +264,10 @@ entry modules, modules from static package metadata, and modules disconnected
 from those roots through the selected import graph. These observations are
 separate from unused-file findings and runtime reachability. The gate also
 replays the original synthetic module graph inputs against the native model.
+Phase 0.3 reports also group listed findings under `analysis_summary.by_directory`.
+Each row counts findings and distinct files after listing and workflow filters.
+Rendered reStructuredText calls on known module instances retain the resolved
+public method with possible-use evidence and the admitted documentation path.
 
 The standalone smoke replay stages the six original files and checks complete
 native coverage at each original confidence threshold across cache states
@@ -279,7 +283,7 @@ inputs. The two reference backends agreed on the original mixed-language
 finding comparison and its Python projection. The frozen Linux reference
 build supplies the pinned Skylos Go engine to both reference backends.
 The local native replay selected all 1,065 Python sources and extracted
-226. The frontend lowers bounded set literals and models a single builtin
+240. The frontend lowers bounded set literals and models a single builtin
 exception handler around a bounded statement. List and tuple displays can
 expand fresh builtin sequences, stable tuples, and exact strings. When an
 operand or item count exceeds the model, the report locates the expansion.
@@ -287,7 +291,10 @@ The frontend also lowers explicit f-string conversions and bounded literal
 format specifications. The analyzer resolves `__str__` and `__repr__`
 for selected source receivers and reports formatting it cannot model at
 the original operand.
-Unsupported constructs in the other 839 sources still block candidate
+The analyzer resolves bounded builtin slices with Python index ordering and
+dictionary unpacking with fresh literal dictionaries and exact string keys.
+Unresolved operands retain source-located coverage errors.
+Unsupported constructs in the other 825 sources still block candidate
 finding parity.
 
 ### Unused Python dependencies

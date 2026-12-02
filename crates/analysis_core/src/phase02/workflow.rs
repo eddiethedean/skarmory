@@ -260,7 +260,7 @@ pub fn run(path: &Path, options: &Options, settings: &Settings) -> Result<Outcom
     }
 
     // A method can be grouped only under a class finding that survived filtering.
-    report.group_unused_class_methods();
+    report.finalize_findings();
 
     let strict = settings.strict || (settings.gate && report.gate_policy.strict);
     let require_complete =

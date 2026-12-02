@@ -815,6 +815,35 @@ pub struct SequenceElement {
     pub spread_at: Option<Location>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DictionaryElement {
+    pub key: Option<Expression>,
+    pub value: Expression,
+}
+
+impl DictionaryElement {
+    pub fn expressions(&self) -> impl Iterator<Item = &Expression> {
+        self.key.iter().chain(std::iter::once(&self.value))
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SliceBounds {
+    pub start: Option<Expression>,
+    pub stop: Option<Expression>,
+    pub step: Option<Expression>,
+}
+
+impl SliceBounds {
+    pub fn parts(&self) -> [Option<&Expression>; 3] {
+        [self.start.as_ref(), self.stop.as_ref(), self.step.as_ref()]
+    }
+
+    pub fn expressions(&self) -> impl Iterator<Item = &Expression> {
+        self.parts().into_iter().flatten()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum StringConversion {
     Str,
@@ -887,6 +916,7 @@ pub enum ExpressionKind {
         list: bool,
     },
     Dictionary(Vec<Expression>),
+    ExpandedDictionary(Vec<DictionaryElement>),
     Comprehension {
         form: ComprehensionForm,
         iterators: Vec<ComprehensionIterator>,
@@ -895,6 +925,10 @@ pub enum ExpressionKind {
     Subscript {
         value: Box<Expression>,
         index: Box<Expression>,
+    },
+    SliceRead {
+        receiver: Box<Expression>,
+        bounds: Box<SliceBounds>,
     },
     Conditional {
         test: Box<Expression>,
@@ -3815,6 +3849,12 @@ impl Lowering<'_> {
                     .flat_map(|item| item.key.iter().chain(std::iter::once(&item.value)));
                 ExpressionKind::Dictionary(values.map(lower).collect::<Result<_, _>>()?)
             }
+            Expr::Dict(node) if self.4 => ExpressionKind::ExpandedDictionary(
+                node.items.iter().map(|item| Ok(DictionaryElement {
+                    key: item.key.as_ref().map(lower).transpose()?,
+                    value: lower(&item.value)?,
+                })).collect::<Result<_, FrontendError>>()?,
+            ),
             Expr::Generator(node) => self.comprehension(
                 &node.generators,
                 &[&node.elt],
@@ -3842,7 +3882,7 @@ impl Lowering<'_> {
                     && slice.upper.is_none() && slice.step.is_none()
                     && let Some(lower_bound) = slice.lower.as_deref() =>
             {
-                ExpressionKind::SuffixSlice(vec![lower(&node.value)?, lower(lower_bound)?])
+                ExpressionKind::SuffixSlice(vec![lower(&node.value)?, self.slice_bound(lower_bound, next)?])
             }
             Expr::Subscript(node)
                 if self.4
@@ -3850,7 +3890,17 @@ impl Lowering<'_> {
                     && slice.lower.is_none() && slice.step.is_none()
                     && let Some(upper_bound) = slice.upper.as_deref() =>
             {
-                ExpressionKind::PrefixSlice(vec![lower(&node.value)?, lower(upper_bound)?])
+                ExpressionKind::PrefixSlice(vec![lower(&node.value)?, self.slice_bound(upper_bound, next)?])
+            }
+            Expr::Subscript(node) if self.4 && let Expr::Slice(slice) = node.slice.as_ref() => {
+                ExpressionKind::SliceRead {
+                    receiver: Box::new(lower(&node.value)?),
+                    bounds: Box::new(SliceBounds {
+                        start: slice.lower.as_deref().map(|value| self.slice_bound(value, next)).transpose()?,
+                        stop: slice.upper.as_deref().map(|value| self.slice_bound(value, next)).transpose()?,
+                        step: slice.step.as_deref().map(|value| self.slice_bound(value, next)).transpose()?,
+                    }),
+                }
             }
             Expr::Subscript(node) => ExpressionKind::Subscript {
                 value: Box::new(lower(&node.value)?),
@@ -3943,6 +3993,30 @@ impl Lowering<'_> {
             at: self.0.locate(expression.start()),
             kind,
         })
+    }
+
+    fn slice_bound(&self, value: &Expr, depth: usize) -> Result<Expression, FrontendError> {
+        self.check(value, depth)?;
+        if let Expr::UnaryOp(signed) = value
+            && matches!(signed.op, UnaryOp::UAdd | UnaryOp::USub)
+            && let Expr::NumberLiteral(number) = signed.operand.as_ref()
+            && let ruff_python_ast::Number::Int(integer) = &number.value
+            && let Some(unsigned) = integer.as_u64()
+        {
+            let magnitude = i128::from(unsigned);
+            let signed = if signed.op == UnaryOp::USub {
+                -magnitude
+            } else {
+                magnitude
+            };
+            if let Ok(integer) = i64::try_from(signed) {
+                return Ok(Expression {
+                    at: self.0.locate(value.start()),
+                    kind: ExpressionKind::Scalar(Some(integer)),
+                });
+            }
+        }
+        self.expression(value, depth)
     }
 
     fn comprehension(

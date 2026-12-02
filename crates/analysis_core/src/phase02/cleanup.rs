@@ -215,7 +215,7 @@ impl Scan {
             Some(&mut inputs),
             super::ScanScope::Project,
         )?;
-        report.group_unused_class_methods();
+        report.finalize_findings();
         Ok(Self { report, inputs })
     }
 

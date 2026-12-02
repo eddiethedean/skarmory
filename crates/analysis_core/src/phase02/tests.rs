@@ -1,6 +1,243 @@
 use super::*;
 
 #[test]
+fn dictionary_expansion_uses_the_last_value_for_each_key() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("app.py");
+    let options = Options {
+        profile: Profile::SkylosPhase03,
+        grep_verify: Some(false),
+        ..Options::default()
+    };
+    let read =
+        |options: &Options| serde_json::to_value(scan(temp.path(), options).unwrap()).unwrap();
+    std::fs::write(
+        &input,
+        concat!(
+            "def older(): return 1\n",
+            "def selected(): return 2\n",
+            "def retained(): return 3\n",
+            "callbacks = {**{'target': older, 'keep': retained}, **{'target': selected}}\n",
+            "callbacks['target']()\n",
+            "callbacks['keep']()\n",
+        ),
+    )
+    .unwrap();
+    let report = read(&options);
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    let called: BTreeSet<_> = report["dead_code_evidence"]["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| {
+            row["evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["kind"] == "direct_call")
+        })
+        .map(|row| row["qualified_name"].as_str().unwrap())
+        .collect();
+    assert_eq!(called, BTreeSet::from(["app.selected", "app.retained"]));
+    let cache_dir = temp.path().join(".cache");
+    for workers in [1, 4] {
+        let mut cached = read(&Options {
+            cache_dir: Some(cache_dir.clone()),
+            workers,
+            ..options.clone()
+        });
+        cached.as_object_mut().unwrap().remove("cache");
+        assert_eq!(cached, report);
+    }
+    for source in [
+        "value = {**unbounded}\n",
+        "value = {**{1: 2}}\n",
+        "base = {'key': 1}\nvalue = {**base}\n",
+    ] {
+        std::fs::write(&input, source).unwrap();
+        let report = read(&options);
+        assert_eq!(report["coverage"]["status"], "incomplete");
+        assert_eq!(report["coverage"]["extracted_files"], 1);
+        assert_eq!(
+            report["coverage"]["issues"][0]["kind"],
+            "unresolved_dictionary_unpack"
+        );
+    }
+}
+
+#[test]
+fn documented_instance_method_retains_only_the_rendered_source_binding() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::create_dir(root.join("docs")).unwrap();
+    std::fs::write(
+        root.join("app.py"),
+        concat!(
+            "class App:\n",
+            "    def documented(self, value): return value\n",
+            "    def quoted_only(self): return 2\n",
+            "    def example(self): return 3\n",
+            "app = App()\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("other.py"),
+        "class Other:\n    def documented(self, value): return value\nother = Other()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("docs/api.rst"),
+        concat!(
+            "Call ``app.documented('ok')``. app.quoted_only() appears as prose.\n\n",
+            ".. code-block:: python\n\n",
+            "    app.example()\n",
+        ),
+    )
+    .unwrap();
+    let report = serde_json::to_value(
+        scan(
+            root,
+            &Options {
+                profile: Profile::SkylosPhase03,
+                grep_verify: Some(false),
+                ..Options::default()
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    let documented: Vec<_> = report["dead_code_evidence"]["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| {
+            row["evidence"].as_array().unwrap().iter().any(|event| {
+                event["kind"] == "api_docs_reference" && event["certainty"] == "possible"
+            })
+        })
+        .map(|row| (&row["qualified_name"], &row["documentation_sources"]))
+        .collect();
+    assert_eq!(
+        documented,
+        [(&json!("app.App.documented"), &json!(["docs/api.rst"]))]
+    );
+    let unused = report["unused_functions"].as_array().unwrap();
+    for name in [
+        "app.App.quoted_only",
+        "app.App.example",
+        "other.Other.documented",
+    ] {
+        assert!(unused.iter().any(|row| row["full_name"] == name), "{name}");
+    }
+}
+
+#[test]
+fn directory_rollups_count_listed_findings_and_distinct_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::create_dir_all(root.join("src/api")).unwrap();
+    std::fs::write(
+        root.join("src/api/views.py"),
+        "def stale(): return 1\ndef unused(): return 2\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/api/active.py"), "print('active')\n").unwrap();
+    std::fs::write(root.join("other.py"), "def standalone(): return 3\n").unwrap();
+    let report = serde_json::to_value(
+        scan(
+            root,
+            &Options {
+                profile: Profile::SkylosPhase03,
+                grep_verify: Some(false),
+                ..Options::default()
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    assert_eq!(
+        report["analysis_summary"]["by_directory"],
+        json!([
+            {"path":"src/api", "total":2, "files":1, "dead_code":2, "rules":{"SKY-U001":2}, "severities":{"LOW":2}},
+            {"path":".", "total":1, "files":1, "dead_code":1, "rules":{"SKY-U001":1}, "severities":{"LOW":1}},
+        ])
+    );
+}
+
+#[test]
+fn builtin_slice_reads_preserve_order_and_stop_at_unknown_boundaries() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("app.py");
+    let options = Options {
+        profile: Profile::SkylosPhase03,
+        grep_verify: Some(false),
+        ..Options::default()
+    };
+    let read =
+        |options: &Options| serde_json::to_value(scan(temp.path(), options).unwrap()).unwrap();
+    std::fs::write(
+        &input,
+        concat!(
+            "def first(): return 1\n",
+            "def middle(): return 2\n",
+            "def last(): return 3\n",
+            "items = (first, middle, last)\n",
+            "chosen, other = items[::-2]\n",
+            "if 'a界🙂z'[1:-1][::-1] == '🙂界' and 'abc'[2:-1:-1] == '' and 'abc'[:-1] == 'ab' and 'abc'[1:] == 'bc':\n",
+            "    chosen()\n",
+            "else:\n",
+            "    middle()\n",
+        ),
+    )
+    .unwrap();
+    let report = read(&options);
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    let used: Vec<_> = report["dead_code_evidence"]["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| {
+            row["evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["kind"] == "direct_call" && event["certainty"] == "certain")
+        })
+        .map(|row| row["qualified_name"].as_str().unwrap())
+        .collect();
+    assert_eq!(used, ["app.last"]);
+    let cache_dir = temp.path().join(".cache");
+    for workers in [1, 4] {
+        let mut cached = read(&Options {
+            cache_dir: Some(cache_dir.clone()),
+            workers,
+            ..options.clone()
+        });
+        cached.as_object_mut().unwrap().remove("cache");
+        assert_eq!(cached, report);
+    }
+
+    for source in [
+        "value = 'abc'[::0]\n",
+        "value = receiver[1:3]\n",
+        "value = 'abc'[start:2]\n",
+        "items = [1, 2]\nvalue = items[:]\n",
+    ] {
+        std::fs::write(&input, source).unwrap();
+        let report = read(&options);
+        assert_eq!(report["coverage"]["status"], "incomplete");
+        assert_eq!(report["coverage"]["extracted_files"], 1);
+        assert_eq!(
+            report["coverage"]["issues"][0]["kind"],
+            "unresolved_subscript"
+        );
+    }
+}
+
+#[test]
 #[ignore = "invoked by the pinned uncertainty ledger adapter"]
 fn pinned_uncertainty_ledger() {
     #[derive(serde::Deserialize)]

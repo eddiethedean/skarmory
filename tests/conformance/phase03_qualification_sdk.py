@@ -30,6 +30,12 @@ _RUST_TEST = "test_rust_dead_code_is_experimental_and_hidden_by_default"
 _RUST_CASE = f"{_RUST_SOURCE}::{_RUST_TEST}"
 _RUST_ASSERTION = 204
 _RUST_OMITTED = (205, 207, 208, 214, 215, 216)
+_ROLLUP_SOURCE = "test/test_analyzer.py"
+_ROLLUP_TEST = "test_analysis_summary_includes_directory_rollups"
+_ROLLUP_CASE = f"{_ROLLUP_SOURCE}::TestSkylos::{_ROLLUP_TEST}"
+_ROLLUP_ASSERTIONS = (344, 345)
+_ROLLUP_OMITTED = (343, 346, 347)
+_DOCUMENTED_INSTANCE_CALL = "test/test_dead_code_liveness.py::test_documented_public_method_is_live"
 _HIDDEN_PARAMETERS = f"{_RUST_SOURCE}::test_unused_parameters_are_hidden_by_default_with_a_count"
 RETAINED_RECEIVER = (
     "test/test_dead_code_uncertainty_output.py::test_retained_receiver_json_reports_uncertainty_and_known_use"
@@ -88,6 +94,12 @@ def validate_sdk_scope(case):
         or case.get("audit_deferred_milestone") != "0.8"
     ):
         raise ValueError("The mixed Rust fixture requires its original Python-only scope")
+    if case["id"] == _ROLLUP_CASE and (
+        case["source"] != _ROLLUP_SOURCE
+        or case["assertions"] != [f"{_ROLLUP_SOURCE}:{n}" for n in _ROLLUP_ASSERTIONS]
+        or case.get("omitted_assertions") != [f"{_ROLLUP_SOURCE}:{n}" for n in _ROLLUP_OMITTED]
+    ):
+        raise ValueError("The rollup fixture requires its audited files and dead-code assertions")
 
 
 def _python_part_of_rust_test(original):
@@ -109,6 +121,27 @@ def _python_part_of_rust_test(original):
     exec(compile(ast.Module(body=[test], type_ignores=[]), filename, "exec", optimize=0),
          original.__globals__, namespace)
     return namespace[_RUST_TEST]
+
+
+def _dead_code_directory_rollup_test(original):
+    filename = original.__code__.co_filename
+    tree = ast.parse(Path(filename).read_bytes(), filename=filename)
+    [owner] = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "TestSkylos"]
+    [test] = [node for node in owner.body if isinstance(node, ast.FunctionDef) and node.name == _ROLLUP_TEST]
+    assertions = [node for node in test.body if isinstance(node, ast.Assert)]
+    expected = ast.parse('assert api_rollup["files"] == 1\nassert api_rollup["dead_code"] >= 1').body
+    if (
+        original.__code__.co_firstlineno != test.lineno or test.decorator_list
+        or tuple(node.lineno for node in assertions) != tuple(sorted((*_ROLLUP_ASSERTIONS, *_ROLLUP_OMITTED)))
+        or [ast.dump(node) for node in assertions if node.lineno in _ROLLUP_ASSERTIONS]
+        != [ast.dump(node) for node in expected]
+    ):
+        raise ValueError("The pinned rollup fixture changed its audited assertions")
+    test.body = [node for node in test.body if not isinstance(node, ast.Assert) or node.lineno in _ROLLUP_ASSERTIONS]
+    namespace = {}
+    exec(compile(ast.Module(body=[test], type_ignores=[]), filename, "exec", optimize=0),
+         original.__globals__, namespace)
+    return namespace[_ROLLUP_TEST].__get__(original.__self__)
 
 
 def _candidate_inputs(signature, *args, **kwargs):
@@ -184,6 +217,8 @@ def patch_sdk_analysis(patch, item, analyze):
 
     if item.nodeid == _RUST_CASE:
         patch.setattr(item, "obj", _python_part_of_rust_test(item.obj))
+    if item.nodeid == _ROLLUP_CASE:
+        patch.setattr(item, "obj", _dead_code_directory_rollup_test(item.obj))
     if item.nodeid == _HIDDEN_PARAMETERS:
         patch.setattr(item.module, "scope_note_lines", lambda report: report["analysis_summary"].get("scope_notes", []))
     for name, value in list(vars(item.module).items()):
@@ -543,6 +578,9 @@ def verify_public_api_documentation_sources(case, target, report):
         }
         if controls & documented.keys():
             raise ValueError("Private or unrendered neighboring APIs gained documentation evidence")
+    elif key == _DOCUMENTED_INSTANCE_CALL:
+        if documented != {"app.App.open_instance_resource": {"docs/config.rst"}}:
+            raise ValueError("The documented instance call did not retain its exact source method and page")
 
 
 def qualification_report(case, path, options, report, scan=None, *, allow_incomplete=False):
@@ -585,6 +623,8 @@ def qualification_report(case, path, options, report, scan=None, *, allow_incomp
         verify_type_parameter_fixture(key, target, options, report, scan)
         verify_cache_worker_replay()
     if IMPORT_BINDING_CACHE_WORKER in case.get("prerequisites", ()) and scan is not None:
+        verify_cache_worker_replay()
+    if key == _ROLLUP_CASE:
         verify_cache_worker_replay()
     if stub_fixture:
         verify_cache_worker_replay()

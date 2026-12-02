@@ -795,6 +795,17 @@ impl<'a> Graph<'a> {
             | ExpressionKind::Member(value, _)
             | ExpressionKind::Not(value)
             | ExpressionKind::Await(value) => visit(self, value),
+            ExpressionKind::SliceRead { receiver, bounds } => {
+                visit(self, receiver);
+                for bound in bounds.expressions() {
+                    visit(self, bound);
+                }
+            }
+            ExpressionKind::ExpandedDictionary(items) => {
+                for value in items.iter().flat_map(DictionaryElement::expressions) {
+                    visit(self, value);
+                }
+            }
             ExpressionKind::Subscript {
                 value: left,
                 index: right,

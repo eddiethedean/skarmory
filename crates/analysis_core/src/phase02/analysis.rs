@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 
 use skarmory_python::Location;
 use skarmory_python::phase02::{
-    ComprehensionForm, ComprehensionIterator, Definition, DefinitionKind, DjangoBackendListEdit,
-    Expression, ExpressionKind, Import, Name, SequenceElement, Statement, StatementKind,
-    StringConversion, TypeParameter, is_private_name,
+    ComprehensionForm, ComprehensionIterator, Definition, DefinitionKind, DictionaryElement,
+    DjangoBackendListEdit, Expression, ExpressionKind, Import, Name, SequenceElement, Statement,
+    StatementKind, StringConversion, TypeParameter, is_private_name,
 };
 
 use super::config::{CONFIGURED_ENTRYPOINT, Entrypoint, EntrypointSuppression, FastapiRouterMode};
@@ -632,6 +632,8 @@ fn expression_may_raise_import_error(expression: &Expression) -> bool {
         | ExpressionKind::SingleArgumentExpansion { .. }
         | ExpressionKind::KeywordMappingCall { .. }
         | ExpressionKind::RepeatedKeywordCall { .. }
+        | ExpressionKind::SliceRead { .. }
+        | ExpressionKind::ExpandedDictionary(_)
         | ExpressionKind::StringConversion { .. }
         | ExpressionKind::StaticStringFormat { .. }
         | ExpressionKind::ForwardingCall { .. } => true,
@@ -1987,8 +1989,13 @@ impl<'a> Graph<'a> {
                         _ => None,
                     };
                     let inferred_items = self.phase03
-                        && (matches!(value.kind, ExpressionKind::ExpandedSequence(_))
-                            || matches!(&value.kind, ExpressionKind::Call { function, .. }
+                        && (matches!(
+                            value.kind,
+                            ExpressionKind::ExpandedSequence(_)
+                                | ExpressionKind::SliceRead { .. }
+                                | ExpressionKind::PrefixSlice(_)
+                                | ExpressionKind::SuffixSlice(_)
+                        ) || matches!(&value.kind, ExpressionKind::Call { function, .. }
                             if matches!(&function.kind, ExpressionKind::Member(_, method) if method == "split")));
                     for (index, name) in names.iter().enumerate() {
                         // Every RHS element sees the namespace before any of the stores.
@@ -2319,6 +2326,17 @@ impl<'a> Graph<'a> {
             ExpressionKind::ExpandedSequence(items) => {
                 for item in items {
                     recurse(self, &item.value);
+                }
+            }
+            ExpressionKind::ExpandedDictionary(items) => {
+                for value in items.iter().flat_map(DictionaryElement::expressions) {
+                    recurse(self, value);
+                }
+            }
+            ExpressionKind::SliceRead { receiver, bounds } => {
+                recurse(self, receiver);
+                for bound in bounds.expressions() {
+                    recurse(self, bound);
                 }
             }
             ExpressionKind::Subscript { value, index }
@@ -6961,6 +6979,8 @@ impl<'a> Graph<'a> {
                     | ExpressionKind::PercentFormat(_)
                     | ExpressionKind::SuffixSlice(_)
                     | ExpressionKind::PrefixSlice(_)
+                    | ExpressionKind::SliceRead { .. }
+                    | ExpressionKind::ExpandedDictionary(_)
                     | ExpressionKind::Operands(_)
             )
         {
@@ -8358,8 +8378,6 @@ impl<'a> Graph<'a> {
             | ExpressionKind::RegistryProduct(operands)
             | ExpressionKind::BitwiseUnion(operands)
             | ExpressionKind::PercentFormat(operands)
-            | ExpressionKind::SuffixSlice(operands)
-            | ExpressionKind::PrefixSlice(operands)
             | ExpressionKind::Operands(operands) => {
                 if self.has_namespace_reads(scope)
                     && operands
@@ -8377,6 +8395,27 @@ impl<'a> Graph<'a> {
             ExpressionKind::ExpandedSequence(items) => self
                 .expanded_sequence(scope, before, items, recurse)
                 .map_or(Value::Unknown, Value::Sequence),
+            ExpressionKind::SliceRead { receiver, bounds } => self
+                .slice_read(scope, receiver, bounds.parts(), before, recurse)
+                .unwrap_or(Value::Unknown),
+            ExpressionKind::SuffixSlice(values) | ExpressionKind::PrefixSlice(values) => {
+                let [receiver, bound] = values.as_slice() else {
+                    return Value::Unknown;
+                };
+                let bounds = single_slice_bound(&expression.kind, bound);
+                self.slice_read(scope, receiver, bounds, before, recurse)
+                    .unwrap_or_else(|| {
+                        if self.has_namespace_reads(scope)
+                            && values
+                                .iter()
+                                .any(|value| recurse(self, value).may_contain_namespace())
+                        {
+                            Value::OpaqueNamespace
+                        } else {
+                            Value::OperatorResult
+                        }
+                    })
+            }
             ExpressionKind::LiteralTextSet(_) => Value::BuiltinIterable,
             ExpressionKind::SetLiteral(items) => {
                 if items
@@ -8391,6 +8430,9 @@ impl<'a> Graph<'a> {
             ExpressionKind::Dictionary(items) => {
                 Value::Mapping(items.iter().map(|expr| recurse(self, expr)).collect())
             }
+            ExpressionKind::ExpandedDictionary(items) => self
+                .expanded_dictionary(items, recurse)
+                .unwrap_or(Value::Unknown),
             ExpressionKind::Subscript { value, index } => {
                 if self.phase03
                     && let Some(stored) = self.local_dictionary_result(scope, expression)
@@ -9250,6 +9292,70 @@ impl<'a> Graph<'a> {
         Ok(result)
     }
 
+    fn expanded_dictionary<'expression>(
+        &mut self,
+        entries: &'expression [DictionaryElement],
+        mut evaluate: impl FnMut(&mut Self, &'expression Expression) -> Value,
+    ) -> Result<Value, (Location, &'static str)> {
+        const MAX_ITEMS: usize = 256;
+        let mut offsets = BTreeMap::new();
+        let mut items = Vec::new();
+        let mut visited = 0;
+        let mut insert = |key: Value, value: Value, at: Location| {
+            if visited == MAX_ITEMS {
+                return Err((at, "expanded dictionary exceeds the item limit"));
+            }
+            visited += 1;
+            let Value::Text(key) = key else {
+                return Err((at, "dictionary expansion requires exact string keys"));
+            };
+            match offsets.entry(key.clone()) {
+                Entry::Occupied(offset) => items[*offset.get()] = value,
+                Entry::Vacant(offset) => {
+                    offset.insert(items.len() + 1);
+                    items.extend([Value::Text(key), value]);
+                }
+            }
+            Ok(())
+        };
+        for (index, entry) in entries.iter().enumerate() {
+            if index == MAX_ITEMS {
+                return Err((
+                    entry.value.at,
+                    "expanded dictionary exceeds the operand limit",
+                ));
+            }
+            if let Some(key) = &entry.key {
+                let identity = evaluate(self, key);
+                let value = evaluate(self, &entry.value);
+                insert(identity, value, key.at)?;
+            } else {
+                let value = evaluate(self, &entry.value);
+                let Value::Mapping(mapping) = value else {
+                    return Err((
+                        entry.value.at,
+                        "dictionary expansion requires a fresh builtin dictionary",
+                    ));
+                };
+                if !matches!(
+                    entry.value.kind,
+                    ExpressionKind::Dictionary(_) | ExpressionKind::ExpandedDictionary(_)
+                ) {
+                    return Err((
+                        entry.value.at,
+                        "dictionary expansion requires a fresh builtin dictionary",
+                    ));
+                }
+                let mut items = mapping.into_iter();
+                while let Some(key) = items.next() {
+                    let value = items.next().expect("dictionary facts pair keys and values");
+                    insert(key, value, entry.value.at)?;
+                }
+            }
+        }
+        Ok(Value::Mapping(items))
+    }
+
     fn stable_sequence_operand(
         &self,
         scope: ScopeId,
@@ -9262,7 +9368,10 @@ impl<'a> Graph<'a> {
         }
         match &expression.kind {
             ExpressionKind::Sequence { list, .. } => !list || depth == 0,
-            ExpressionKind::ExpandedSequence(_) => depth == 0,
+            ExpressionKind::ExpandedSequence(_)
+            | ExpressionKind::SliceRead { .. }
+            | ExpressionKind::PrefixSlice(_)
+            | ExpressionKind::SuffixSlice(_) => depth == 0,
             ExpressionKind::Name(name)
                 if let LexicalBinding::Found(id) =
                     self.lexical_binding(scope, name, before, true)
@@ -9275,6 +9384,57 @@ impl<'a> Graph<'a> {
         }
     }
 
+    fn slice_read<'expression>(
+        &mut self,
+        scope: ScopeId,
+        receiver: &'expression Expression,
+        bounds: [Option<&'expression Expression>; 3],
+        before: Location,
+        mut evaluate: impl FnMut(&mut Self, &'expression Expression) -> Value,
+    ) -> Option<Value> {
+        const MAX_TEXT_CHARACTERS: usize = 4096;
+        const MAX_SEQUENCE_ITEMS: usize = 256;
+        let value = evaluate(self, receiver);
+        let mut bound = |expression: Option<&'expression Expression>| match expression {
+            None => Some(None),
+            Some(expression) => match (evaluate(self, expression), &expression.kind) {
+                (Value::None, _) => Some(None),
+                (Value::Integer(value), _) => Some(Some(value)),
+                (_, ExpressionKind::Scalar(Some(value))) => Some(Some(*value)),
+                (Value::Bool(value), _) => Some(Some(i64::from(value))),
+                _ => None,
+            },
+        };
+        let [start, stop, step] = bounds;
+        let start = bound(start)?;
+        let stop = bound(stop)?;
+        let step = bound(step)?.unwrap_or(1);
+        match value {
+            Value::Text(text) => {
+                let characters: Vec<_> = text.chars().take(MAX_TEXT_CHARACTERS + 1).collect();
+                if characters.len() > MAX_TEXT_CHARACTERS {
+                    return None;
+                }
+                Some(Value::Text(
+                    slice_indices(characters.len(), start, stop, step)?
+                        .map(|index| characters[index])
+                        .collect(),
+                ))
+            }
+            Value::Sequence(items)
+                if items.len() <= MAX_SEQUENCE_ITEMS
+                    && self.stable_sequence_operand(scope, receiver, before, 0) =>
+            {
+                Some(Value::Sequence(
+                    slice_indices(items.len(), start, stop, step)?
+                        .map(|index| items[index].clone())
+                        .collect(),
+                ))
+            }
+            _ => None,
+        }
+    }
+
     fn unpack_assignment_items(
         &mut self,
         scope: ScopeId,
@@ -9282,7 +9442,13 @@ impl<'a> Graph<'a> {
         before: Location,
         depth: usize,
     ) -> Option<Vec<Value>> {
-        if matches!(value.kind, ExpressionKind::ExpandedSequence(_)) {
+        if matches!(
+            value.kind,
+            ExpressionKind::ExpandedSequence(_)
+                | ExpressionKind::SliceRead { .. }
+                | ExpressionKind::PrefixSlice(_)
+                | ExpressionKind::SuffixSlice(_)
+        ) {
             match self.identity(scope, value, before, depth) {
                 Value::Sequence(values) => Some(values),
                 _ => None,
@@ -11637,6 +11803,15 @@ impl<'a> Graph<'a> {
                     self.scope_issue(scope, at, "unresolved_sequence_unpack", message);
                 }
             }
+            ExpressionKind::ExpandedDictionary(items) => {
+                let expanded = self.expanded_dictionary(items, |graph, value| {
+                    graph.walk(scope, value, before);
+                    graph.probe_identity(scope, value, before)
+                });
+                if let Err((at, reason)) = expanded {
+                    self.scope_issue(scope, at, "unresolved_dictionary_unpack", reason);
+                }
+            }
             ExpressionKind::OpaquePublicExportUpdate(values) => {
                 for value in values {
                     self.walk(scope, value, before);
@@ -11652,12 +11827,39 @@ impl<'a> Graph<'a> {
                 for value in values {
                     self.walk(scope, value, before);
                 }
+                if let [receiver, bound] = values.as_slice()
+                    && self
+                        .slice_read(
+                            scope,
+                            receiver,
+                            single_slice_bound(&expr.kind, bound),
+                            before,
+                            |graph, value| graph.probe_identity(scope, value, before),
+                        )
+                        .is_some()
+                {
+                    return;
+                }
                 self.scope_issue(
                     scope,
                     expr.at,
                     "unresolved_subscript",
                     "slice requires a bounded source receiver",
                 );
+            }
+            ExpressionKind::SliceRead { receiver, bounds } => {
+                self.walk(scope, receiver, before);
+                for bound in bounds.expressions() {
+                    self.walk(scope, bound, before);
+                }
+                if self
+                    .slice_read(scope, receiver, bounds.parts(), before, |graph, value| {
+                        graph.probe_identity(scope, value, before)
+                    })
+                    .is_none()
+                {
+                    self.scope_issue(scope, expr.at, "unresolved_subscript", "slice requires a bounded builtin sequence and exact integer bounds with a nonzero step");
+                }
             }
             ExpressionKind::FormattedString(values) => {
                 for value in values {
@@ -19714,6 +19916,10 @@ fn push_expression_children<'a>(expression: &'a Expression, expressions: &mut Ve
         ExpressionKind::Subscript { value, index } => {
             expressions.extend([value.as_ref(), index.as_ref()]);
         }
+        ExpressionKind::SliceRead { receiver, bounds } => {
+            expressions.push(receiver);
+            expressions.extend(bounds.expressions());
+        }
         ExpressionKind::Conditional {
             test,
             body,
@@ -19724,6 +19930,9 @@ fn push_expression_children<'a>(expression: &'a Expression, expressions: &mut Ve
         } => expressions.extend([element.as_ref(), container.as_ref()]),
         ExpressionKind::ExpandedSequence(items) => {
             expressions.extend(items.iter().map(|item| &item.value));
+        }
+        ExpressionKind::ExpandedDictionary(items) => {
+            expressions.extend(items.iter().flat_map(DictionaryElement::expressions));
         }
         ExpressionKind::Name(_)
         | ExpressionKind::Text(_)
@@ -20178,6 +20387,42 @@ fn flask_callback_method(kind: ObjectKind, name: &str) -> bool {
             ),
             _ => false,
         })
+}
+
+fn single_slice_bound<'a>(
+    kind: &ExpressionKind,
+    bound: &'a Expression,
+) -> [Option<&'a Expression>; 3] {
+    match kind {
+        ExpressionKind::SuffixSlice(_) => [Some(bound), None, None],
+        ExpressionKind::PrefixSlice(_) => [None, Some(bound), None],
+        _ => unreachable!("expected a single-bound slice"),
+    }
+}
+
+fn slice_indices(
+    length: usize,
+    start: Option<i64>,
+    stop: Option<i64>,
+    step: i64,
+) -> Option<impl Iterator<Item = usize>> {
+    let length = i64::try_from(length).ok()?;
+    let (minimum, maximum, default_start, default_stop) = match step.cmp(&0) {
+        std::cmp::Ordering::Greater => (0, length, 0, length),
+        std::cmp::Ordering::Less => (-1, length - 1, length - 1, -1),
+        std::cmp::Ordering::Equal => return None,
+    };
+    let normalize = |index: i64| {
+        let relative = if index < 0 { index + length } else { index };
+        relative.clamp(minimum, maximum)
+    };
+    let start = start.map_or(default_start, normalize);
+    let stop = stop.map_or(default_stop, normalize);
+    Some(
+        std::iter::successors(Some(start), move |index| index.checked_add(step))
+            .take_while(move |&index| if step > 0 { index < stop } else { index > stop })
+            .map(|index| index as usize),
+    )
 }
 
 fn bounded_builtin_format(expression: &Expression, value: &Value, specification: &str) -> bool {

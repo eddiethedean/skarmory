@@ -6,6 +6,7 @@ type LazyAttachMetadata = (String, Vec<String>, BTreeMap<String, String>);
 #[derive(Default)]
 struct DocumentationReferences {
     objects: BTreeSet<String>,
+    instance_calls: BTreeSet<String>,
     object_suffixes: BTreeSet<String>,
     modules: BTreeMap<String, Vec<ModuleSelection>>,
     module_suffixes: BTreeMap<String, Vec<ModuleSelection>>,
@@ -288,6 +289,21 @@ fn documentation_references_for(source: &str, markdown: bool) -> DocumentationRe
                 insert_object(&mut references, target);
             }
         }
+        if !markdown {
+            let mut literals = line.split("``");
+            literals.next();
+            while let (Some(literal), Some(_)) = (literals.next(), literals.next()) {
+                let literal = literal.trim();
+                if let Some(open) = literal.find('(')
+                    && closing_parenthesis_end(literal, open) == Some(literal.len())
+                    && let Some(target) = normalize_target(&literal[..open], None)
+                    && !target.starts_with('.')
+                    && target.contains('.')
+                {
+                    references.instance_calls.insert(target);
+                }
+            }
+        }
         if !markdown && any_directive(trimmed).is_none() && trimmed.ends_with("::") {
             code_indent = Some(indentation(line));
         }
@@ -301,6 +317,7 @@ fn merge_documentation_references(
     source: DocumentationReferences,
 ) {
     target.objects.extend(source.objects);
+    target.instance_calls.extend(source.instance_calls);
     target.object_suffixes.extend(source.object_suffixes);
     for (module, selections) in source.modules {
         target.modules.entry(module).or_default().extend(selections);
@@ -845,7 +862,7 @@ fn role_targets(line: &str, markdown: bool) -> Vec<String> {
     let mut index = 0;
     while index < line.len() {
         if line[index..].starts_with("](") {
-            index = markdown_link_destination_end(line, index + 1).unwrap_or(line.len());
+            index = closing_parenthesis_end(line, index + 1).unwrap_or(line.len());
             continue;
         }
         let Some(character) = line.get(index..).and_then(|rest| rest.chars().next()) else {
@@ -960,7 +977,7 @@ fn is_escaped(line: &str, index: usize) -> bool {
         == 1
 }
 
-fn markdown_link_destination_end(line: &str, open: usize) -> Option<usize> {
+fn closing_parenthesis_end(line: &str, open: usize) -> Option<usize> {
     let mut depth = 0;
     let mut quote = None;
     let mut escaped = false;
@@ -1614,6 +1631,11 @@ impl<'a> Graph<'a> {
                     for target in references.objects {
                         bindings.extend(self.documented_target(&target));
                     }
+                    if source.label.ends_with(".rst") {
+                        for target in references.instance_calls {
+                            bindings.extend(self.documented_instance_method(&target));
+                        }
+                    }
                     for suffix in references.object_suffixes {
                         let candidates = self.object_suffix_candidates(&suffix);
                         if candidates.len() == 1 {
@@ -1647,6 +1669,46 @@ impl<'a> Graph<'a> {
             }
         }
         self.retain_exports(exports, initialization_edges, "possible");
+    }
+
+    fn documented_instance_method(&mut self, target: &str) -> Option<SymbolId> {
+        let (owner, member) = target.rsplit_once('.')?;
+        let (module, alias) = owner.rsplit_once('.').unwrap_or((owner, owner));
+        let file = *self.modules.get(module)?;
+        if !self.public_api_module_allowed(file)
+            || alias.starts_with('_')
+            || member.starts_with('_')
+            || self.scopes[file].open_wildcard
+            || self.has_module_binding_write(file, alias)
+            || self
+                .module_member_write(module, alias, (file, END))
+                .is_some()
+            || self.has_runtime_all_boundary(file) && !self.runtime_all_names(file)?.contains(alias)
+        {
+            return None;
+        }
+        let binding = self.local(file, alias, END)?;
+        if self.binding_depends_on_branch(binding, END) {
+            return None;
+        }
+        let Binding::Variable(Some(value), before) = self.symbols[binding].binding else {
+            return None;
+        };
+        let Value::Instance(class) = self.probe_identity(file, value, before) else {
+            return None;
+        };
+        if self.private_definition(class) {
+            return None;
+        }
+        let Value::Callable(invocation) =
+            self.class_member_at(class, member, 0, Some((file, END)))?
+        else {
+            return None;
+        };
+        (matches!(self.symbols[invocation.target].binding, Binding::Definition(definition, _)
+            if matches!(definition.kind, DefinitionKind::Function | DefinitionKind::Coroutine))
+            && !self.private_definition(invocation.target))
+        .then_some(invocation.target)
     }
 
     fn retain_documentation_reference(&mut self, binding: SymbolId, source: &str) {
@@ -2564,6 +2626,10 @@ pub(super) fn expression_mentions_name(expression: &Expression, wanted: &str) ->
         ExpressionKind::ExpandedSequence(items) => items
             .iter()
             .any(|item| expression_mentions_name(&item.value, wanted)),
+        ExpressionKind::ExpandedDictionary(items) => items
+            .iter()
+            .flat_map(DictionaryElement::expressions)
+            .any(|value| expression_mentions_name(value, wanted)),
         ExpressionKind::Comprehension {
             iterators,
             elements,
@@ -2581,6 +2647,12 @@ pub(super) fn expression_mentions_name(expression: &Expression, wanted: &str) ->
         }
         ExpressionKind::Subscript { value, index } => {
             expression_mentions_name(value, wanted) || expression_mentions_name(index, wanted)
+        }
+        ExpressionKind::SliceRead { receiver, bounds } => {
+            expression_mentions_name(receiver, wanted)
+                || bounds
+                    .expressions()
+                    .any(|value| expression_mentions_name(value, wanted))
         }
         ExpressionKind::Conditional {
             test,

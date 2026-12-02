@@ -135,6 +135,8 @@ fn lazy_table_read_only_expression(expression: &Expression, table: &str) -> bool
         | ExpressionKind::IdentityDefaultLambda(value)
         | ExpressionKind::DeferredLambda(value) => lazy_table_read_only_expression(value, table),
         ExpressionKind::SetLiteral(_)
+        | ExpressionKind::ExpandedDictionary(_)
+        | ExpressionKind::SliceRead { .. }
         | ExpressionKind::StringConversion { .. }
         | ExpressionKind::StaticStringFormat { .. }
         | ExpressionKind::ExpandedSequence(_)
