@@ -1,6 +1,56 @@
 use super::*;
 
 #[test]
+fn python_set_literals_resolve_only_builtin_hashing_and_comparisons() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let source = root.join("app.py");
+    let options = Options {
+        profile: Profile::SkylosPhase03,
+        grep_verify: Some(false),
+        ..Options::default()
+    };
+    let scan_json = |options: &Options| serde_json::to_value(scan(root, options).unwrap()).unwrap();
+    std::fs::write(
+        &source,
+        "def used(): return 1\ndef dead(): return 0\nvalue = 'name'\nif 1 in {True, value, None}:\n    used()\nelse:\n    dead()\n",
+    )
+    .unwrap();
+    let bounded = scan_json(&options);
+    assert_eq!(
+        bounded["coverage"]["status"], "complete",
+        "{}",
+        bounded["coverage"]
+    );
+    let findings = bounded["unused_functions"].as_array().unwrap();
+    assert!(findings.iter().any(|row| row["full_name"] == "app.dead"));
+    assert!(!findings.iter().any(|row| row["full_name"] == "app.used"));
+
+    let cache = tempfile::tempdir().unwrap();
+    let cached = Options {
+        workers: 2,
+        cache_dir: Some(cache.path().to_owned()),
+        ..options
+    };
+    for _ in 0..2 {
+        let report = scan_json(&cached);
+        assert_eq!(report["coverage"], bounded["coverage"]);
+        assert_eq!(report["unused_functions"], bounded["unused_functions"]);
+    }
+
+    std::fs::write(&source, "from external import value\nselected = {value}\n").unwrap();
+    let opaque = scan_json(&cached);
+    assert_eq!(opaque["coverage"]["status"], "incomplete");
+    assert!(
+        opaque["coverage"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row["kind"] == "unresolved_set_element" && row["line"] == 2 })
+    );
+}
+
+#[test]
 fn static_import_graph_uses_source_imports_and_requires_complete_coverage() {
     let fixture = tempfile::tempdir().unwrap();
     let project = fixture.path();

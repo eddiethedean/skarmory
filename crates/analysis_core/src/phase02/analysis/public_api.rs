@@ -2539,6 +2539,7 @@ pub(super) fn expression_mentions_name(expression: &Expression, wanted: &str) ->
         }
         ExpressionKind::FormattedString(values)
         | ExpressionKind::Sequence { items: values, .. }
+        | ExpressionKind::SetLiteral(values)
         | ExpressionKind::Dictionary(values)
         | ExpressionKind::Boolean { values, .. }
         | ExpressionKind::Addition(values)

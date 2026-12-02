@@ -252,9 +252,10 @@ Python fallback independently, along with hashes of the exact package
 inputs. The two reference backends agreed on the original mixed-language
 finding comparison and its Python projection. The frozen Linux reference
 build supplies the pinned Skylos Go engine to both reference backends.
-The local native replay
-selected all 1,065 Python sources and extracted 177. The other 888 sources
-reported unsupported constructs, leaving candidate finding parity blocked.
+The local native replay selected all 1,065 Python sources and extracted
+186. The frontend now lowers bounded set literals and resolves membership
+where it can prove builtin hashing and equality. Unsupported constructs
+in the other 879 sources still block candidate finding parity.
 
 ### Unused Python dependencies
 

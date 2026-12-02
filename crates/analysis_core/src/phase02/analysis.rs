@@ -225,7 +225,34 @@ enum Value {
     Unknown,
 }
 
+#[derive(PartialEq)]
+enum SetKey {
+    Text(String),
+    Number(i64),
+    None,
+}
+
 impl Value {
+    fn set_key(self, expression: &Expression) -> Option<SetKey> {
+        if let ExpressionKind::Scalar(Some(number)) = expression.kind {
+            return Some(SetKey::Number(number));
+        }
+        match self {
+            Self::Text(text) => Some(SetKey::Text(text)),
+            Self::Integer(value) => Some(SetKey::Number(value)),
+            Self::Bool(value) => Some(SetKey::Number(i64::from(value))),
+            Self::None => Some(SetKey::None),
+            _ => None,
+        }
+    }
+
+    fn has_builtin_set_hash(&self, expression: &Expression) -> bool {
+        matches!(expression.kind, ExpressionKind::Scalar(_))
+            || matches!(
+                self,
+                Self::Text(_) | Self::UnknownText | Self::Integer(_) | Self::Bool(_) | Self::None
+            )
+    }
     fn alternatives(values: Vec<Self>) -> Self {
         fn flatten(value: Value, flattened: &mut Vec<Value>) {
             match value {
@@ -639,7 +666,7 @@ fn expression_may_raise_import_error(expression: &Expression) -> bool {
                 || expression_may_raise_import_error(otherwise)
         }
         ExpressionKind::NamedAssignment { value, .. } => expression_may_raise_import_error(value),
-        ExpressionKind::Comprehension { .. } => true,
+        ExpressionKind::Comprehension { .. } | ExpressionKind::SetLiteral(_) => true,
         ExpressionKind::Text(_)
         | ExpressionKind::Name(_)
         | ExpressionKind::IterationVariable(_)
@@ -2238,6 +2265,7 @@ impl<'a> Graph<'a> {
             }
             ExpressionKind::FormattedString(values)
             | ExpressionKind::Sequence { items: values, .. }
+            | ExpressionKind::SetLiteral(values)
             | ExpressionKind::Dictionary(values)
             | ExpressionKind::Addition(values)
             | ExpressionKind::Divide(values)
@@ -8258,6 +8286,16 @@ impl<'a> Graph<'a> {
                 Value::Sequence(items.iter().map(|expr| recurse(self, expr)).collect())
             }
             ExpressionKind::LiteralTextSet(_) => Value::BuiltinIterable,
+            ExpressionKind::SetLiteral(items) => {
+                if items
+                    .iter()
+                    .all(|item| recurse(self, item).has_builtin_set_hash(item))
+                {
+                    Value::BuiltinIterable
+                } else {
+                    Value::Unknown
+                }
+            }
             ExpressionKind::Dictionary(items) => {
                 Value::Mapping(items.iter().map(|expr| recurse(self, expr)).collect())
             }
@@ -8332,14 +8370,26 @@ impl<'a> Graph<'a> {
                 container,
                 contains,
             } => {
-                let element = recurse(self, element);
-                if let (Value::Text(element), ExpressionKind::LiteralTextSet(items)) =
-                    (&element, &container.kind)
+                let value = recurse(self, element);
+                if let (Value::Text(text), ExpressionKind::LiteralTextSet(items)) =
+                    (&value, &container.kind)
                 {
-                    return Value::Bool(items.contains(element) == *contains);
+                    return Value::Bool(items.contains(text) == *contains);
+                }
+                if let ExpressionKind::SetLiteral(items) = &container.kind {
+                    let entries: Option<Vec<_>> = items
+                        .iter()
+                        .map(|item| recurse(self, item).set_key(item))
+                        .collect();
+                    return match (value.set_key(element), entries) {
+                        (Some(key), Some(entries)) => {
+                            Value::Bool(entries.contains(&key) == *contains)
+                        }
+                        _ => Value::Unknown,
+                    };
                 }
                 let container = recurse(self, container);
-                match (element, container) {
+                match (value, container) {
                     (Value::Text(element), Value::Mapping(items)) => {
                         let found =
                             items.as_chunks::<2>().0.iter().any(
@@ -11387,6 +11437,22 @@ impl<'a> Graph<'a> {
                     self.branch_depth -= 1;
                 }
             },
+            ExpressionKind::SetLiteral(items) => {
+                for item in items {
+                    self.walk(scope, item, before);
+                    if !self
+                        .identity(scope, item, before, 0)
+                        .has_builtin_set_hash(item)
+                    {
+                        self.scope_issue(
+                            scope,
+                            item.at,
+                            "unresolved_set_element",
+                            "set element hashing is outside the bounded builtin model",
+                        );
+                    }
+                }
+            }
             ExpressionKind::Membership {
                 element, container, ..
             } => {
@@ -11396,6 +11462,12 @@ impl<'a> Graph<'a> {
                 let key = self.identity(scope, element, before, 0);
                 if matches!(container.kind, ExpressionKind::LiteralTextSet(_))
                     && key.is_builtin_scalar()
+                {
+                    return;
+                }
+                if matches!(container.kind, ExpressionKind::SetLiteral(_))
+                    && matches!(mapping, Value::BuiltinIterable)
+                    && key.has_builtin_set_hash(element)
                 {
                     return;
                 }
@@ -18860,6 +18932,7 @@ fn push_expression_children<'a>(expression: &'a Expression, expressions: &mut Ve
             expressions.extend(arguments);
         }
         ExpressionKind::Sequence { items: values, .. }
+        | ExpressionKind::SetLiteral(values)
         | ExpressionKind::Dictionary(values)
         | ExpressionKind::FormattedString(values)
         | ExpressionKind::Boolean { values, .. }

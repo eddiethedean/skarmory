@@ -851,6 +851,7 @@ pub enum ExpressionKind {
     Operands(Vec<Expression>),
     RegistryDeferredLambda,
     LiteralTextSet(Vec<String>),
+    SetLiteral(Vec<Expression>),
 }
 
 /// Parse the non-executable subset of a quoted type annotation.
@@ -3601,13 +3602,17 @@ impl Lowering<'_> {
             Expr::BytesLiteral(_) | Expr::EllipsisLiteral(_) => ExpressionKind::Scalar(None),
             Expr::Tuple(node) => ExpressionKind::Sequence { items: self.expressions(&node.elts, next)?, list: false },
             Expr::List(node) => ExpressionKind::Sequence { items: self.expressions(&node.elts, next)?, list: true },
-            Expr::Set(node) if self.4 && node.elts.len() <= 256 => {
+            Expr::Set(node) if self.4 && node.elts.len() <= 256
+                && node.elts.iter().all(|item| matches!(item, Expr::StringLiteral(_))) => {
                 ExpressionKind::LiteralTextSet(node.elts.iter().map(|item| {
                     let Expr::StringLiteral(item) = item else {
-                        return Err(self.0.unsupported(item, "set membership requires literal strings"));
+                        unreachable!("the set contains only string literals");
                     };
-                    Ok(item.value.to_str().to_owned())
-                }).collect::<Result<_, _>>()?)
+                    item.value.to_str().to_owned()
+                }).collect())
+            }
+            Expr::Set(node) if self.4 && node.elts.len() <= 256 => {
+                ExpressionKind::SetLiteral(self.expressions(&node.elts, next)?)
             }
             Expr::Dict(node) if node.items.iter().all(|item| item.key.is_some()) => {
                 let values = node
