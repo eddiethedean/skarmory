@@ -363,6 +363,8 @@ pub struct Definition {
     pub name: Name,
     pub kind: DefinitionKind,
     pub table_keyword: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed_dictionary_total: Option<bool>,
     pub metaclass: Option<Expression>,
     pub is_generator: bool,
     pub body: Vec<Statement>,
@@ -391,7 +393,9 @@ pub struct Definition {
 
 impl Definition {
     pub fn has_class_keywords(&self) -> bool {
-        self.table_keyword.is_some() || self.metaclass.is_some()
+        self.table_keyword.is_some()
+            || self.typed_dictionary_total.is_some()
+            || self.metaclass.is_some()
     }
 }
 
@@ -2400,6 +2404,69 @@ impl Lowering<'_> {
         Ok(true)
     }
 
+    fn fold_fresh_dictionary_write(
+        &self,
+        result: &mut Vec<Statement>,
+        previous: Option<&Stmt>,
+        statement: &Stmt,
+        depth: usize,
+    ) -> Result<bool, FrontendError> {
+        let Some(Stmt::AnnAssign(previous)) = previous else {
+            return Ok(false);
+        };
+        let (Expr::Name(name), Stmt::Assign(write)) = (previous.target.as_ref(), statement) else {
+            return Ok(false);
+        };
+        let [Expr::Subscript(target)] = write.targets.as_slice() else {
+            return Ok(false);
+        };
+        if !matches!(target.value.as_ref(), Expr::Name(receiver) if receiver.id == name.id)
+            || !matches!(target.slice.as_ref(), Expr::StringLiteral(_))
+            || !matches!(
+                write.value.as_ref(),
+                Expr::NoneLiteral(_)
+                    | Expr::BooleanLiteral(_)
+                    | Expr::NumberLiteral(_)
+                    | Expr::StringLiteral(_)
+            )
+            || !self
+                .local_overwrites()
+                .is_some_and(|writes| !writes.contains(&name.start()))
+        {
+            return Ok(false);
+        }
+        let Some(Statement {
+            at: assignment,
+            kind:
+                StatementKind::Assign {
+                    value:
+                        Some(Expression {
+                            kind: ExpressionKind::Dictionary(items),
+                            ..
+                        }),
+                    ..
+                },
+        }) = result.last_mut()
+        else {
+            return Ok(false);
+        };
+        let previous_at = self.0.locate(previous.start());
+        if !items.is_empty()
+            || (assignment.line, assignment.column) != (previous_at.line, previous_at.column)
+        {
+            return Ok(false);
+        }
+        // The adjacent store uses only literals and has the sole reference to
+        // a fresh dictionary. Keep the receiver read at the original site.
+        items.push(self.expression(&target.slice, depth)?);
+        items.push(self.expression(&write.value, depth)?);
+        result.push(Statement {
+            at: self.0.locate(write.start()),
+            kind: StatementKind::Evaluate(self.expression(&target.value, depth)?),
+        });
+        Ok(true)
+    }
+
     fn lower_optional_import(
         &self,
         node: &StmtTry,
@@ -2460,6 +2527,17 @@ impl Lowering<'_> {
 
             let next = depth + 1;
             if self.4
+                && matches!(self.1, SyntaxScope::Function | SyntaxScope::AsyncFunction)
+                && self.fold_fresh_dictionary_write(
+                    &mut result,
+                    index.checked_sub(1).and_then(|index| statements.get(index)),
+                    statement,
+                    next,
+                )?
+            {
+                continue;
+            }
+            if self.4
                 && depth == 0
                 && self.1 == SyntaxScope::Module
                 && let Stmt::Try(node) = statement
@@ -2516,7 +2594,10 @@ impl Lowering<'_> {
                             return Err(self.0.error(
                                 "parse_error",
                                 name,
-                                "duplicate parameter name",
+                                &format!(
+                                    "duplicate argument '{}' in function definition",
+                                    name.as_str()
+                                ),
                             ));
                         }
                         parameters.push(self.binding_name(name.as_str(), name)?);
@@ -2725,6 +2806,7 @@ impl Lowering<'_> {
                             DefinitionKind::Function
                         },
                         table_keyword: None,
+                        typed_dictionary_total: None,
                         metaclass: None,
                         is_generator: coverage.is_generator,
                         body,
@@ -2773,6 +2855,7 @@ impl Lowering<'_> {
                             || matches!(args.keywords.as_slice(), [keyword]
                             if keyword.arg.as_ref().is_some_and(|name| match name.as_str() {
                                 "table" => matches!(keyword.value, Expr::BooleanLiteral(_)),
+                                "total" => self.4 && matches!(keyword.value, Expr::BooleanLiteral(_)),
                                 "metaclass" => true,
                                 _ => false,
                             }))
@@ -2835,6 +2918,12 @@ impl Lowering<'_> {
                             } else {
                                 None
                             }
+                        }),
+                        typed_dictionary_total: node.arguments.as_ref().and_then(|args| {
+                            let [keyword] = args.keywords.as_slice() else { return None };
+                            let Expr::BooleanLiteral(value) = &keyword.value else { return None };
+                            keyword.arg.as_ref().is_some_and(|name| name.as_str() == "total")
+                                .then_some(value.value)
                         }),
                         metaclass: node
                             .arguments
@@ -3462,7 +3551,11 @@ impl Lowering<'_> {
                     }
                     StatementKind::Return(node.value.as_deref().map(expression).transpose()?)
                 }
-                Stmt::Raise(node) if node.cause.is_none() => {
+                Stmt::Raise(node)
+                    if node.cause.is_none()
+                        || self.4
+                            && matches!(node.cause.as_deref(), Some(Expr::NoneLiteral(_))) =>
+                {
                     StatementKind::Raise(node.exc.as_deref().map(expression).transpose()?)
                 }
                 Stmt::Assert(node) => {

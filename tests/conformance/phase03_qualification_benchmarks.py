@@ -175,7 +175,7 @@ def _verify_native_scope(report, paths, options):
         raise ValueError(f"native benchmark scan did not preserve scope and options: {coverage!r}")
 
 
-def _verify_native_scan(report, paths, options, parse_line=None):
+def _verify_native_scan(report, paths, options, parse_line=None, target=None):
     _verify_native_scope(report, paths, options)
     coverage = report["coverage"]
     errors = report["analysis_errors"]
@@ -187,15 +187,17 @@ def _verify_native_scan(report, paths, options, parse_line=None):
             or errors
         ):
             raise ValueError(f"native benchmark scan requires complete coverage: {coverage!r}")
-    elif (
-        coverage["status"] != "incomplete"
-        or coverage["extracted_files"] != 0
-        or [(issue["kind"], issue["path"], issue["line"]) for issue in coverage["issues"]]
-        != [("parse_error", paths[0], parse_line)]
-        or [(issue["kind"], issue["file"], issue["line"]) for issue in errors]
-        != [("parse_error", paths[0], parse_line)]
-    ):
-        raise ValueError(f"native benchmark scan did not report the pinned parse failure: {coverage!r}")
+    else:
+        source = target if target.is_file() else target / paths[0]
+        if (
+            coverage["status"] != "incomplete"
+            or coverage["extracted_files"] != 0
+            or [(issue["kind"], issue["path"], issue["line"]) for issue in coverage["issues"]]
+            != [("parse_error", paths[0], parse_line)]
+            or [(issue["kind"], issue["file"], issue["line"]) for issue in errors]
+            != [("syntax_error", str(source.resolve()), parse_line)]
+        ):
+            raise ValueError(f"native benchmark scan did not report the pinned parse failure: {coverage!r}")
 
 
 def _fixture_files(target):
@@ -573,7 +575,7 @@ class BenchmarkWrapper:
         native_options = _sdk_options(options, WRAPPER_OPTIONS[self.key])
         raw = self.scan(path, native_options)
         report = json.loads(raw)
-        _verify_native_scan(report, paths, native_options, parse_line)
+        _verify_native_scan(report, paths, native_options, parse_line, target)
         self.observed.append({
             "selected_paths": report["selected_paths"],
             "coverage": report["coverage"],

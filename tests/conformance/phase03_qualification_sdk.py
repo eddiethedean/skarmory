@@ -20,6 +20,12 @@ from phase03_wildcards import SOURCE as WILDCARD_SOURCE, patch_wildcard_capture,
 from phase03_type_parameters import BRANCH_BASE, CLASS_BOUNDS, SDK_PROOF as TYPE_PARAMETER_SDK_PROOF
 
 SDK_SOURCE_ADMISSION = "installed-sdk-qualification-source-admission"
+SYNTAX_ERROR_SOURCES = {
+    "test/test_analyzer.py::TestProcFile::test_analyze_marks_syntax_error_incomplete_and_omits_grade":
+        "future_syntax.py",
+    "test/test_analyzer.py::TestProcFile::test_analyze_marks_ast_compile_error_incomplete_and_omits_grade":
+        "duplicate_arguments.py",
+}
 DOCUMENTATION_SOURCE_PROOF = "installed-sdk-documentation-source-evidence"
 STUB_SOURCE = "test/test_python_stub_declarations.py"
 STUB_SOURCE_PROOF = "installed-sdk-stub-source-and-declarations"
@@ -357,7 +363,7 @@ def verify_ctypes_conversion_boundary(target, options, scan):
         verify_cache_and_workers(project, options, report, scan)
 
 
-def _exact_coverage(target, report, *, require_complete=True, expected_sources=None):
+def _exact_coverage(target, report, *, require_complete=True, expected_sources=None, extracted_files=None):
     if expected_sources is not None:
         sources = sorted(expected_sources)
     elif target.is_dir():
@@ -374,7 +380,7 @@ def _exact_coverage(target, report, *, require_complete=True, expected_sources=N
     if (
         not sources or sorted(report["selected_paths"]) != sources
         or coverage["selected_files"] != len(sources)
-        or coverage["extracted_files"] != len(sources)
+        or coverage["extracted_files"] != (len(sources) if extracted_files is None else extracted_files)
         or require_complete and (
             coverage["status"] != "complete" or coverage["issues"] or report["analysis_errors"]
         )
@@ -598,15 +604,33 @@ def qualification_report(case, path, options, report, scan=None, *, allow_incomp
             cache_worker_verified = True
 
     expected_sources = ["app.py"] if key == PROJECT_VENV_REPORT_CASE else None
+    syntax_source = SYNTAX_ERROR_SOURCES.get(key)
+    if syntax_source is not None:
+        expected_sources = [syntax_source]
     stub_fixture = STUB_SOURCE_PROOF in case.get("prerequisites", ())
     if stub_fixture:
         expected_sources = stub_fixture_paths(key)
     _exact_coverage(
         target, report,
-        require_complete=not allow_incomplete and key not in TYPE_SDK_ABSTENTIONS
+        require_complete=not allow_incomplete and syntax_source is None and key not in TYPE_SDK_ABSTENTIONS
         and key not in {UNRESOLVED_RECEIVER, RETAINED_RECEIVER},
         expected_sources=expected_sources,
+        extracted_files=0 if syntax_source is not None else None,
     )
+    if syntax_source is not None:
+        coverage = report["coverage"]
+        issues = coverage["issues"]
+        if (
+            coverage["status"] != "incomplete"
+            or [(row["kind"], row["path"], row["line"]) for row in issues]
+            != [("parse_error", syntax_source, 1)]
+            or issues[0]["column"] < 1
+            or any(report[name] for name in (
+                "unused_functions", "unused_classes", "unused_imports",
+                "unused_variables", "unused_parameters", "unused_files",
+            ))
+        ):
+            raise ValueError("The malformed source must preserve a located native parse error and withhold findings")
     if key == RETAINED_RECEIVER:
         coverage = report["coverage"]
         if coverage["status"] != "incomplete" or not any(
@@ -623,7 +647,10 @@ def qualification_report(case, path, options, report, scan=None, *, allow_incomp
         verify_type_parameter_fixture(key, target, options, report, scan)
         verify_cache_worker_replay()
     if IMPORT_BINDING_CACHE_WORKER in case.get("prerequisites", ()) and scan is not None:
-        verify_cache_worker_replay()
+        if syntax_source is None:
+            verify_cache_worker_replay()
+        else:
+            verify_cache_and_workers(target, options, report, scan, cached_files=0)
     if key == _ROLLUP_CASE:
         verify_cache_worker_replay()
     if stub_fixture:

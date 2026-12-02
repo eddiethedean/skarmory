@@ -13861,6 +13861,16 @@ impl<'a> Graph<'a> {
                         }
                     }
                     if definition.kind == DefinitionKind::Class {
+                        if definition.typed_dictionary_total.is_some()
+                            && self.declaration_contracts.get(&target) != Some(&"typed_dictionary")
+                        {
+                            self.scope_issue(
+                                scope,
+                                at,
+                                "unsupported_construct",
+                                "class total keyword requires a resolved TypedDict declaration",
+                            );
+                        }
                         if self.phase03 {
                             if let Some(expression) = &definition.metaclass {
                                 self.with_annotation_scope(scope, target, |graph| {

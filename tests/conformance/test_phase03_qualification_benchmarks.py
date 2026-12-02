@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from phase03_qualification_benchmarks import BenchmarkWrapper, CORPUS_OPTIONS, CORPUS_SCOPE, CORPUS_SYNTAX
 
 
-def native_report(parse_line=None):
+def native_report(parse_line=None, source=None):
     issue = {"kind": "parse_error", "path": "app.py", "line": parse_line}
     return {
         "selected_paths": ["app.py"],
@@ -18,7 +18,9 @@ def native_report(parse_line=None):
             "issues": [issue] if parse_line else [],
         },
         "analysis_summary": {"total_files": 1, "grep_verify": {"enabled": True}},
-        "analysis_errors": [{**issue, "file": "app.py"}] if parse_line else [],
+        "analysis_errors": [
+            {"kind": "syntax_error", "file": str(source.resolve()), "line": parse_line}
+        ] if parse_line else [],
     }
 
 
@@ -40,7 +42,8 @@ class QualificationBenchmarkTests(unittest.TestCase):
             project = Path(directory) / "sample"
             project.mkdir()
             (project / "app.py").touch()
-            reports = iter((native_report(), native_report(2), native_report(6)))
+            source = project / "app.py"
+            reports = iter((native_report(), native_report(2, source), native_report(6, source)))
             wrapper = BenchmarkWrapper(CORPUS_SYNTAX, lambda *_: json.dumps(next(reports)))
 
             wrapper.analyze(project, **CORPUS_OPTIONS)

@@ -526,6 +526,8 @@ struct Summary {
     total_files: usize,
     analysis_error_count: usize,
     coverage_status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grade_unavailable_reason: Option<&'static str>,
     languages: BTreeMap<&'static str, usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     by_directory: Vec<DirectoryRollup>,
@@ -927,6 +929,8 @@ pub struct Report {
     all_advice: bool,
     coverage: Coverage,
     analysis_errors: Vec<Value>,
+    #[serde(skip)]
+    syntax_source_root: Option<PathBuf>,
     analysis_summary: Summary,
     #[serde(skip_serializing_if = "Option::is_none")]
     dead_code_evidence: Option<RetainedEvidence>,
@@ -961,6 +965,42 @@ pub struct Report {
 }
 
 impl Report {
+    /// Format native parse failures for the Skylos SDK presentation.
+    pub fn format_sdk_syntax_errors(&mut self, python_version: &str) {
+        let Some(root) = &self.syntax_source_root else {
+            return;
+        };
+        for error in &mut self.analysis_errors {
+            if error["kind"] != "parse_error" {
+                continue;
+            }
+            let Some(file) = error["file"].as_str() else {
+                continue;
+            };
+            let file = root.join(file);
+            let message = error["message"]
+                .as_str()
+                .filter(|message| message.starts_with("duplicate argument "))
+                .unwrap_or("invalid syntax");
+            *error = json!({
+                "rule_id": "SKY-ANALYSIS-INCOMPLETE",
+                "severity": "HIGH",
+                "kind": "syntax_error",
+                "error_type": "SyntaxError",
+                "message": message,
+                "file": file.to_string_lossy(),
+                "line": error["line"],
+                "column": error["column"],
+                "python_version": python_version,
+                "suggestion": concat!(
+                    "Fix the reported syntax, or use a Python runtime that ",
+                    "supports the project's syntax; official container images ",
+                    "provide matching -pythonX.Y tags."
+                ),
+            });
+        }
+    }
+
     fn finalize_findings(&mut self) {
         if let Some(evidence) = &mut self.analysis_summary.dead_code_evidence {
             let grouped = self
@@ -1386,7 +1426,7 @@ fn scan_selected(
         FactCache::for_project(
             directory,
             if project_wildcards {
-                "phase03-module-v89/ruff-0.0.12/py313/utf8-universal"
+                "phase03-module-v90/ruff-0.0.12/py313/utf8-universal"
             } else {
                 "phase02-module-v39/ruff-0.0.12/py311/utf8-universal"
             },
@@ -2189,6 +2229,8 @@ fn scan_selected(
             total_files: selected_paths.len(),
             analysis_error_count: issues.len(),
             coverage_status: status,
+            grade_unavailable_reason: (phase03 && status == "incomplete")
+                .then_some("analysis_incomplete"),
             languages,
             by_directory: Vec::new(),
             dead_code_below_threshold,
@@ -2215,6 +2257,8 @@ fn scan_selected(
             pr_impact: None,
             baseline: None,
         },
+        syntax_source_root: (phase03 && issues.iter().any(|issue| issue.kind == "parse_error"))
+            .then(|| project.base().to_owned()),
         coverage: Coverage {
             status,
             selected_files: selected_paths.len(),

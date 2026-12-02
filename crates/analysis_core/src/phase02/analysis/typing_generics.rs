@@ -109,7 +109,8 @@ impl Graph<'_> {
     }
 
     fn unchanged_typed_dictionary(&self, class: &Definition, access: (ScopeId, Location)) -> bool {
-        !class.has_class_keywords()
+        class.table_keyword.is_none()
+            && class.metaclass.is_none()
             && class.decorators.is_empty()
             && self.unchanged_forward_references(access)
             && self.imported_module_write("typing", access).is_none()

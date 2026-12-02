@@ -105,6 +105,7 @@ from phase03_qualification_sdk import (
     SDK_SOURCE_ADMISSION,
     STUB_SOURCE,
     STUB_SOURCE_PROOF,
+    SYNTAX_ERROR_SOURCES,
     generated_import_fixture_prerequisite,
     module_loader_case_requires_incomplete,
     patch_sdk_analysis,
@@ -171,6 +172,7 @@ THIRD_PARTY_CASE = (
 )
 EXPECTED_COVERAGE_CASES = {
     RETAINED_RECEIVER: {("unresolved_call", "app.py")},
+    **{case: {("parse_error", source)} for case, source in SYNTAX_ERROR_SOURCES.items()},
     "test/test_public_api_binding_precision.py::test_empty_string_does_not_document_an_attribute": {
         ("unresolved_export", "lib/exports.py"),
     },

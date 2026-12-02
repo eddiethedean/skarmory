@@ -78,10 +78,12 @@ def verify_sdk_registry(case, target, options, report, scan):
     verify_cache_and_workers(target, options, report, scan)
 
 
-def verify_cache_and_workers(target, options, report, scan):
+def verify_cache_and_workers(target, options, report, scan, *, cached_files=None):
     source_count = len(report["selected_paths"])
+    if cached_files is None:
+        cached_files = source_count
     with TemporaryDirectory(prefix="skarmory-registry-cache-") as directory:
-        for workers, expected_hits in ((1, 0), (4, source_count)):
+        for workers, expected_hits in ((1, 0), (4, cached_files)):
             replay = scan(target, {**options, "workers": workers, "cache_dir": Path(directory)})
             cache = replay.pop("cache")
             if cache["hits"] != expected_hits or cache["misses"] != source_count - expected_hits or replay != report:

@@ -1,6 +1,96 @@
 use super::*;
 
 #[test]
+fn sdk_syntax_errors_preserve_native_coverage_and_source_paths() {
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("invalid.py");
+    std::fs::write(&source, "def broken(_: object, /, _: object): pass\n").unwrap();
+    let options = Options {
+        profile: Profile::SkylosPhase03,
+        ..Options::default()
+    };
+    for target in [fixture.path(), source.as_path()] {
+        let mut report = scan(target, &options).unwrap();
+        let native = serde_json::to_value(&report).unwrap();
+        report.format_sdk_syntax_errors("3.11.15");
+        let sdk = serde_json::to_value(&report).unwrap();
+        assert_eq!(sdk["coverage"], native["coverage"]);
+        assert_eq!(native["analysis_errors"][0]["kind"], "parse_error");
+        assert_eq!(native["analysis_errors"][0]["file"], "invalid.py");
+        assert_eq!(sdk["analysis_errors"][0]["kind"], "syntax_error");
+        assert_eq!(
+            sdk["analysis_errors"][0]["file"],
+            json!(source.canonicalize().unwrap())
+        );
+        assert_eq!(sdk["analysis_errors"][0]["python_version"], "3.11.15");
+        assert_eq!(
+            sdk["analysis_errors"][0]["message"],
+            "duplicate argument '_' in function definition"
+        );
+        assert_eq!(
+            sdk["analysis_summary"]["grade_unavailable_reason"],
+            "analysis_incomplete"
+        );
+        assert!(sdk.get("grade").is_none());
+    }
+}
+
+#[test]
+fn typed_dict_total_and_fresh_literal_write_require_resolved_source() {
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("app.py");
+    let options = Options {
+        profile: Profile::SkylosPhase03,
+        confidence: Some(0),
+        grep_verify: Some(false),
+        ..Options::default()
+    };
+    let inspect = || serde_json::to_value(scan(fixture.path(), &options).unwrap()).unwrap();
+    std::fs::write(
+        &source,
+        concat!(
+            "from typing import TypedDict\n",
+            "def scan_row():\n",
+            "    class Row(TypedDict, total=False):\n",
+            "        label: str\n",
+            "    row: Row = {}\n",
+            "    row['label'] = 'visible'\n",
+            "    stale = 1\n",
+            "    return row['label']\n",
+            "print(scan_row())\n",
+        ),
+    )
+    .unwrap();
+    let report = inspect();
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    assert_eq!(
+        report["unused_variables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["simple_name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["stale"]
+    );
+
+    std::fs::write(
+        &source,
+        "class TypedDict: pass\nclass Row(TypedDict, total=False): pass\n",
+    )
+    .unwrap();
+    let report = inspect();
+    assert_eq!(report["coverage"]["status"], "incomplete");
+    assert!(
+        report["coverage"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue["message"]
+                == "class total keyword requires a resolved TypedDict declaration")
+    );
+}
+
+#[test]
 fn comparison_chains_short_circuit_and_preserve_uncertain_operands() {
     let temp = tempfile::tempdir().unwrap();
     let input = temp.path().join("app.py");
