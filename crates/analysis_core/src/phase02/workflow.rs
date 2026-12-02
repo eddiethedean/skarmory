@@ -774,14 +774,16 @@ impl Changes {
                     result.changed.insert(path.clone(), LineChanges::all());
                     return Ok(());
                 };
-                let old = if path.ends_with(".py") || path.ends_with(".pyi") {
-                    old.strip_prefix('\u{feff}')
-                        .unwrap_or(&old)
-                        .replace("\r\n", "\n")
-                        .replace('\r', "\n")
-                } else {
-                    old
-                };
+                let name = std::ffi::OsStr::new(path);
+                let old =
+                    if crate::source::is_python(name) || crate::source::is_extended_python(name) {
+                        old.strip_prefix('\u{feff}')
+                            .unwrap_or(&old)
+                            .replace("\r\n", "\n")
+                            .replace('\r', "\n")
+                    } else {
+                        old
+                    };
                 if &old != *new {
                     let lines = if mode == DiffMode::Files {
                         LineChanges::default()

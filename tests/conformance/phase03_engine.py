@@ -56,6 +56,12 @@ IMPORT_ROOT_PREREQUISITES = [
     "original regular package and source-layout roots",
     "tool-only manifest control",
 ]
+BOM_SOURCE = "test/test_utf8_bom_sources.py"
+BOM_FUNCTION = "test_ast_cache_parses_a_bom_python_file"
+BOM_CASE = f"{BOM_SOURCE}::{BOM_FUNCTION}"
+BOM_ASSERTIONS = [f"{BOM_SOURCE}:{line}" for line in (39, 89, 90)]
+BOM_PROOF = "native-bom-source-and-facts-cache"
+BOM_TEST = "preview_source::tests::pinned_bom_source_uses_normalized_facts_cache"
 INCLUDE_SOURCE = "test/test_fastapi_import_scope_boundaries.py"
 INCLUDE_BUDGET_CASE = f"{INCLUDE_SOURCE}::test_possible_include_graph_honors_abstract_step_budget"
 INCLUDE_CYCLE_CASE = f"{INCLUDE_SOURCE}::test_possible_include_graph_retains_cycles_and_rejects_uncalled_owner"
@@ -305,7 +311,7 @@ TRACED_ENGINE_CASES = {
     *INCLUDE_CASES, *TRUTH_CASES, *EXTERNAL_CASES, *LAZY_CASES, *DEPRECATION_CASES,
     BUDGET_CASE, CLICK_CASE, ENTRYPOINT_CASE, WILDCARD_INDEX_CASE, *WILDCARD_FACTORY_CASES,
     *REGISTRY_CASES, *TYPE_ENGINE_CASES, *DISPATCH_ENGINE_CASES, *MODULE_LOADER_CASES,
-    *TYPE_PARAMETER_CASES,
+    *TYPE_PARAMETER_CASES, BOM_CASE,
 }
 ENGINE_CASES = {CASE, IMPORT_ROOT_CASE, *TRACED_ENGINE_CASES, *EXCEPTION_CONTROLS}
 ROOT = Path(__file__).resolve().parents[2]
@@ -1322,6 +1328,45 @@ def replay_wildcard_factory(key, source, fixture, argv, env, trace):
     return outcome, hashes, {"assertion_error": failure, "wildcard_binding": proof}
 
 
+def replay_bom(source, fixture, argv, env, trace):
+    import codecs
+
+    original = source[BOM_FUNCTION]
+    output = fixture / "decoded.json"
+    outcome = None
+    hashes = {}
+
+    def load(path, mode):
+        nonlocal outcome
+        raw = path.read_bytes()
+        if outcome is not None or path != fixture / "mod.py" or not raw.startswith(codecs.BOM_UTF8):
+            raise ValueError("The pinned BOM fixture did not provide its original encoded source")
+        if mode != source["MODE_STRICT"]:
+            raise ValueError("The pinned BOM fixture changed its strict parse mode")
+        hashes[path.name] = hashlib.sha256(raw).hexdigest()
+        outcome = subprocess.run(
+            argv, env={**env, "SKARMORY_BOM_INPUT": str(path), "SKARMORY_BOM_OUTPUT": str(output)},
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        if not passed_exact_test(outcome, BOM_TEST):
+            raise ValueError("Native BOM admission and cache replay failed")
+        return json.loads(output.read_text(encoding="utf-8")), True
+
+    previous_trace = sys.gettrace()
+    failure = None
+    try:
+        with patch.dict(original.__globals__, {"load_python_module": load}):
+            sys.settrace(trace)
+            original(fixture)
+    except (AssertionError, ValueError, OSError) as error:
+        failure = str(error)
+    finally:
+        sys.settrace(previous_trace)
+    if outcome is None:
+        raise ValueError(f"The pinned BOM fixture did not call the native port: {failure}")
+    return outcome, hashes, {"assertion_error": failure}
+
+
 def engine_case(args, key, case, env, trace=None):
     if key == IMPORT_ROOT_CASE:
         source_file = IMPORT_ROOT_SOURCE
@@ -1330,6 +1375,8 @@ def engine_case(args, key, case, env, trace=None):
         test = "phase02::analysis::tests::pinned_fastapi_import_roots"
     elif key == CASE:
         source_file, assertions, prerequisites, test = SOURCE, ASSERTIONS, PREREQUISITES, TEST
+    elif key == BOM_CASE:
+        source_file, assertions, prerequisites, test = BOM_SOURCE, BOM_ASSERTIONS, [BOM_PROOF], BOM_TEST
     elif key in INCLUDE_CASES:
         assertions, prerequisites = INCLUDE_CASES[key]
         source_file, test = INCLUDE_SOURCE, INCLUDE_TEST
@@ -1420,6 +1467,8 @@ def engine_case(args, key, case, env, trace=None):
         details = {}
         if key in MODULE_LOADER_CASES:
             outcome, fixtures, details = replay_module_loader(key, source, fixture, argv, env, trace)
+        elif key == BOM_CASE:
+            outcome, fixtures, details = replay_bom(source, fixture, argv, env, trace)
         elif key in INCLUDE_CASES:
             outcome, fixtures, details = replay_include_graph(key, source, fixture, argv, env, trace)
         elif key in TRUTH_CASES:

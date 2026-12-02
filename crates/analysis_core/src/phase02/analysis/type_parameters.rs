@@ -342,6 +342,7 @@ impl<'a> Graph<'a> {
                 scope,
                 name: &parameter.name,
                 binding: Binding::TypeParameter(parameter, owner),
+                stub_declaration: self.symbols[owner].stub_declaration,
             });
         }
         self.type_parameters.insert(owner, bindings);

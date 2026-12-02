@@ -200,6 +200,24 @@ With the pinned Skylos revision, a bound name rebound after the declaration
 can leave the new import marked unused even though CPython reads it. The
 native profile retains the new import in this case.
 
+### Python stubs and windowed scripts
+
+The preview selects `.pyi` and `.pyw` files alongside `.py`, including
+explicit file targets, and accounts for each selected file in coverage.
+Stub declarations keep their source locations and lexical bindings. The
+unused checks omit module and class declarations with annotation-only or
+literal annotated values, ellipsis assignments, functions with ellipsis
+bodies, and classes made up of declaration-only suites. This includes
+conditional class declarations guarded by static expressions. Concrete stub
+implementations and their local bindings retain the ordinary checks. Runtime
+`.py` and `.pyw` sources use the same rules for placeholder bodies and
+annotation-only bindings.
+
+Runtime and stub siblings have distinct source identities. Runtime imports
+use the implementation when present. Normalized file facts preserve
+declaration policy across cache states and worker counts, and one leading
+UTF-8 byte-order mark is removed before parsing.
+
 ### Unused Python dependencies
 
 Enable Python `SKY-U005` with `skarmory --profile skylos-0.3 --quality .`,

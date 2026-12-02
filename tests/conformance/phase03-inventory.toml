@@ -47048,11 +47048,12 @@ source = "test/test_python_stub_declarations.py"
 assertions = ["test/test_python_stub_declarations.py:22", "test/test_python_stub_declarations.py:109", "test/test_python_stub_declarations.py:115", "test/test_python_stub_declarations.py:116"]
 omitted_assertions = []
 provenance = "test/test_python_stub_declarations.py:94-116 at upstream 87978e69adf91b3811e97b00c40aa39d7937cd94"
-prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
+prerequisites = ["installed-sdk", "installed-sdk-qualification-source-admission", "installed-sdk-stub-source-and-declarations"]
+audit_prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
 variants = ["linux-x86_64-cp311-python-sdk"]
 milestone = "0.3"
 languages = ["python"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 audit_cohort = "framework-and-binding"
 audit_workstream = "42"
 audit_reference = ["darwin-arm64-cp311:passed"]
@@ -47063,11 +47064,12 @@ source = "test/test_python_stub_declarations.py"
 assertions = ["test/test_python_stub_declarations.py:22", "test/test_python_stub_declarations.py:109", "test/test_python_stub_declarations.py:115", "test/test_python_stub_declarations.py:116"]
 omitted_assertions = []
 provenance = "test/test_python_stub_declarations.py:94-116 at upstream 87978e69adf91b3811e97b00c40aa39d7937cd94"
-prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
+prerequisites = ["installed-sdk", "installed-sdk-qualification-source-admission", "installed-sdk-stub-source-and-declarations"]
+audit_prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
 variants = ["linux-x86_64-cp311-python-sdk"]
 milestone = "0.3"
 languages = ["python"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 audit_cohort = "framework-and-binding"
 audit_workstream = "42"
 audit_reference = ["darwin-arm64-cp311:passed"]
@@ -47078,11 +47080,12 @@ source = "test/test_python_stub_declarations.py"
 assertions = ["test/test_python_stub_declarations.py:22", "test/test_python_stub_declarations.py:154", "test/test_python_stub_declarations.py:155", "test/test_python_stub_declarations.py:156"]
 omitted_assertions = []
 provenance = "test/test_python_stub_declarations.py:148-156 at upstream 87978e69adf91b3811e97b00c40aa39d7937cd94"
-prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
+prerequisites = ["installed-sdk", "installed-sdk-qualification-source-admission", "installed-sdk-stub-source-and-declarations"]
+audit_prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
 variants = ["linux-x86_64-cp311-python-sdk"]
 milestone = "0.3"
 languages = ["python"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 audit_cohort = "framework-and-binding"
 audit_workstream = "42"
 audit_reference = ["darwin-arm64-cp311:passed"]
@@ -47093,11 +47096,12 @@ source = "test/test_python_stub_declarations.py"
 assertions = ["test/test_python_stub_declarations.py:22", "test/test_python_stub_declarations.py:154", "test/test_python_stub_declarations.py:155", "test/test_python_stub_declarations.py:156"]
 omitted_assertions = []
 provenance = "test/test_python_stub_declarations.py:148-156 at upstream 87978e69adf91b3811e97b00c40aa39d7937cd94"
-prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
+prerequisites = ["installed-sdk", "installed-sdk-qualification-source-admission", "installed-sdk-stub-source-and-declarations"]
+audit_prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
 variants = ["linux-x86_64-cp311-python-sdk"]
 milestone = "0.3"
 languages = ["python"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 audit_cohort = "framework-and-binding"
 audit_workstream = "42"
 audit_reference = ["darwin-arm64-cp311:passed"]
@@ -47108,11 +47112,12 @@ source = "test/test_python_stub_declarations.py"
 assertions = ["test/test_python_stub_declarations.py:22", "test/test_python_stub_declarations.py:63", "test/test_python_stub_declarations.py:64"]
 omitted_assertions = []
 provenance = "test/test_python_stub_declarations.py:54-64 at upstream 87978e69adf91b3811e97b00c40aa39d7937cd94"
-prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
+prerequisites = ["installed-sdk", "installed-sdk-qualification-source-admission", "installed-sdk-stub-source-and-declarations"]
+audit_prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
 variants = ["linux-x86_64-cp311-python-sdk"]
 milestone = "0.3"
 languages = ["python"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 audit_cohort = "framework-and-binding"
 audit_workstream = "42"
 audit_reference = ["darwin-arm64-cp311:passed"]
@@ -47123,11 +47128,12 @@ source = "test/test_python_stub_declarations.py"
 assertions = ["test/test_python_stub_declarations.py:22", "test/test_python_stub_declarations.py:63", "test/test_python_stub_declarations.py:64"]
 omitted_assertions = []
 provenance = "test/test_python_stub_declarations.py:54-64 at upstream 87978e69adf91b3811e97b00c40aa39d7937cd94"
-prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
+prerequisites = ["installed-sdk", "installed-sdk-qualification-source-admission", "installed-sdk-stub-source-and-declarations"]
+audit_prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
 variants = ["linux-x86_64-cp311-python-sdk"]
 milestone = "0.3"
 languages = ["python"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 audit_cohort = "framework-and-binding"
 audit_workstream = "42"
 audit_reference = ["darwin-arm64-cp311:passed"]
@@ -47138,11 +47144,12 @@ source = "test/test_python_stub_declarations.py"
 assertions = ["test/test_python_stub_declarations.py:22", "test/test_python_stub_declarations.py:50"]
 omitted_assertions = []
 provenance = "test/test_python_stub_declarations.py:36-50 at upstream 87978e69adf91b3811e97b00c40aa39d7937cd94"
-prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
+prerequisites = ["installed-sdk", "installed-sdk-qualification-source-admission", "installed-sdk-stub-source-and-declarations"]
+audit_prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
 variants = ["linux-x86_64-cp311-python-sdk"]
 milestone = "0.3"
 languages = ["python"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 audit_cohort = "framework-and-binding"
 audit_workstream = "42"
 audit_reference = ["darwin-arm64-cp311:passed"]
@@ -47153,11 +47160,12 @@ source = "test/test_python_stub_declarations.py"
 assertions = ["test/test_python_stub_declarations.py:22", "test/test_python_stub_declarations.py:50"]
 omitted_assertions = []
 provenance = "test/test_python_stub_declarations.py:36-50 at upstream 87978e69adf91b3811e97b00c40aa39d7937cd94"
-prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
+prerequisites = ["installed-sdk", "installed-sdk-qualification-source-admission", "installed-sdk-stub-source-and-declarations"]
+audit_prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
 variants = ["linux-x86_64-cp311-python-sdk"]
 milestone = "0.3"
 languages = ["python"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 audit_cohort = "framework-and-binding"
 audit_workstream = "42"
 audit_reference = ["darwin-arm64-cp311:passed"]
@@ -47168,11 +47176,12 @@ source = "test/test_python_stub_declarations.py"
 assertions = ["test/test_python_stub_declarations.py:22", "test/test_python_stub_declarations.py:230"]
 omitted_assertions = []
 provenance = "test/test_python_stub_declarations.py:218-230 at upstream 87978e69adf91b3811e97b00c40aa39d7937cd94"
-prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
+prerequisites = ["installed-sdk", "installed-sdk-qualification-source-admission", "installed-sdk-stub-source-and-declarations"]
+audit_prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
 variants = ["linux-x86_64-cp311-python-sdk"]
 milestone = "0.3"
 languages = ["python"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 audit_cohort = "framework-and-binding"
 audit_workstream = "42"
 audit_reference = ["darwin-arm64-cp311:passed"]
@@ -47183,11 +47192,12 @@ source = "test/test_python_stub_declarations.py"
 assertions = ["test/test_python_stub_declarations.py:22", "test/test_python_stub_declarations.py:230"]
 omitted_assertions = []
 provenance = "test/test_python_stub_declarations.py:218-230 at upstream 87978e69adf91b3811e97b00c40aa39d7937cd94"
-prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
+prerequisites = ["installed-sdk", "installed-sdk-qualification-source-admission", "installed-sdk-stub-source-and-declarations"]
+audit_prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
 variants = ["linux-x86_64-cp311-python-sdk"]
 milestone = "0.3"
 languages = ["python"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 audit_cohort = "framework-and-binding"
 audit_workstream = "42"
 audit_reference = ["darwin-arm64-cp311:passed"]
@@ -47198,11 +47208,12 @@ source = "test/test_python_stub_declarations.py"
 assertions = ["test/test_python_stub_declarations.py:22", "test/test_python_stub_declarations.py:230"]
 omitted_assertions = []
 provenance = "test/test_python_stub_declarations.py:218-230 at upstream 87978e69adf91b3811e97b00c40aa39d7937cd94"
-prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
+prerequisites = ["installed-sdk", "installed-sdk-qualification-source-admission", "installed-sdk-stub-source-and-declarations"]
+audit_prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
 variants = ["linux-x86_64-cp311-python-sdk"]
 milestone = "0.3"
 languages = ["python"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 audit_cohort = "framework-and-binding"
 audit_workstream = "42"
 audit_reference = ["darwin-arm64-cp311:passed"]
@@ -47213,11 +47224,12 @@ source = "test/test_python_stub_declarations.py"
 assertions = ["test/test_python_stub_declarations.py:22", "test/test_python_stub_declarations.py:230"]
 omitted_assertions = []
 provenance = "test/test_python_stub_declarations.py:218-230 at upstream 87978e69adf91b3811e97b00c40aa39d7937cd94"
-prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
+prerequisites = ["installed-sdk", "installed-sdk-qualification-source-admission", "installed-sdk-stub-source-and-declarations"]
+audit_prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
 variants = ["linux-x86_64-cp311-python-sdk"]
 milestone = "0.3"
 languages = ["python"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 audit_cohort = "framework-and-binding"
 audit_workstream = "42"
 audit_reference = ["darwin-arm64-cp311:passed"]
@@ -47228,11 +47240,12 @@ source = "test/test_python_stub_declarations.py"
 assertions = ["test/test_python_stub_declarations.py:22", "test/test_python_stub_declarations.py:194"]
 omitted_assertions = []
 provenance = "test/test_python_stub_declarations.py:186-194 at upstream 87978e69adf91b3811e97b00c40aa39d7937cd94"
-prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
+prerequisites = ["installed-sdk", "installed-sdk-qualification-source-admission", "installed-sdk-stub-source-and-declarations"]
+audit_prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
 variants = ["linux-x86_64-cp311-python-sdk"]
 milestone = "0.3"
 languages = ["python"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 audit_cohort = "framework-and-binding"
 audit_workstream = "42"
 audit_reference = ["darwin-arm64-cp311:passed"]
@@ -47243,11 +47256,12 @@ source = "test/test_python_stub_declarations.py"
 assertions = ["test/test_python_stub_declarations.py:22", "test/test_python_stub_declarations.py:194"]
 omitted_assertions = []
 provenance = "test/test_python_stub_declarations.py:186-194 at upstream 87978e69adf91b3811e97b00c40aa39d7937cd94"
-prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
+prerequisites = ["installed-sdk", "installed-sdk-qualification-source-admission", "installed-sdk-stub-source-and-declarations"]
+audit_prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
 variants = ["linux-x86_64-cp311-python-sdk"]
 milestone = "0.3"
 languages = ["python"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 audit_cohort = "framework-and-binding"
 audit_workstream = "42"
 audit_reference = ["darwin-arm64-cp311:passed"]
@@ -47258,11 +47272,12 @@ source = "test/test_python_stub_declarations.py"
 assertions = ["test/test_python_stub_declarations.py:22", "test/test_python_stub_declarations.py:136", "test/test_python_stub_declarations.py:142", "test/test_python_stub_declarations.py:143", "test/test_python_stub_declarations.py:144"]
 omitted_assertions = []
 provenance = "test/test_python_stub_declarations.py:119-144 at upstream 87978e69adf91b3811e97b00c40aa39d7937cd94"
-prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
+prerequisites = ["installed-sdk", "installed-sdk-qualification-source-admission", "installed-sdk-stub-source-and-declarations"]
+audit_prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
 variants = ["linux-x86_64-cp311-python-sdk"]
 milestone = "0.3"
 languages = ["python"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 audit_cohort = "framework-and-binding"
 audit_workstream = "42"
 audit_reference = ["darwin-arm64-cp311:passed"]
@@ -47273,11 +47288,12 @@ source = "test/test_python_stub_declarations.py"
 assertions = ["test/test_python_stub_declarations.py:22", "test/test_python_stub_declarations.py:176", "test/test_python_stub_declarations.py:177", "test/test_python_stub_declarations.py:178", "test/test_python_stub_declarations.py:179"]
 omitted_assertions = []
 provenance = "test/test_python_stub_declarations.py:159-179 at upstream 87978e69adf91b3811e97b00c40aa39d7937cd94"
-prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
+prerequisites = ["installed-sdk", "installed-sdk-qualification-source-admission", "installed-sdk-stub-source-and-declarations"]
+audit_prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
 variants = ["linux-x86_64-cp311-python-sdk"]
 milestone = "0.3"
 languages = ["python"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 audit_cohort = "framework-and-binding"
 audit_workstream = "42"
 audit_reference = ["darwin-arm64-cp311:passed"]
@@ -47288,11 +47304,12 @@ source = "test/test_python_stub_declarations.py"
 assertions = ["test/test_python_stub_declarations.py:22", "test/test_python_stub_declarations.py:276", "test/test_python_stub_declarations.py:277", "test/test_python_stub_declarations.py:278"]
 omitted_assertions = []
 provenance = "test/test_python_stub_declarations.py:268-278 at upstream 87978e69adf91b3811e97b00c40aa39d7937cd94"
-prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
+prerequisites = ["installed-sdk", "installed-sdk-qualification-source-admission", "installed-sdk-stub-source-and-declarations"]
+audit_prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
 variants = ["linux-x86_64-cp311-python-sdk"]
 milestone = "0.3"
 languages = ["python"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 audit_cohort = "framework-and-binding"
 audit_workstream = "42"
 audit_reference = ["darwin-arm64-cp311:passed"]
@@ -47303,11 +47320,12 @@ source = "test/test_python_stub_declarations.py"
 assertions = ["test/test_python_stub_declarations.py:22", "test/test_python_stub_declarations.py:276", "test/test_python_stub_declarations.py:277", "test/test_python_stub_declarations.py:278"]
 omitted_assertions = []
 provenance = "test/test_python_stub_declarations.py:268-278 at upstream 87978e69adf91b3811e97b00c40aa39d7937cd94"
-prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
+prerequisites = ["installed-sdk", "installed-sdk-qualification-source-admission", "installed-sdk-stub-source-and-declarations"]
+audit_prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
 variants = ["linux-x86_64-cp311-python-sdk"]
 milestone = "0.3"
 languages = ["python"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 audit_cohort = "framework-and-binding"
 audit_workstream = "42"
 audit_reference = ["darwin-arm64-cp311:passed"]
@@ -47318,11 +47336,12 @@ source = "test/test_python_stub_declarations.py"
 assertions = ["test/test_python_stub_declarations.py:22", "test/test_python_stub_declarations.py:88", "test/test_python_stub_declarations.py:89", "test/test_python_stub_declarations.py:90"]
 omitted_assertions = []
 provenance = "test/test_python_stub_declarations.py:67-90 at upstream 87978e69adf91b3811e97b00c40aa39d7937cd94"
-prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
+prerequisites = ["installed-sdk", "installed-sdk-qualification-source-admission", "installed-sdk-stub-source-and-declarations"]
+audit_prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
 variants = ["linux-x86_64-cp311-python-sdk"]
 milestone = "0.3"
 languages = ["python"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 audit_cohort = "framework-and-binding"
 audit_workstream = "42"
 audit_reference = ["darwin-arm64-cp311:passed"]
@@ -47333,11 +47352,12 @@ source = "test/test_python_stub_declarations.py"
 assertions = ["test/test_python_stub_declarations.py:253", "test/test_python_stub_declarations.py:262"]
 omitted_assertions = []
 provenance = "test/test_python_stub_declarations.py:234-264 at upstream 87978e69adf91b3811e97b00c40aa39d7937cd94"
-prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
+prerequisites = ["installed-sdk", "installed-sdk-qualification-source-admission", "installed-sdk-stub-source-and-declarations"]
+audit_prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
 variants = ["linux-x86_64-cp311-python-sdk"]
 milestone = "0.3"
 languages = ["python"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 audit_cohort = "framework-and-binding"
 audit_workstream = "42"
 audit_reference = ["darwin-arm64-cp311:passed"]
@@ -47348,11 +47368,12 @@ source = "test/test_python_stub_declarations.py"
 assertions = ["test/test_python_stub_declarations.py:253", "test/test_python_stub_declarations.py:262"]
 omitted_assertions = []
 provenance = "test/test_python_stub_declarations.py:234-264 at upstream 87978e69adf91b3811e97b00c40aa39d7937cd94"
-prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
+prerequisites = ["installed-sdk", "installed-sdk-qualification-source-admission", "installed-sdk-stub-source-and-declarations"]
+audit_prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
 variants = ["linux-x86_64-cp311-python-sdk"]
 milestone = "0.3"
 languages = ["python"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 audit_cohort = "framework-and-binding"
 audit_workstream = "42"
 audit_reference = ["darwin-arm64-cp311:passed"]
@@ -47363,11 +47384,12 @@ source = "test/test_python_stub_declarations.py"
 assertions = ["test/test_python_stub_declarations.py:22", "test/test_python_stub_declarations.py:209", "test/test_python_stub_declarations.py:210", "test/test_python_stub_declarations.py:211"]
 omitted_assertions = []
 provenance = "test/test_python_stub_declarations.py:197-211 at upstream 87978e69adf91b3811e97b00c40aa39d7937cd94"
-prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
+prerequisites = ["installed-sdk", "installed-sdk-qualification-source-admission", "installed-sdk-stub-source-and-declarations"]
+audit_prerequisites = ["Original .pyi/.py/.pyw fixtures and sibling controls. upstream autouse fixture uses SKYLOS_JOBS=1."]
 variants = ["linux-x86_64-cp311-python-sdk"]
 milestone = "0.3"
 languages = ["python"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 audit_cohort = "framework-and-binding"
 audit_workstream = "42"
 audit_reference = ["darwin-arm64-cp311:passed"]
@@ -49179,11 +49201,12 @@ source = "test/test_utf8_bom_sources.py"
 assertions = ["test/test_utf8_bom_sources.py:39", "test/test_utf8_bom_sources.py:89", "test/test_utf8_bom_sources.py:90"]
 omitted_assertions = []
 provenance = "test/test_utf8_bom_sources.py:83-90 at upstream 87978e69adf91b3811e97b00c40aa39d7937cd94"
-prerequisites = ["Preserve exact initial BOM bytes and examined live/dead symbols. no grep or trace."]
+prerequisites = ["native-bom-source-and-facts-cache"]
+audit_prerequisites = ["Original BOM-prefixed bytes and strict loaded source and AST assertions."]
 variants = ["linux-x86_64-cp311-python-engine"]
 milestone = "0.3"
 languages = ["python"]
-port = ""
+port = "tests/conformance/run_phase03_seed.py"
 audit_cohort = "framework-and-binding"
 audit_workstream = "42"
 audit_reference = ["darwin-arm64-cp311:passed"]

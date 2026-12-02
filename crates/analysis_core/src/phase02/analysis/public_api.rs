@@ -2234,6 +2234,9 @@ impl<'a> Graph<'a> {
     }
 
     fn public_api_module_allowed(&self, file: usize) -> bool {
+        if !self.files[file].is_runtime_module() {
+            return false;
+        }
         let module = &self.files[file].module;
         if module
             .split('.')

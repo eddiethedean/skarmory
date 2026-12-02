@@ -814,6 +814,7 @@ struct Symbol<'a> {
     scope: ScopeId,
     name: &'a Name,
     binding: Binding<'a>,
+    stub_declaration: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1019,7 +1020,7 @@ impl<'a> NestedPackages<'a> {
     fn index(files: &'a [AnalyzedFile]) -> Self {
         let packages: BTreeMap<_, _> = files
             .iter()
-            .filter(|file| file.is_package)
+            .filter(|file| file.is_package && file.is_runtime_module())
             .filter_map(|file| Some((Path::new(&file.path).parent()?, file.module.as_str())))
             .collect();
         let names: BTreeMap<_, _> = packages
@@ -1321,6 +1322,11 @@ pub(super) fn analyze_with_verification(
         graph.push_scope(file, None, None, &source.facts.body);
     }
     for (file, source) in files.iter().enumerate() {
+        if !source.is_runtime_module() {
+            // Selected stubs and windowed scripts have their own scopes.
+            // Runtime module lookup still requires a selected .py provider.
+            continue;
+        }
         if graph.modules.insert(source.module.as_str(), file).is_some() {
             graph.issue(
                 file,
@@ -1742,17 +1748,23 @@ impl<'a> Graph<'a> {
     }
 
     fn bind(&mut self, scope: ScopeId, name: &'a Name, binding: Binding<'a>) -> SymbolId {
-        let id = self.symbols.len();
-        self.symbols.push(Symbol {
-            scope,
-            name,
-            binding,
-        });
+        let id = self.define(scope, name, binding);
         self.scopes[scope]
             .names
             .entry(&name.text)
             .or_default()
             .push(id);
+        id
+    }
+
+    fn define(&mut self, scope: ScopeId, name: &'a Name, binding: Binding<'a>) -> SymbolId {
+        let id = self.symbols.len();
+        self.symbols.push(Symbol {
+            scope,
+            name,
+            binding,
+            stub_declaration: false,
+        });
         if !matches!(self.symbols[id].binding, Binding::Import(import) if import.wildcard_member) {
             self.by_location
                 .insert((scope, name.at.line, name.at.column), id);
@@ -1762,9 +1774,13 @@ impl<'a> Graph<'a> {
 
     fn index(&mut self, scope: ScopeId, body: &'a [Statement]) {
         for statement in body {
+            let file = self.scopes[scope].file;
+            let stub_declaration = self.files[file]
+                .facts
+                .stub_declarations
+                .contains(&position(statement.at));
             match &statement.kind {
                 StatementKind::Define(definition) => {
-                    let file = self.scopes[scope].file;
                     for expression in definition
                         .decorators
                         .iter()
@@ -1787,6 +1803,7 @@ impl<'a> Graph<'a> {
                         &definition.name,
                         Binding::Definition(definition, child),
                     );
+                    self.symbols[id].stub_declaration = stub_declaration;
                     self.index_type_parameters(id, child, &definition.type_parameters);
                     if !definition.type_parameters.is_empty() {
                         for base in &definition.bases {
@@ -1795,7 +1812,8 @@ impl<'a> Graph<'a> {
                         }
                     }
                     for parameter in &definition.parameters {
-                        self.bind(child, parameter, Binding::Parameter);
+                        let id = self.bind(child, parameter, Binding::Parameter);
+                        self.symbols[id].stub_declaration = stub_declaration;
                     }
                     self.index(child, &definition.body);
                 }
@@ -1860,20 +1878,24 @@ impl<'a> Graph<'a> {
                     value,
                     annotation,
                 } => {
-                    // At module scope an annotation without a value updates
-                    // __annotations__ but never installs the annotated name.
-                    if self.phase03
-                        && scope == self.scopes[scope].file
+                    // A runtime module annotation is a source declaration, but
+                    // it does not replace a binding in the module namespace.
+                    let runtime_annotation_only = self.phase03
+                        && scope == file
                         && value.is_none()
                         && annotation.is_some()
-                    {
-                        continue;
-                    }
+                        && !stub_declaration;
                     if let Some(value) = value {
                         self.index_named_expression_bindings(scope, value);
                     }
                     for name in names {
-                        self.bind(scope, name, Binding::Variable(value.as_ref(), statement.at));
+                        let binding = Binding::Variable(value.as_ref(), statement.at);
+                        let id = if runtime_annotation_only {
+                            self.define(scope, name, binding)
+                        } else {
+                            self.bind(scope, name, binding)
+                        };
+                        self.symbols[id].stub_declaration = stub_declaration;
                     }
                 }
                 StatementKind::SetClassGlobal { name, value } => {
@@ -2912,7 +2934,11 @@ impl<'a> Graph<'a> {
                 file: file.clone(),
                 line,
                 column,
-                declaration: self.declaration_contracts.get(&id).copied(),
+                declaration: if symbol.stub_declaration {
+                    Some("stub_declaration")
+                } else {
+                    self.declaration_contracts.get(&id).copied()
+                },
                 candidate_confidence: (kind == "function"
                     && conventional_dunder(&symbol.name.text))
                 .then_some(0),
@@ -8948,6 +8974,15 @@ impl<'a> Graph<'a> {
         test: &Expression,
         before: Location,
     ) -> Option<bool> {
+        if self.in_stub_declaration_scope(scope) {
+            // Stub suites describe conditional declarations. Visit references
+            // and analyze both branches when the guard cannot be resolved.
+            self.annotation(scope, test, before, false);
+            return match self.probe_identity(scope, test, before) {
+                Value::Bool(value) => Some(value),
+                _ => None,
+            };
+        }
         if let Some((parameter, value, result)) =
             self.bounded_none_parameter_test(scope, test, before)
         {
@@ -9112,6 +9147,19 @@ impl<'a> Graph<'a> {
         self.scopes[scope]
             .owner
             .is_some_and(|owner| !self.is_class(owner))
+    }
+
+    fn in_stub_declaration_scope(&self, mut scope: ScopeId) -> bool {
+        if !self.files[self.scopes[scope].file].is_stub() {
+            return false;
+        }
+        while let Some(parent) = self.scopes[scope].parent {
+            if self.in_function(scope) {
+                return false;
+            }
+            scope = parent;
+        }
+        true
     }
 
     fn record_formatting(&mut self, scope: ScopeId, value: Value, at: Location, use_format: bool) {
@@ -13465,6 +13513,7 @@ impl<'a> Graph<'a> {
                     otherwise,
                 } => {
                     if self.phase03
+                        && !self.in_stub_declaration_scope(scope)
                         && self.lazy_provider_member(scope, test, at, "typing", "TYPE_CHECKING")
                     {
                         self.walk(scope, test, at);
@@ -13839,6 +13888,20 @@ impl<'a> Graph<'a> {
             } => (function.as_ref(), arguments.as_slice(), keywords.as_slice()),
             _ => (decorator, [].as_slice(), [].as_slice()),
         };
+        if self.in_stub_declaration_scope(scope)
+            && let ExpressionKind::Name(name) = &function.kind
+            && let Some(binding) = self.lexical(scope, name, before)
+            && self.symbols[binding].stub_declaration
+            && !self.binding_depends_on_branch(binding, before)
+        {
+            // This is a type declaration with no executable decorator
+            // implementation. It still owns the reference in this scope.
+            self.annotation(scope, function, before, false);
+            for value in args.iter().chain(keywords.iter().map(|(_, value)| value)) {
+                self.annotation(scope, value, before, false);
+            }
+            return false;
+        }
         self.walk(scope, function, before);
         for value in args.iter().chain(keywords.iter().map(|(_, value)| value)) {
             self.walk(scope, value, before);
@@ -15034,8 +15097,10 @@ impl<'a> Graph<'a> {
     }
 
     fn is_pytest_file(&self, file: usize) -> bool {
-        let filename = self.files[file].path.rsplit('/').next().unwrap_or_default();
-        filename.starts_with("test_") || filename.ends_with("_test.py")
+        let source = &self.files[file];
+        let filename = source.path.rsplit('/').next().unwrap_or_default();
+        source.is_runtime_module()
+            && (filename.starts_with("test_") || filename.ends_with("_test.py"))
     }
 
     fn effective_bindings<'b>(&self, bindings: &'b [SymbolId]) -> &'b [SymbolId] {
@@ -16260,7 +16325,10 @@ impl<'a> Graph<'a> {
         let mut lazy_exports = Vec::new();
         let mut lazy_attach_all = BTreeSet::new();
         if self.phase03 {
-            for file in 0..self.files.len() {
+            for (file, source) in self.files.iter().enumerate() {
+                if !source.is_runtime_module() {
+                    continue;
+                }
                 let (mut found, generated_all) = self.lazy_public_api_exports(file);
                 lazy_exports.append(&mut found);
                 if generated_all {
@@ -16268,7 +16336,10 @@ impl<'a> Graph<'a> {
                 }
             }
         }
-        for file in 0..self.files.len() {
+        for (file, source) in self.files.iter().enumerate() {
+            if !source.is_runtime_module() {
+                continue;
+            }
             let initialization_imports = OnceCell::new();
             let all = self.local(file, "__all__", END);
             let edit = self.files[file]
@@ -17918,7 +17989,7 @@ impl<'a> Graph<'a> {
                 definition.dispatch_callers = dispatch_callers.remove(&id).unwrap_or_default();
                 definitions.insert(key, definition);
             }
-            if name == "_" || conventional_dunder(name) {
+            if symbol.stub_declaration || name == "_" || conventional_dunder(name) {
                 continue;
             }
             let public = !name.starts_with('_');

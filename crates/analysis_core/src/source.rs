@@ -115,6 +115,15 @@ pub(super) fn is_python(name: &OsStr) -> bool {
     name.as_encoded_bytes().ends_with(b".py")
 }
 
+pub(super) fn is_extended_python(name: &OsStr) -> bool {
+    let name = name.as_encoded_bytes();
+    name.ends_with(b".pyi") || name.ends_with(b".pyw")
+}
+
+pub(super) fn is_stub(path: &Path) -> bool {
+    path.extension() == Some(OsStr::new("pyi"))
+}
+
 impl SourceFile {
     pub fn read(&self) -> Result<String, Issue> {
         let failure = |error: std::io::Error| Issue::new("read_error", &self.label, error);

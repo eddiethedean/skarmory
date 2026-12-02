@@ -20,6 +20,9 @@ from phase03_type_parameters import BRANCH_BASE, CLASS_BOUNDS, SDK_PROOF as TYPE
 
 SDK_SOURCE_ADMISSION = "installed-sdk-qualification-source-admission"
 DOCUMENTATION_SOURCE_PROOF = "installed-sdk-documentation-source-evidence"
+STUB_SOURCE = "test/test_python_stub_declarations.py"
+STUB_SOURCE_PROOF = "installed-sdk-stub-source-and-declarations"
+_STUB_SIBLINGS = f"{STUB_SOURCE}::test_stub_sibling_cannot_replace_runtime_candidates["
 _RUST_SOURCE = "test/test_dead_code_confidence.py"
 _RUST_TEST = "test_rust_dead_code_is_experimental_and_hidden_by_default"
 _RUST_CASE = f"{_RUST_SOURCE}::{_RUST_TEST}"
@@ -141,9 +144,17 @@ def patch_sdk_analysis(patch, item, analyze):
         if wildcard and public_signature.bind(*args, **kwargs).arguments.get("enable_dependency_hallucinations") is not False:
             raise ValueError("The pinned wildcard case must explicitly disable dependency hallucinations")
         path, options = _candidate_inputs(public_signature, *args, **kwargs)
+        if item.nodeid.startswith(_STUB_SIBLINGS):
+            paths, root = CandidateAnalyzer()._discover_files(path, options.get("exclude_folders"))
+            expected = ["api.pyi", "api.py"] if item.callspec.params["stub_first"] else ["api.py", "api.pyi"]
+            if root != Path(path) or paths != [root / name for name in expected]:
+                raise ValueError("The pinned sibling case did not supply both source paths in its stated order")
         return analyze(path, **options)
 
     class CandidateAnalyzer:
+        def _discover_files(self, path, excludes):
+            raise ValueError("The pinned sibling fixture must supply its original collection control")
+
         def analyze(self, *args, **kwargs):
             path, options = _candidate_inputs(method_signature, self, *args, **kwargs)
             report = analyze(path, **options)
@@ -302,8 +313,12 @@ def _exact_coverage(target, report, *, require_complete=True, expected_sources=N
     if expected_sources is not None:
         sources = sorted(expected_sources)
     elif target.is_dir():
-        sources = sorted(path.relative_to(target).as_posix() for path in target.rglob("*.py") if path.is_file())
-    elif target.is_file() and target.suffix == ".py":
+        sources = sorted(
+            path.relative_to(target).as_posix()
+            for path in target.rglob("*")
+            if path.suffix in {".py", ".pyi", ".pyw"} and path.is_file()
+        )
+    elif target.is_file() and target.suffix in {".py", ".pyi", ".pyw"}:
         sources = [target.name]
     else:
         raise ValueError(f"Pinned SDK fixture is not a Python source target: {target}")
@@ -531,11 +546,15 @@ def qualification_report(case, path, options, report, scan=None, *, allow_incomp
             verify_cache_and_workers(target, options, report, scan)
             cache_worker_verified = True
 
+    expected_sources = ["app.py"] if key == PROJECT_VENV_REPORT_CASE else None
+    stub_fixture = STUB_SOURCE_PROOF in case.get("prerequisites", ())
+    if stub_fixture:
+        expected_sources = stub_fixture_paths(key)
     _exact_coverage(
         target, report,
         require_complete=not allow_incomplete and key not in TYPE_SDK_ABSTENTIONS
         and key != UNRESOLVED_RECEIVER,
-        expected_sources=["app.py"] if key == PROJECT_VENV_REPORT_CASE else None,
+        expected_sources=expected_sources,
     )
     if "grep_verify" in options and (
         report["analysis_summary"]["grep_verify"]["enabled"] is not options["grep_verify"]
@@ -546,6 +565,9 @@ def qualification_report(case, path, options, report, scan=None, *, allow_incomp
         verify_cache_worker_replay()
     if IMPORT_BINDING_CACHE_WORKER in case.get("prerequisites", ()) and scan is not None:
         verify_cache_worker_replay()
+    if stub_fixture:
+        verify_cache_worker_replay()
+        report = verify_stub_fixture(target, options, report, expected_sources)
 
     if key.startswith(REGISTRY_SDK_PREFIX):
         verify_sdk_registry(key, target, options, report, scan)
@@ -625,6 +647,41 @@ def qualification_report(case, path, options, report, scan=None, *, allow_incomp
         _verify_project_venv_report(target, report)
         verify_cache_worker_replay()
     return json.dumps(report)
+
+
+def stub_fixture_paths(key):
+    test = key.split("::", 1)[1]
+    if test.startswith("test_runtime_files_keep_identical_placeholder_warnings["):
+        return [f"runtime{test.rsplit('[', 1)[1][:-1]}"]
+    if test.startswith("test_stub_annotation_and_ellipsis_bindings_are_not_unused["):
+        return ["src/plotly-stubs/basedatatypes.pyi"]
+    if test.startswith("test_stub_sibling_cannot_replace_runtime_candidates["):
+        return ["api.py", "api.pyi"]
+    return ["contracts.pyi"]
+
+
+def verify_stub_fixture(target, options, report, paths):
+    if options.get("conf") != 0 or options.get("grep_verify") is not False or options.get("workers") != 1:
+        raise ValueError("Stub qualification requires the pinned confidence, grep and worker settings")
+    if paths != ["api.py", "api.pyi"]:
+        return report
+
+    expected = {
+        (name, kind, path, declaration)
+        for name, kind in (("api._value", "variable"), ("api._function", "function"), ("api._Class", "class"))
+        for path, declaration in (("api.py", None), ("api.pyi", "stub_declaration"))
+    }
+    rows = report["definitions"].values()
+    identities = {(row["name"], row["type"], row["file"], row.get("declaration")) for row in rows}
+    if not expected <= identities:
+        raise ValueError(f"Native stub and runtime definition identities were lost: {expected - identities}")
+
+    # The pinned sibling test compares absolute paths. Keep native paths and
+    # identities in the coverage and cache checks above.
+    projected = dict(report)
+    for bucket in ("unused_variables", "unused_functions", "unused_classes"):
+        projected[bucket] = [{**row, "file": str(target / row["file"])} for row in report[bucket]]
+    return projected
 
 
 def verify_type_parameter_fixture(key, target, options, report, scan):

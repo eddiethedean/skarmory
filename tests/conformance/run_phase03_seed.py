@@ -97,6 +97,8 @@ from phase03_qualification_sdk import (
     PROJECT_VENV_REPORT_CASE,
     PROJECT_VENV_REPORT_PROOF,
     SDK_SOURCE_ADMISSION,
+    STUB_SOURCE,
+    STUB_SOURCE_PROOF,
     generated_import_fixture_prerequisite,
     module_loader_case_requires_incomplete,
     patch_sdk_analysis,
@@ -409,6 +411,8 @@ def port_cases(args):
             raise ValueError(f"{key}: package-identity control requires the native CLI")
         if SDK_SOURCE_ADMISSION in prerequisites:
             validate_sdk_scope(case)
+        if (STUB_SOURCE_PROOF in prerequisites) != (case.get("source") == STUB_SOURCE and layer == "sdk"):
+            raise ValueError(f"{key}: unexpected stub source qualification")
         if (WILDCARD_PROOF in prerequisites) != (case.get("source") == WILDCARD_SOURCE and layer == "sdk"):
             raise ValueError(f"{key}: unexpected wildcard SDK proof")
         if WILDCARD_PROOF in prerequisites and not {WILDCARD_OPTIONS, SDK_SOURCE_ADMISSION} <= prerequisites:
@@ -1076,6 +1080,8 @@ def pytest_worker(args):
                         qualification.add(DOCUMENTATION_SOURCE_PROOF)
                     if TYPE_PARAMETER_SDK_PROOF in case["prerequisites"]:
                         qualification.add(TYPE_PARAMETER_SDK_PROOF)
+                    if STUB_SOURCE_PROOF in case["prerequisites"]:
+                        qualification.add(STUB_SOURCE_PROOF)
                     qualification.update(
                         generated_import_fixture_prerequisite(case, path, options, report)
                     )

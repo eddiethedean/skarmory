@@ -9,11 +9,14 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde_json::{Value, json};
 use skarmory_python::Location;
-use skarmory_python::phase02::{ModuleFacts, extract, extract_with_project_wildcards};
+use skarmory_python::phase02::{
+    ModuleFacts, extract, extract_stub, extract_with_project_wildcards,
+};
 
 use crate::fact_cache::{CacheStats, FactCache};
 use crate::grep_verification::{self, Evidence as VerificationEvidence};
 use crate::preview_source::{self, Exclusion, FileEntry};
+use crate::source;
 use crate::{Coverage, Issue};
 
 mod analysis;
@@ -266,6 +269,16 @@ struct AnalyzedFile {
     is_package: bool,
     fastapi_router_mode: config::FastapiRouterMode,
     facts: ModuleFacts,
+}
+
+impl AnalyzedFile {
+    fn is_stub(&self) -> bool {
+        source::is_stub(Path::new(&self.path))
+    }
+
+    fn is_runtime_module(&self) -> bool {
+        source::is_python(OsStr::new(&self.path))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1190,7 +1203,7 @@ fn scan_selected(
         FactCache::for_project(
             directory,
             if project_wildcards {
-                "phase03-module-v81/ruff-0.0.12/py313/utf8-universal"
+                "phase03-module-v82/ruff-0.0.12/py313/utf8-universal"
             } else {
                 "phase02-module-v39/ruff-0.0.12/py311/utf8-universal"
             },
@@ -1243,6 +1256,12 @@ fn scan_selected(
         {
             javascript::extract(&file.label, source, extension, cache.as_ref())
                 .map(FileFacts::JavaScript)
+        } else if phase03 && source::is_stub(Path::new(&file.label)) {
+            match &cache {
+                Some(cache) => cache.get_or_extract_variant("stub", source, extract_stub),
+                None => extract_stub(source),
+            }
+            .map(FileFacts::Python)
         } else {
             match &cache {
                 Some(cache) => cache.get_or_extract(source, extract_python),
@@ -1324,8 +1343,9 @@ fn scan_selected(
                                     ).at(at));
                                     continue;
                                 }
-                                let is_package = Path::new(&file.label).file_name()
-                                    == Some(OsStr::new("__init__.py"));
+                                let filename = Path::new(&file.label).file_name();
+                                let is_package = filename == Some(OsStr::new("__init__.py"))
+                                    || phase03 && filename == Some(OsStr::new("__init__.pyi"));
                                 // The loose-file identity includes the initializer's
                                 // stem when a package sits beneath a project folder.
                                 let module = if phase03 && is_package && file.loose_name {

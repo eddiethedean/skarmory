@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::{FrontendError, Lines, Location, parse_source_for_version};
 pub use ruff_python_ast::PythonVersion;
 
+mod stubs;
 mod unreachable;
 pub use unreachable::UnreachableTail;
 
@@ -106,6 +107,8 @@ fn bounded_cell_value(value: &Expr) -> bool {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ModuleFacts {
     pub body: Vec<Statement>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub stub_declarations: BTreeSet<[usize; 2]>,
     pub empty: bool,
     pub inline_ignores: Vec<InlineIgnore>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -928,7 +931,7 @@ pub struct ComprehensionIterator {
 
 /// Extract Rust-owned facts and comment locations from the same parsed snapshot.
 pub fn extract(source: &str) -> Result<ModuleFacts, FrontendError> {
-    extract_module(source, false, PythonVersion::PY311)
+    extract_module(source, false, PythonVersion::PY311, false)
 }
 
 /// Preserve a top-level project wildcard for finite source resolution.
@@ -941,13 +944,19 @@ pub fn extract_phase03_for_version(
     source: &str,
     target: PythonVersion,
 ) -> Result<ModuleFacts, FrontendError> {
-    extract_module(source, true, target)
+    extract_module(source, true, target, false)
+}
+
+/// Extract Phase 0.3 facts from a .pyi file, preserving declaration locations.
+pub fn extract_stub(source: &str) -> Result<ModuleFacts, FrontendError> {
+    extract_module(source, true, PythonVersion::PY313, true)
 }
 
 fn extract_module(
     source: &str,
     project_wildcards: bool,
     target: PythonVersion,
+    stub: bool,
 ) -> Result<ModuleFacts, FrontendError> {
     let (parsed, lines) = parse_source_for_version(source, target)?;
     let Mod::Module(syntax) = parsed.syntax() else {
@@ -1035,6 +1044,11 @@ fn extract_module(
     }
     Ok(ModuleFacts {
         body,
+        stub_declarations: if stub {
+            stubs::declarations(&syntax.body, &lines)
+        } else {
+            BTreeSet::new()
+        },
         explicit_lazy_table_access: table_references.0,
         first_named_condition: named_condition.get(),
         named_export_edit: named_export_edit.into_inner(),

@@ -48,6 +48,7 @@ pub(super) struct Project {
     directories: BTreeMap<PathBuf, DirectoryEntries>,
     ambiguous: BTreeSet<usize>,
     include_javascript: bool,
+    extended_python: bool,
     selected_package: bool,
     package_reference_roots: Vec<PathBuf>,
     public_api_files: Vec<PublicApiFile>,
@@ -172,7 +173,7 @@ pub(super) fn discover_sources(
     entry: FileEntry<'_>,
     selection: Option<&Selection>,
     include_javascript: bool,
-    infer_package: bool,
+    phase03: bool,
 ) -> Project {
     let mut project = Project {
         files: Vec::new(),
@@ -187,6 +188,7 @@ pub(super) fn discover_sources(
         directories: BTreeMap::new(),
         ambiguous: BTreeSet::new(),
         include_javascript,
+        extended_python: phase03,
         selected_package: false,
         package_reference_roots: Vec::new(),
         public_api_files: Vec::new(),
@@ -211,6 +213,8 @@ pub(super) fn discover_sources(
             &display(&path),
             if include_javascript {
                 "expected a directory or a regular Python, JavaScript, or TypeScript file"
+            } else if phase03 {
+                "expected a directory or a regular .py, .pyi, or .pyw file"
             } else {
                 "expected a directory or a regular .py file"
             },
@@ -304,11 +308,11 @@ pub(super) fn discover_sources(
             discovered,
         });
     }
-    if infer_package
+    if phase03
         && !input_file
-        && project
-            .files_by_path
-            .contains_key(&project.base.join("__init__.py"))
+        && ["__init__.py", "__init__.pyi"]
+            .iter()
+            .any(|name| project.files_by_path.contains_key(&project.base.join(name)))
         && project
             .base
             .file_name()
@@ -322,7 +326,7 @@ pub(super) fn discover_sources(
         project.import_roots = vec![project.label(parent)];
         project.selected_package = true;
         project.identify_files(&[], None, selection.is_some());
-    } else if infer_package && !input_file {
+    } else if phase03 && !input_file {
         project.infer_python_source_roots();
         project.identify_files(&[], None, selection.is_some());
     } else {
@@ -472,7 +476,7 @@ impl Project {
             };
             let path = entry.path();
             let kind = entry.file_type();
-            let seen = seen_entry(path, kind, self.include_javascript);
+            let seen = seen_entry(path, kind, self.include_javascript, self.extended_python);
             if entry.depth() > 0
                 && let Some(seen) = seen
                 && let Some(parent) = path
@@ -532,7 +536,16 @@ impl Project {
                     continue;
                 }
                 self.directories.entry(path.to_owned()).or_default();
-            } else if self.is_source(entry.file_name()) {
+            } else {
+                let selected_source = self.is_source(entry.file_name());
+                let api_kind = kind
+                    .is_file()
+                    .then(|| public_api_file_kind(entry.file_name()))
+                    .flatten()
+                    .filter(|&api_kind| public_api_path_allowed(path, api_kind));
+                if !selected_source && api_kind.is_none() {
+                    continue;
+                }
                 let stamp = match entry.metadata() {
                     Ok(metadata) => Some(Stamp::new(&metadata)),
                     Err(error) => {
@@ -541,22 +554,18 @@ impl Project {
                         None
                     }
                 };
-                selected.entry(path.to_owned()).or_insert(stamp);
-            } else if kind.is_file()
-                && let Some(api_kind) = public_api_file_kind(entry.file_name())
-                && public_api_path_allowed(path, api_kind)
-            {
-                match entry.metadata() {
-                    Ok(metadata) => self.public_api_files.push(PublicApiFile {
+                if selected_source {
+                    selected
+                        .entry(path.to_owned())
+                        .or_insert_with(|| stamp.clone());
+                }
+                if let (Some(api_kind), Some(discovered)) = (api_kind, stamp) {
+                    self.public_api_files.push(PublicApiFile {
                         label: self.label(path),
                         path: path.to_owned(),
                         kind: api_kind,
-                        discovered: Stamp::new(&metadata),
-                    }),
-                    Err(error) => {
-                        self.issues
-                            .push(Issue::new("discovery_error", &self.label(path), error))
-                    }
+                        discovered,
+                    });
                 }
             }
         }
@@ -571,11 +580,7 @@ impl Project {
             .collect::<Vec<_>>();
         for index in 0..self.files.len() {
             let file = &self.files[index];
-            if file
-                .path
-                .file_name()
-                .is_some_and(|name| !source::is_python(name))
-            {
+            if file.is_javascript() {
                 continue;
             }
             let mut namespace = false;
@@ -604,11 +609,8 @@ impl Project {
                 None if loose_files => {
                     // A standalone source under a test or script directory
                     // still needs a stable identity without declaring a package.
-                    self.files[index].name = file
-                        .label
-                        .strip_suffix(".py")
-                        .unwrap_or(&file.label)
-                        .replace('/', ".");
+                    let (stem, _) = file.label.rsplit_once('.').expect("selected Python suffix");
+                    self.files[index].name = stem.replace('/', ".");
                     self.files[index].loose_name = true;
                 }
                 None => self.issues.push(if namespace {
@@ -792,7 +794,7 @@ impl Project {
             }
         }
         for (directory, entries) in &self.directories {
-            if !read_directory_entries(directory, self.include_javascript)
+            if !read_directory_entries(directory, self.include_javascript, self.extended_python)
                 .is_ok_and(|current| current == *entries)
             {
                 issues.push(Issue::new(
@@ -1232,7 +1234,7 @@ impl Project {
             if index >= MAX_SELECTED_FILES {
                 return BTreeSet::new();
             }
-            if let Some(kind) = seen_entry(&entry.path(), kind, false) {
+            if let Some(kind) = seen_entry(&entry.path(), kind, false, self.extended_python) {
                 absent.retain(|module| !entry_may_supply_module(&entry.file_name(), kind, module));
             }
         }
@@ -1302,7 +1304,7 @@ impl Project {
         display(path.strip_prefix(&self.base).unwrap_or(path))
     }
     fn is_source(&self, name: &OsStr) -> bool {
-        is_source(name, self.include_javascript)
+        is_source(name, self.include_javascript, self.extended_python)
     }
 
     pub(super) fn javascript_context(&self) -> impl Iterator<Item = PathBuf> + '_ {
@@ -1334,8 +1336,10 @@ impl Project {
     }
 }
 
-fn is_source(name: &OsStr, include_javascript: bool) -> bool {
-    source::is_python(name) || (include_javascript && javascript_extension(name).is_some())
+fn is_source(name: &OsStr, include_javascript: bool, extended_python: bool) -> bool {
+    source::is_python(name)
+        || extended_python && source::is_extended_python(name)
+        || include_javascript && javascript_extension(name).is_some()
 }
 
 pub(super) fn javascript_extension(name: &OsStr) -> Option<&'static str> {
@@ -1385,13 +1389,19 @@ fn entry_module_name(name: &OsStr, kind: SeenEntry) -> Option<&str> {
 }
 
 fn entry_may_supply_module(name: &OsStr, kind: SeenEntry, module: &str) -> bool {
-    entry_module_name(name, kind).is_none_or(|name| name.eq_ignore_ascii_case(module))
+    !source::is_stub(Path::new(name))
+        && entry_module_name(name, kind).is_none_or(|name| name.eq_ignore_ascii_case(module))
 }
 
 /// Record entries that can affect source selection or module resolution.
-fn seen_entry(path: &Path, kind: FileType, include_javascript: bool) -> Option<SeenEntry> {
+fn seen_entry(
+    path: &Path,
+    kind: FileType,
+    include_javascript: bool,
+    extended_python: bool,
+) -> Option<SeenEntry> {
     let name = path.file_name()?;
-    let is_source = is_source(name, include_javascript);
+    let is_source = is_source(name, include_javascript, extended_python);
     if !kind.is_dir() && include_javascript && is_javascript_context(name) {
         return Some(SeenEntry::JavaScriptContext);
     }
@@ -1399,7 +1409,9 @@ fn seen_entry(path: &Path, kind: FileType, include_javascript: bool) -> Option<S
         if fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
             Some(SeenEntry::LinkedDirectory)
         } else {
-            if is_source || public_api_file_kind(name).is_some() {
+            if windowed_python_script(path) {
+                Some(SeenEntry::OpaquePythonModule)
+            } else if is_source || public_api_file_kind(name).is_some() {
                 Some(SeenEntry::LinkedSource)
             } else {
                 opaque_python_module(path).then_some(SeenEntry::OpaquePythonModule)
@@ -1407,7 +1419,11 @@ fn seen_entry(path: &Path, kind: FileType, include_javascript: bool) -> Option<S
         }
     } else if kind.is_dir() {
         Some(SeenEntry::Directory)
-    } else if kind.is_file() && public_api_file_kind(name).is_some() {
+    } else if windowed_python_script(path) {
+        // A selected windowed script is analyzable but remains an opaque
+        // runtime import competitor, as before source admission.
+        Some(SeenEntry::OpaquePythonModule)
+    } else if kind.is_file() && !is_source && public_api_file_kind(name).is_some() {
         Some(SeenEntry::PublicApiEvidence)
     } else if !is_source {
         opaque_python_module(path).then_some(SeenEntry::OpaquePythonModule)
@@ -1416,6 +1432,10 @@ fn seen_entry(path: &Path, kind: FileType, include_javascript: bool) -> Option<S
     } else {
         Some(SeenEntry::OtherSource)
     }
+}
+
+fn windowed_python_script(path: &Path) -> bool {
+    path.extension() == Some(OsStr::new("pyw"))
 }
 
 fn documentation_may_reference_api(source: &[u8]) -> bool {
@@ -1578,6 +1598,7 @@ pub(super) fn opaque_python_module(path: &Path) -> bool {
 fn read_directory_entries(
     directory: &Path,
     include_javascript: bool,
+    extended_python: bool,
 ) -> std::io::Result<DirectoryEntries> {
     // Directory timestamps can settle after enumeration on Windows. Verify the
     // source universe by comparing entry names and kinds without rereading sources.
@@ -1597,7 +1618,12 @@ fn read_directory_entries(
     let mut entries = DirectoryEntries::new();
     for child in fs::read_dir(directory)? {
         let child = child?;
-        if let Some(kind) = seen_entry(&child.path(), child.file_type()?, include_javascript) {
+        if let Some(kind) = seen_entry(
+            &child.path(),
+            child.file_type()?,
+            include_javascript,
+            extended_python,
+        ) {
             entries.insert((child.file_name(), kind));
         }
     }
@@ -1750,7 +1776,9 @@ fn module_name(
             return Err(LookupError::Ambiguous);
         }
         directory.push(name);
-        if !files.contains_key(&directory.join("__init__.py")) {
+        if !files.contains_key(&directory.join("__init__.py"))
+            && !(source::is_stub(file) && files.contains_key(&directory.join("__init__.pyi")))
+        {
             return Err(LookupError::Namespace);
         }
         parts.push(name);
@@ -1853,6 +1881,51 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    #[ignore = "invoked by the pinned Phase 0.3 BOM source adapter"]
+    fn pinned_bom_source_uses_normalized_facts_cache() {
+        use crate::fact_cache::FactCache;
+        use skarmory_python::phase02::{StatementKind, extract_with_project_wildcards};
+
+        let input = PathBuf::from(std::env::var_os("SKARMORY_BOM_INPUT").unwrap());
+        let output = PathBuf::from(std::env::var_os("SKARMORY_BOM_OUTPUT").unwrap());
+        assert!(fs::read(&input).unwrap().starts_with(b"\xef\xbb\xbf"));
+        let project = discover_sources(&input, &[], FileEntry::None, None, false, true);
+        assert!(project.issues.is_empty(), "{:?}", project.issues);
+        assert_eq!(project.files.len(), 1);
+        assert_eq!(project.files[0].label, "mod.py");
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let read = |workers, extract: fn(&str) -> _| {
+            let cache = FactCache::new(cache_dir.path(), "pinned-bom-source");
+            let [work]: [FileWork<_>; 1] = project
+                .map_files(workers, |source| {
+                    let facts = cache.get_or_extract(source, extract).unwrap();
+                    (source.to_owned(), serde_json::to_value(facts).unwrap())
+                })
+                .unwrap()
+                .try_into()
+                .ok()
+                .unwrap();
+            assert!(project.verify([work.stamp]).is_empty());
+            (work.result.unwrap(), cache.stats())
+        };
+        let ((source, cold), stats) = read(1, extract_with_project_wildcards);
+        assert_eq!((stats.hits, stats.misses, stats.writes), (0, 1, 1));
+        let (warm, stats) = read(4, |_| panic!("the normalized facts were not cached"));
+        assert_eq!(warm, (source.clone(), cold.clone()));
+        assert_eq!((stats.hits, stats.misses), (1, 0));
+        let facts: skarmory_python::phase02::ModuleFacts = serde_json::from_value(cold).unwrap();
+        let [statement] = facts.body.as_slice() else {
+            panic!("expected the pinned one-statement module");
+        };
+        assert!(
+            matches!(&statement.kind, StatementKind::Assign { names, .. }
+                if matches!(names.as_slice(), [name] if name.text == "VALUE" && name.at.column == 1))
+        );
+        fs::write(output, serde_json::to_vec(&source).unwrap()).unwrap();
     }
 
     #[test]

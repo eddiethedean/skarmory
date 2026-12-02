@@ -91,6 +91,9 @@ pub(super) fn resolve(project: &Project, files: &mut [AnalyzedFile]) -> Resoluti
     }
     let mut modules = BTreeMap::new();
     for (index, file) in files.iter().enumerate() {
+        if !file.is_runtime_module() {
+            continue;
+        }
         modules
             .entry(file.module.as_str())
             .and_modify(|slot| *slot = None)
