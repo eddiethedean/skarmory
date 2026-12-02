@@ -790,6 +790,8 @@ impl<'a> Graph<'a> {
                 }
             }
             ExpressionKind::IdentityDefaultLambda(value)
+            | ExpressionKind::StringConversion { value, .. }
+            | ExpressionKind::StaticStringFormat { value, .. }
             | ExpressionKind::Member(value, _)
             | ExpressionKind::Not(value)
             | ExpressionKind::Await(value) => visit(self, value),

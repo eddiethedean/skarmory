@@ -237,6 +237,11 @@ call still establishes liveness. The ledger records live and uncertain
 evidence counts separately. An unresolved call keeps its coverage diagnostic
 at the source location. An opaque `__all__` keeps possible exports and their
 possible callees without supplying a certain execution path.
+An unresolved module `__getattr__` that returns one unshadowed source
+function retains that function as a possible callback. A bounded package
+initializer can export public functions declared by its own wildcard-imported submodules.
+The replay checks recursive references and same-name attributes against the
+source graph, including unresolved calls through shadowed or conditional aliases.
 
 Native discovery also agrees with both pinned backends for the empty
 directory, single Python source, nested exclusions, and frozen package
@@ -274,11 +279,15 @@ inputs. The two reference backends agreed on the original mixed-language
 finding comparison and its Python projection. The frozen Linux reference
 build supplies the pinned Skylos Go engine to both reference backends.
 The local native replay selected all 1,065 Python sources and extracted
-220. The frontend lowers bounded set literals and models a single builtin
+226. The frontend lowers bounded set literals and models a single builtin
 exception handler around a bounded statement. List and tuple displays can
 expand fresh builtin sequences, stable tuples, and exact strings. When an
 operand or item count exceeds the model, the report locates the expansion.
-Unsupported constructs in the other 845 sources still block candidate
+The frontend also lowers explicit f-string conversions and bounded literal
+format specifications. The analyzer resolves `__str__` and `__repr__`
+for selected source receivers and reports formatting it cannot model at
+the original operand.
+Unsupported constructs in the other 839 sources still block candidate
 finding parity.
 
 ### Unused Python dependencies

@@ -4,7 +4,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
 use ruff_python_ast::{
-    Alias, BoolOp, CmpOp, ElifElseClause, ExceptHandler, Expr, ExprContext,
+    Alias, BoolOp, CmpOp, ConversionFlag, ElifElseClause, ExceptHandler, Expr, ExprContext,
     InterpolatedStringElement, Mod, Operator, Pattern, Stmt, StmtFor, StmtFunctionDef, StmtTry,
     TypeParam, TypeParams, UnaryOp,
 };
@@ -815,6 +815,12 @@ pub struct SequenceElement {
     pub spread_at: Option<Location>,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum StringConversion {
+    Str,
+    Repr,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ExpressionKind {
     Name(String),
@@ -850,6 +856,14 @@ pub enum ExpressionKind {
     },
     Text(String),
     FormattedString(Vec<Expression>),
+    StringConversion {
+        value: Box<Expression>,
+        conversion: StringConversion,
+    },
+    StaticStringFormat {
+        value: Box<Expression>,
+        specification: String,
+    },
     IntegerHexFormat {
         value: Box<Expression>,
         width: usize,
@@ -3606,20 +3620,46 @@ impl Lowering<'_> {
                 let mut expressions = Vec::new();
                 for part in node.value.elements() {
                     if let InterpolatedStringElement::Interpolation(part) = part {
-                        if !part.conversion.is_none() || part.debug_text.is_some() {
+                        if part.debug_text.is_some()
+                            || !part.conversion.is_none() && (!self.4 || part.format_spec.is_some())
+                        {
                             return Err(self.0.unsupported(part, "formatted string has an unbounded conversion or format specification"));
                         }
                         let value = lower(&part.expression)?;
                         if let Some(spec) = &part.format_spec {
-                            let Some(width) = hex_format_width(spec).filter(|_| self.4) else {
+                            if !self.4 {
                                 return Err(self.0.unsupported(part, "formatted string has an unbounded conversion or format specification"));
-                            };
+                            }
+                            let at = value.at;
+                            if let Some(width) = hex_format_width(spec) {
+                                expressions.push(Expression { at, kind: ExpressionKind::IntegerHexFormat { value: Box::new(value), width } });
+                            } else if let [InterpolatedStringElement::Literal(format)] = &*spec.elements
+                                && format.value.len() <= 64
+                            {
+                                expressions.push(Expression { at, kind: ExpressionKind::StaticStringFormat {
+                                    value: Box::new(value), specification: format.value.to_string(),
+                                } });
+                            } else if spec.elements.is_empty() {
+                                expressions.push(value);
+                            } else {
+                                return Err(self.0.unsupported(part, "formatted string has an unbounded conversion or format specification"));
+                            }
+                        } else if part.conversion.is_none() {
+                            expressions.push(value);
+                        } else {
                             expressions.push(Expression {
                                 at: value.at,
-                                kind: ExpressionKind::IntegerHexFormat { value: Box::new(value), width },
+                                kind: ExpressionKind::StringConversion {
+                                    value: Box::new(value),
+                                    conversion: match part.conversion {
+                                        ConversionFlag::Str => StringConversion::Str,
+                                        ConversionFlag::Ascii | ConversionFlag::Repr => {
+                                            StringConversion::Repr
+                                        }
+                                        ConversionFlag::None => unreachable!("unconverted field"),
+                                    },
+                                },
                             });
-                        } else {
-                            expressions.push(value);
                         }
                     }
                 }

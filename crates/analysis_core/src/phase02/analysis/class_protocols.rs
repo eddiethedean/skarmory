@@ -164,7 +164,12 @@ impl<'a> Graph<'a> {
                     == Some(FrameworkClassRole::Unittest)
             {
                 self.depend_on_protocol_argument(call.parameter, argument);
-                self.record_formatting(call.scope, Value::Instance(class), call.at, false);
+                self.record_formatting(
+                    call.scope,
+                    Value::Instance(class),
+                    call.at,
+                    Formatting::StrCall,
+                );
             }
         }
     }

@@ -12,7 +12,7 @@ use skarmory_python::Location;
 use skarmory_python::phase02::{
     ComprehensionForm, ComprehensionIterator, Definition, DefinitionKind, DjangoBackendListEdit,
     Expression, ExpressionKind, Import, Name, SequenceElement, Statement, StatementKind,
-    TypeParameter, is_private_name,
+    StringConversion, TypeParameter, is_private_name,
 };
 
 use super::config::{CONFIGURED_ENTRYPOINT, Entrypoint, EntrypointSuppression, FastapiRouterMode};
@@ -231,6 +231,13 @@ enum SetKey {
     Text(String),
     Number(i64),
     None,
+}
+
+#[derive(Clone, Copy)]
+enum Formatting {
+    Default,
+    StrCall,
+    Conversion(StringConversion),
 }
 
 impl Value {
@@ -625,6 +632,8 @@ fn expression_may_raise_import_error(expression: &Expression) -> bool {
         | ExpressionKind::SingleArgumentExpansion { .. }
         | ExpressionKind::KeywordMappingCall { .. }
         | ExpressionKind::RepeatedKeywordCall { .. }
+        | ExpressionKind::StringConversion { .. }
+        | ExpressionKind::StaticStringFormat { .. }
         | ExpressionKind::ForwardingCall { .. } => true,
         ExpressionKind::Member(receiver, _)
         | ExpressionKind::Not(receiver)
@@ -2224,6 +2233,8 @@ impl<'a> Graph<'a> {
             ExpressionKind::Member(value, _)
             | ExpressionKind::IdentityDefaultLambda(value)
             | ExpressionKind::IntegerHexFormat { value, .. }
+            | ExpressionKind::StringConversion { value, .. }
+            | ExpressionKind::StaticStringFormat { value, .. }
             | ExpressionKind::Not(value)
             | ExpressionKind::Await(value) => recurse(self, value),
             ExpressionKind::Call {
@@ -3726,15 +3737,21 @@ impl<'a> Graph<'a> {
                     )
                     .at(import.local.at),
                 )),
-                ModuleMember::OpaqueHook => self.scope_issues.push((
-                    scope,
-                    Issue::new(
-                        "unresolved_lazy_export",
-                        &self.files[source].path,
-                        format!("lazy import of {module}.{member} is outside the bounded __getattr__ model"),
-                    )
-                    .at(import.local.at),
-                )),
+                ModuleMember::OpaqueHook => {
+                    if let Some(file) = module_file {
+                        self.retain_opaque_lazy_return(
+                            scope, file, before.unwrap_or(END), (source_scope, import.local.at),
+                        );
+                    }
+                    self.scope_issues.push((
+                        scope,
+                        Issue::new(
+                            "unresolved_lazy_export",
+                            &self.files[source].path,
+                            format!("lazy import of {module}.{member} is outside the bounded __getattr__ model"),
+                        ).at(import.local.at),
+                    ));
+                }
                 _ => {}
             }
         }
@@ -4567,6 +4584,7 @@ impl<'a> Graph<'a> {
                     Value::Unknown
                 }
                 ModuleMember::OpaqueHook => {
+                    self.retain_opaque_lazy_return(scope, file, before, access);
                     self.scope_issue(
                         scope,
                         at,
@@ -4601,6 +4619,57 @@ impl<'a> Graph<'a> {
         self.modules
             .get(submodule.as_str())
             .map_or(Value::Provider(submodule), |file| Value::Module(*file))
+    }
+
+    fn retain_opaque_lazy_return(
+        &mut self,
+        scope: ScopeId,
+        file: ScopeId,
+        before: Location,
+        access: (ScopeId, Location),
+    ) {
+        if !self.phase03 || self.probing_identity || self.scopes[file].open_wildcard {
+            return;
+        }
+        let Some(hook) = self.local(file, "__getattr__", before) else {
+            return;
+        };
+        let Binding::Definition(definition, _) = self.symbols[hook].binding else {
+            return;
+        };
+        let [
+            Statement {
+                kind:
+                    StatementKind::Return(Some(Expression {
+                        kind: ExpressionKind::Name(name),
+                        ..
+                    })),
+                ..
+            },
+        ] = body_without_docstring(definition)
+        else {
+            return;
+        };
+        if !field_dispatch::plain_method(definition, 1)
+            || definition.parameters[0].text == *name
+            || self.binding_depends_on_branch(hook, before)
+            || ["__getattr__", name.as_str()].into_iter().any(|member| {
+                self.has_module_binding_write(file, member)
+                    || self
+                        .module_member_write(&self.files[file].module, member, access)
+                        .is_some()
+            })
+        {
+            return;
+        }
+        if let Some(target) = self.local(file, name, before)
+            && !self.binding_depends_on_branch(target, before)
+            && matches!(self.symbols[target].binding, Binding::Definition(definition, _)
+                if matches!(definition.kind, DefinitionKind::Function | DefinitionKind::Coroutine)
+                    && closures::passive_definition(definition))
+        {
+            self.edge(scope, target, UNRESOLVED_CALLBACK, "possible");
+        }
     }
 
     fn lazy_value(
@@ -6877,6 +6946,8 @@ impl<'a> Graph<'a> {
                 expression.kind,
                 ExpressionKind::Await(_)
                     | ExpressionKind::FormattedString(_)
+                    | ExpressionKind::StringConversion { .. }
+                    | ExpressionKind::StaticStringFormat { .. }
                     | ExpressionKind::IntegerHexFormat { .. }
                     | ExpressionKind::SingleArgumentExpansion { .. }
                     | ExpressionKind::KeywordMappingCall { .. }
@@ -6978,7 +7049,9 @@ impl<'a> Graph<'a> {
                 Value::BuiltinIterable
             }
             ExpressionKind::Comprehension { .. } => Value::ComprehensionResult,
-            ExpressionKind::FormattedString(_) => Value::Scalar,
+            ExpressionKind::FormattedString(_)
+            | ExpressionKind::StringConversion { .. }
+            | ExpressionKind::StaticStringFormat { .. } => Value::Scalar,
             ExpressionKind::IntegerHexFormat { .. } => Value::Unknown,
             ExpressionKind::Name(_)
                 if matches!(evaluation, ValueEvaluation::Identity)
@@ -9502,53 +9575,78 @@ impl<'a> Graph<'a> {
         true
     }
 
-    fn record_formatting(&mut self, scope: ScopeId, value: Value, at: Location, use_format: bool) {
+    fn record_formatting(
+        &mut self,
+        scope: ScopeId,
+        value: Value,
+        at: Location,
+        format: Formatting,
+    ) {
         if value.is_builtin_scalar() {
             return;
         }
         match value {
             Value::Alternatives(values) => {
                 for value in values {
-                    self.record_formatting(scope, value, at, use_format);
+                    self.record_formatting(scope, value, at, format);
                 }
                 return;
             }
             Value::Instance(class) => {
                 // Object's default formatter uses str(value), which can fall back to repr.
                 let hooks = [("__format__", 2), ("__str__", 1), ("__repr__", 1)];
-                let hook =
-                    hooks[usize::from(!use_format)..]
-                        .iter()
-                        .copied()
-                        .find_map(|(name, arity)| {
-                            self.class_member_at(class, name, 0, Some((scope, at)))
-                                .map(|value| (value, arity))
-                        });
+                let first = match format {
+                    Formatting::Default => 0,
+                    Formatting::StrCall | Formatting::Conversion(StringConversion::Str) => 1,
+                    Formatting::Conversion(StringConversion::Repr) => 2,
+                };
+                let hook = hooks[first..].iter().copied().find_map(|(name, arity)| {
+                    self.class_member_at(class, name, 0, Some((scope, at)))
+                        .map(|value| (value, arity))
+                });
                 match hook {
                     None => return,
-                    Some((Value::Callable(invocation), arity))
-                        if matches!(self.symbols[invocation.target].binding, Binding::Definition(definition, _)
-                            if definition.simple_positional_parameters && definition.parameters.len() == arity)
+                    Some((Value::Callable(invocation), arity)) => {
+                        if let Binding::Definition(definition, _) =
+                            self.symbols[invocation.target].binding
+                            && definition.simple_positional_parameters
+                            && definition.parameters.len() == arity
                             && self.invoke_instance_hook(
                                 scope,
                                 class,
                                 Value::Callable(invocation),
                                 "formatting_hook",
                                 at,
-                            ) =>
-                    {
-                        return;
+                            )
+                            && (!matches!(format, Formatting::Conversion(_))
+                                || matches!(
+                                    body_without_docstring(definition),
+                                    [Statement {
+                                        kind: StatementKind::Return(Some(Expression {
+                                            kind: ExpressionKind::Text(_),
+                                            ..
+                                        })),
+                                        ..
+                                    }]
+                                ))
+                        {
+                            return;
+                        }
                     }
                     _ => {}
                 }
             }
-            _ if !use_format || !self.has_format_hooks => return,
+            _ if matches!(format, Formatting::StrCall)
+                || matches!(format, Formatting::Default) && !self.has_format_hooks =>
+            {
+                return;
+            }
             _ => {}
         }
-        let message = if use_format {
-            "formatted string dispatch is outside the bounded model"
-        } else {
-            "str() dispatch is outside the bounded model"
+        let message = match format {
+            Formatting::Default => "formatted string dispatch is outside the bounded model",
+            Formatting::StrCall => "str() dispatch is outside the bounded model",
+            Formatting::Conversion(_) => "formatted string conversion is outside the bounded model",
         };
         self.scope_issue(scope, at, "unresolved_formatting", message);
     }
@@ -10381,7 +10479,7 @@ impl<'a> Graph<'a> {
                             {
                                 self.deferred_text_formatting.push(ParameterCall { scope, parameter, at: expr.at });
                             }
-                            self.record_formatting(scope, value, expr.at, false);
+                            self.record_formatting(scope, value, expr.at, Formatting::StrCall);
                         }
                     }
                     Value::Provider(name)
@@ -11566,7 +11664,7 @@ impl<'a> Graph<'a> {
                     self.walk(scope, value, before);
                     if self.phase03 {
                         let formatted = self.identity(scope, value, before, 0);
-                        self.record_formatting(scope, formatted, value.at, true);
+                        self.record_formatting(scope, formatted, value.at, Formatting::Default);
                     }
                 }
                 if !self.phase03 {
@@ -11576,6 +11674,26 @@ impl<'a> Graph<'a> {
                         "unsupported_construct",
                         "formatted strings are outside this compatibility profile",
                     );
+                }
+            }
+            ExpressionKind::StringConversion { value, conversion } => {
+                self.walk(scope, value, before);
+                let formatted = self.identity(scope, value, before, 0);
+                self.record_formatting(
+                    scope,
+                    formatted,
+                    expr.at,
+                    Formatting::Conversion(*conversion),
+                );
+            }
+            ExpressionKind::StaticStringFormat {
+                value,
+                specification,
+            } => {
+                self.walk(scope, value, before);
+                let operand = self.identity(scope, value, before, 0);
+                if !bounded_builtin_format(value, &operand, specification) {
+                    self.scope_issue(scope, expr.at, "unresolved_formatting", "literal format requires a compatible builtin value and bounded format specification");
                 }
             }
             ExpressionKind::IntegerHexFormat { value, .. } => {
@@ -17154,23 +17272,45 @@ impl<'a> Graph<'a> {
                 }
             }
             if self.files[file].is_package && all.is_none() && self.bounded_wildcard_package(file) {
-                // The selected initializer defines a local API. Wildcard
-                // providers can also import dormant helper functions, whose
-                // presence alone does not establish any call to their bodies.
-                for &target in self.scopes[file]
+                let public_bindings: Vec<_> = self.scopes[file]
                     .names
-                    .values()
-                    .filter_map(|ids| ids.last())
-                {
-                    let symbol = &self.symbols[target];
-                    if !symbol.name.text.starts_with('_')
-                        && matches!(symbol.binding, Binding::Definition(definition, _)
-                            if matches!(definition.kind, DefinitionKind::Function | DefinitionKind::Coroutine)
-                                && closures::passive_definition(definition) && !definition.is_generator)
+                    .iter()
+                    .filter(|(name, _)| !name.starts_with('_'))
+                    .filter_map(|(_, ids)| ids.last().copied())
+                    .collect();
+                for binding in public_bindings {
+                    let at = self.symbols[binding].name.at;
+                    let target = match self.symbols[binding].binding {
+                        Binding::Definition(..) => binding,
+                        Binding::Import(import)
+                            if import.wildcard_member
+                                && within_package(&import.module, &self.files[file].module) =>
+                        {
+                            // A proven package submodule supplies its own API. Helpers
+                            // re-imported by the submodule remain governed by their owner.
+                            let Some(&provider) = self.modules.get(import.module.as_str()) else {
+                                continue;
+                            };
+                            let Some(member) = self.local(provider, &import.local.text, END) else {
+                                continue;
+                            };
+                            if !matches!(self.symbols[member].binding, Binding::Definition(..))
+                                || !matches!(self.binding(binding, END, 0),
+                                    Value::Callable(invocation) if invocation.target == member && !invocation.verified)
+                            {
+                                continue;
+                            }
+                            member
+                        }
+                        _ => continue,
+                    };
+                    if matches!(self.symbols[target].binding, Binding::Definition(definition, _)
+                        if matches!(definition.kind, DefinitionKind::Function | DefinitionKind::Coroutine)
+                            && closures::passive_definition(definition) && !definition.is_generator)
                     {
                         package_surfaces.push(Export {
                             scope: file,
-                            at: symbol.name.at,
+                            at,
                             kind: "public_export",
                             value: Value::Callable(Invocation::ordinary(target)),
                         });
@@ -19501,6 +19641,8 @@ fn push_expression_children<'a>(expression: &'a Expression, expressions: &mut Ve
         | ExpressionKind::Not(value)
         | ExpressionKind::ExceptionMatcher(value)
         | ExpressionKind::IntegerHexFormat { value, .. }
+        | ExpressionKind::StringConversion { value, .. }
+        | ExpressionKind::StaticStringFormat { value, .. }
         | ExpressionKind::IdentityDefaultLambda(value)
         | ExpressionKind::DeferredLambda(value)
         | ExpressionKind::Await(value) => expressions.push(value),
@@ -20036,6 +20178,30 @@ fn flask_callback_method(kind: ObjectKind, name: &str) -> bool {
             ),
             _ => false,
         })
+}
+
+fn bounded_builtin_format(expression: &Expression, value: &Value, specification: &str) -> bool {
+    let integer = matches!(value, Value::Integer(_) | Value::Bool(_))
+        || matches!(expression.kind, ExpressionKind::Scalar(Some(_)));
+    let text = matches!(value, Value::Text(_) | Value::UnknownText);
+    let dimension = |digits: &str, limit: u16| {
+        !digits.is_empty()
+            && digits.bytes().all(|byte| byte.is_ascii_digit())
+            && digits.parse::<u16>().is_ok_and(|number| number <= limit)
+    };
+    if let Some(width) = specification.strip_prefix(['<', '>', '^']) {
+        return (text || integer) && dimension(width, 1024);
+    }
+    if let Some(width) = specification.strip_suffix('d') {
+        return integer && (width.is_empty() || dimension(width, 1024));
+    }
+    if let Some(precision) = specification
+        .strip_prefix('.')
+        .and_then(|value| value.strip_suffix('f'))
+    {
+        return integer && dimension(precision, 32);
+    }
+    specification == "," && integer || (integer || text) && dimension(specification, 1024)
 }
 
 fn is_deferred_possible_edge(kind: &str) -> bool {

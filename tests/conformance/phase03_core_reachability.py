@@ -20,6 +20,21 @@ _MODULE_EXPRESSIONS = {"getattr(worker, requested)()", "vars(worker)", "external
 _DYNAMIC_EXPORTS = "test_dynamic_export_list_stays_conservative"
 _REBOUND_IMPORT = "test_rebound_import_alias_keeps_its_original_possible_target"
 _REBOUND_FUNCTION = "test_rebinding_is_excluded_from_supported_negative_scope"
+_CONDITIONAL_IMPORT = "test_unresolved_or_conditional_import_alias_remains_uncertain"
+_SHADOWED_CALLEE = "test_shadowed_unknown_reference_does_not_create_new_negative"
+_STAR_EXPORT = "test_star_reexport_keeps_public_names_like_named_imports"
+_OPAQUE_LAZY_EXPORT = "test_dynamic_module_attribute_preserves_its_returned_function"
+_COUNTED_RECURSION = "test_counted_recursive_references_are_edges_not_roots"
+_ATTRIBUTE_CREDIT = "test_global_attribute_name_credit_does_not_override_source_identity"
+_UNSUPPORTED_BINDING = "test_unsupported_binding_scopes_never_create_new_negative"
+_BINDING_BOUNDARIES = {
+    "if (leaf := provider):\\n        return leaf()": (1, "unresolved_call", 4),
+    "match payload:\\n        case {'item': item, **leaf}:\\n            return leaf()": (0, "unsupported_construct", 3),
+}
+_IMPORT_EXPRESSIONS = {
+    "from missing_package.worker import leaf as alias\\nalias()\\n",
+    "if condition:\\n    from worker import leaf as alias\\nalias()\\n",
+}
 _REBOUND_SCOPES = {"module", "live-function", "dead-function"}
 _EXPORT_EXPRESSIONS = {
     "__all__ = computed_names",
@@ -41,6 +56,13 @@ _ENGINE_LINES = {
     _DYNAMIC_EXPORTS: (420, 421),
     _REBOUND_IMPORT: (379, 380),
     _REBOUND_FUNCTION: (236,),
+    _CONDITIONAL_IMPORT: (392, 393),
+    _SHADOWED_CALLEE: (228, 229),
+    _STAR_EXPORT: (459, 462, 463),
+    _OPAQUE_LAZY_EXPORT: (533, 534),
+    _COUNTED_RECURSION: (174,),
+    _ATTRIBUTE_CREDIT: (576, 579),
+    _UNSUPPORTED_BINDING: (554, 555),
 }
 _CALLS = {
     "from worker import beta as alias-alias()": ("from worker import beta as alias", "alias()"),
@@ -51,6 +73,7 @@ _DEFINITION_ROOTS = {
     "def receiver(value: leaf()): return value",
     "def receiver() -> leaf(): return None",
     "class Container:\\n    value = leaf()",
+    "@leaf()\\ndef receiver(): return None",
 }
 
 
@@ -61,6 +84,8 @@ def engine_assertions(key):
     if test == "test_definition_time_and_callback_roots_are_positive":
         if key.split("[", 1)[1][:-1] not in _DEFINITION_ROOTS:
             return None
+    if test == _UNSUPPORTED_BINDING and key.split("[", 1)[1][:-1] not in _BINDING_BOUNDARIES:
+        return None
     lines = _ENGINE_LINES.get(test)
     return [f"{SOURCE}:{line}" for line in lines] if lines else None
 
@@ -78,6 +103,10 @@ def _test_arguments(key):
         return name, (parameters,)
     if name == _REBOUND_IMPORT and parameters in _REBOUND_SCOPES:
         return name, (parameters,)
+    if name == _CONDITIONAL_IMPORT and parameters in _IMPORT_EXPRESSIONS:
+        return name, (parameters.replace("\\n", "\n"),)
+    if name == _UNSUPPORTED_BINDING and parameters in _BINDING_BOUNDARIES:
+        return name, (parameters.replace("\\n", "\n"),)
     prefix, _, live = parameters.rpartition("-")
     if live not in {"True", "False"}:
         raise ValueError(f"Unexpected pinned reachability parameter in {key}")
@@ -122,6 +151,7 @@ def native_reachability(report, root):
 
     dead = set()
     live = set()
+    dynamic_lookup = set()
     if complete:
         # The whole-symbol ledger contains explicit negative proofs. Some
         # callable findings carry the weaker bounded-scope decision only in
@@ -140,13 +170,17 @@ def native_reachability(report, root):
         if identity not in functions:
             continue
         for item in row["evidence"]:
+            if (item["kind"], item["certainty"], item.get("details", {}).get("retention_reason")) == (
+                "uncertainty", "possible", "unresolved_receiver",
+            ):
+                dynamic_lookup.add(identity[2])
             if item["certainty"] != "certain":
                 continue
             if complete and item["kind"] in {
                 "no_static_references", "no_reachable_callers", "unrooted_package_call",
             }:
                 dead.add(identity[2])
-            if item["kind"] == "direct_call":
+            if item["kind"] in {"direct_call", "decorator"}:
                 live.add(identity[2])
     if dead & live:
         raise ValueError("Native reachability classified the same function as both live and dead")
@@ -155,6 +189,7 @@ def native_reachability(report, root):
         index=SimpleNamespace(modules=modules),
         unreachable_keys=dead,
         proven_reachable_keys=live,
+        dynamic_lookup_keys=dynamic_lookup,
         incomplete_reasons=coverage["issues"],
     )
 
@@ -191,6 +226,21 @@ def replay_core_engine(key, source, fixture, argv, env, trace):
         }:
             raise ValueError("Pinned reachability fixture changed its source universe")
         hashes.update({relative: hashlib.sha256(path.read_bytes()).hexdigest() for relative, path in paths.items()})
+        if test in {_COUNTED_RECURSION, _ATTRIBUTE_CREDIT}:
+            metadata = {
+                key: [definition.references, sorted(definition.called_by),
+                      getattr(definition, "_attr_name_ref_count", 0)]
+                for key, definition in definitions.items()
+            }
+            if test == _COUNTED_RECURSION:
+                expected = {
+                    "worker.first": [1, ["worker.second"], 0],
+                    "worker.second": [1, ["worker.first"], 0],
+                }
+            else:
+                expected = {f"{side}.tasks.decode_packet": [1, [], 1] for side in ("north", "south")}
+            if metadata != expected:
+                raise ValueError("Original synthetic reference metadata changed")
         outcome = subprocess.run(
             argv, env={**env, "SKARMORY_CORE_FIXTURE": str(root), "SKARMORY_CORE_REPORT": str(output)},
             capture_output=True, text=True, timeout=60, check=False,
@@ -228,6 +278,44 @@ def replay_core_engine(key, source, fixture, argv, env, trace):
             ):
                 raise ValueError("The rebinding operation lost its native call-site diagnostic")
             retained_callable(report, "uncertainty", "unresolved_callback")
+        elif test == _STAR_EXPORT:
+            exported = {
+                row["qualified_name"] for row in report["dead_code_evidence"]["symbols"]
+                if any(event["kind"] == "public_export" for event in row["evidence"])
+            }
+            if not port.complete or exported != {"package.helpers.public", "package.listed.exported"}:
+                raise ValueError(f"Native wildcard export evidence differs: {sorted(exported)}")
+            observations.update(exported=sorted(exported), coverage=report["coverage"])
+        elif test == _OPAQUE_LAZY_EXPORT:
+            if port.complete or report["coverage"]["extracted_files"] != len(paths) or not any(
+                issue["path"] == "app.py" and issue["line"] == 1 and issue["kind"] == "unresolved_lazy_export"
+                for issue in port.incomplete_reasons
+            ):
+                raise ValueError("The lazy export lost its source-located diagnostic")
+            retained_callable(report, "uncertainty", "unresolved_callback")
+        elif test == _UNSUPPORTED_BINDING:
+            extracted, kind, line = _BINDING_BOUNDARIES[parameters[0].replace("\n", "\\n")]
+            if port.complete or report["coverage"]["extracted_files"] != extracted or not any(
+                issue["path"] == "worker.py" and issue["line"] == line and issue["kind"] == kind
+                for issue in port.incomplete_reasons
+            ):
+                raise ValueError("Native binder lost the coverage boundary for the original construct")
+            observations.update(coverage=report["coverage"])
+        elif test in {_SHADOWED_CALLEE, _CONDITIONAL_IMPORT} or (
+            test == _ATTRIBUTE_CREDIT and parameters == (False,)
+        ):
+            if test == _SHADOWED_CALLEE:
+                path, line = "worker.py", 2
+            elif test == _CONDITIONAL_IMPORT:
+                path, line = "app.py", 3 if parameters[0].startswith("if ") else 2
+            else:
+                path, line = "app.py", 1
+            if port.complete or report["coverage"]["extracted_files"] != len(paths) or not any(
+                issue["path"] == path and issue["line"] == line and issue["kind"] == "unresolved_call"
+                for issue in port.incomplete_reasons
+            ):
+                raise ValueError("Unresolved call did not preserve its original coverage location")
+            observations.update(coverage=report["coverage"])
         if port.complete and not set(definitions) <= {
             row["name"] for row in report["definitions"].values()
         }:

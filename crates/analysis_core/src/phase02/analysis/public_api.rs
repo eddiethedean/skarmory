@@ -2554,6 +2554,8 @@ pub(super) fn expression_mentions_name(expression: &Expression, wanted: &str) ->
             .iter()
             .any(|value| expression_mentions_name(value, wanted)),
         ExpressionKind::IntegerHexFormat { value, .. }
+        | ExpressionKind::StringConversion { value, .. }
+        | ExpressionKind::StaticStringFormat { value, .. }
         | ExpressionKind::IdentityDefaultLambda(value)
         | ExpressionKind::ExceptionMatcher(value)
         | ExpressionKind::DeferredLambda(value)

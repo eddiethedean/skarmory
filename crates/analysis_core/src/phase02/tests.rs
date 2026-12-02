@@ -144,6 +144,225 @@ fn opaque_method_argument_retains_the_declaration_until_a_call_resolves() {
 }
 
 #[test]
+fn explicit_fstring_conversion_selects_only_its_runtime_hook() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("app.py");
+    let definitions = concat!(
+        "class Render:\n",
+        "    def __repr__(self): return 'representation'\n",
+        "    def __str__(self): return 'display'\n",
+        "    def __format__(self, spec): return 'formatted'\n",
+    );
+    let options = Options {
+        profile: Profile::SkylosPhase03,
+        grep_verify: Some(false),
+        ..Options::default()
+    };
+    let scan_report =
+        |options: &Options| serde_json::to_value(scan(temp.path(), options).unwrap()).unwrap();
+    let cache_dir = temp.path().join(".cache");
+    for (flag, selected) in [
+        ("!r", "__repr__"),
+        ("!a", "__repr__"),
+        ("!s", "__str__"),
+        ("", "__format__"),
+    ] {
+        std::fs::write(
+            &input,
+            format!("{definitions}print(f'{{Render(){flag}}}')\n"),
+        )
+        .unwrap();
+        let report = scan_report(&options);
+        assert_eq!(report["coverage"]["status"], "complete", "{flag}: {report}");
+        let hooks: Vec<_> = report["dead_code_evidence"]["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| {
+                row["evidence"].as_array().unwrap().iter().any(|event| {
+                    event["kind"] == "formatting_hook" && event["certainty"] == "certain"
+                })
+            })
+            .map(|row| row["qualified_name"].as_str().unwrap())
+            .collect();
+        assert_eq!(hooks, [format!("app.Render.{selected}")]);
+        for workers in [1, 4] {
+            let mut cached = scan_report(&Options {
+                cache_dir: Some(cache_dir.clone()),
+                workers,
+                ..options.clone()
+            });
+            cached.as_object_mut().unwrap().remove("cache");
+            assert_eq!(cached, report);
+        }
+    }
+
+    for (source, line) in [
+        (
+            "def render(value): return f'{value!r}'\nrender(external)\n",
+            1,
+        ),
+        (
+            "class Broken:\n    def __repr__(self): return 42\nprint(f'{Broken()!r}')\n",
+            3,
+        ),
+    ] {
+        std::fs::write(&input, source).unwrap();
+        let report = scan_report(&options);
+        assert_eq!(report["coverage"]["status"], "incomplete");
+        assert_eq!(report["coverage"]["extracted_files"], 1);
+        assert!(
+            report["coverage"]["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|issue| issue["kind"] == "unresolved_formatting" && issue["line"] == line)
+        );
+    }
+}
+
+#[test]
+fn literal_fstring_format_requires_a_compatible_builtin_operand() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("app.py");
+    let options = Options {
+        profile: Profile::SkylosPhase03,
+        grep_verify: Some(false),
+        ..Options::default()
+    };
+    for (format, complete) in [
+        ("print(f\"{'abc':<14} {42:,} {42:4d} {42:.2f}\")\n", true),
+        ("print(f\"{'abc':4d}\")\n", false),
+        ("print(f'{4:12345d}')\n", false),
+        ("print(f'{external:4d}')\n", false),
+    ] {
+        std::fs::write(&input, format).unwrap();
+        let report = serde_json::to_value(scan(temp.path(), &options).unwrap()).unwrap();
+        assert_eq!(report["coverage"]["extracted_files"], 1);
+        assert_eq!(
+            report["coverage"]["status"] == "complete",
+            complete,
+            "{report}"
+        );
+        assert_eq!(
+            report["coverage"]["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|issue| issue["kind"] == "unresolved_formatting" && issue["line"] == 1),
+            !complete
+        );
+    }
+}
+
+#[test]
+fn bounded_wildcard_initializer_exports_public_provider_declarations() {
+    let temp = tempfile::tempdir().unwrap();
+    let package = temp.path().join("package");
+    std::fs::create_dir(&package).unwrap();
+    std::fs::write(
+        package.join("__init__.py"),
+        "from package.provider import *\nfrom outside import *\n",
+    )
+    .unwrap();
+    std::fs::write(
+        package.join("provider.py"),
+        "from helper import imported\ndef public(): return 1\ndef _private(): return 2\n",
+    )
+    .unwrap();
+    std::fs::write(temp.path().join("helper.py"), "def imported(): return 3\n").unwrap();
+    std::fs::write(temp.path().join("outside.py"), "def external(): return 4\n").unwrap();
+    let report = scan(
+        temp.path(),
+        &Options {
+            profile: Profile::SkylosPhase03,
+            grep_verify: Some(false),
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let report = serde_json::to_value(report).unwrap();
+    assert_eq!(report["coverage"]["status"], "complete", "{report}");
+    let unused: BTreeSet<_> = report["unused_functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["full_name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        unused,
+        BTreeSet::from([
+            "helper.imported",
+            "outside.external",
+            "package.provider._private"
+        ])
+    );
+    assert!(
+        report["dead_code_evidence"]["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["qualified_name"] == "package.provider.public"
+                && row["evidence"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|event| event["kind"] == "public_export"))
+    );
+}
+
+#[test]
+fn opaque_lazy_export_retains_only_an_unshadowed_source_callable() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("app.py"),
+        "from worker import alias\nalias()\n",
+    )
+    .unwrap();
+    let worker = temp.path().join("worker.py");
+    let options = Options {
+        profile: Profile::SkylosPhase03,
+        grep_verify: Some(false),
+        ..Options::default()
+    };
+    for (parameter, retained) in [("name", true), ("leaf", false)] {
+        std::fs::write(&worker, format!("def leaf(): return 1\ndef other(): return 2\ndef __getattr__({parameter}): return leaf\n")).unwrap();
+        let report = serde_json::to_value(scan(temp.path(), &options).unwrap()).unwrap();
+        assert_eq!(report["coverage"]["status"], "incomplete");
+        assert!(
+            report["coverage"]["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|issue| issue["kind"] == "unresolved_lazy_export"
+                    && issue["path"] == "app.py"
+                    && issue["line"] == 1)
+        );
+        let events: Vec<_> = report["dead_code_evidence"]["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| {
+                row["evidence"].as_array().unwrap().iter().any(|event| {
+                    event["kind"] == "uncertainty"
+                        && event["certainty"] == "possible"
+                        && event["details"]["retention_reason"] == "unresolved_callback"
+                })
+            })
+            .map(|row| row["qualified_name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            events,
+            if retained {
+                vec!["worker.leaf"]
+            } else {
+                Vec::new()
+            }
+        );
+    }
+}
+
+#[test]
 #[ignore = "invoked by the pinned confidence threshold adapter"]
 fn pinned_confidence_threshold() {
     #[derive(serde::Deserialize)]
