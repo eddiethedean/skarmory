@@ -11406,14 +11406,7 @@ impl<'a> Graph<'a> {
                                     positional: arguments,
                                     keywords,
                                 });
-                                self.record_opaque_callback_argument(function, CallArguments {
-                                    scope,
-                                    before,
-                                    at: expr.at,
-                                    positional: arguments,
-                                    keywords,
-                                });
-                                self.record_opaque_receiver_arguments(CallArguments {
+                                self.record_opaque_call_arguments(CallArguments {
                                     scope,
                                     before,
                                     at: expr.at,
@@ -16491,23 +16484,40 @@ impl<'a> Graph<'a> {
         }
     }
 
-    fn record_opaque_receiver_arguments(&mut self, call: CallArguments<'_>) {
+    fn record_opaque_call_arguments(&mut self, call: CallArguments<'_>) {
         let mut modules = BTreeSet::new();
-        let classes: BTreeSet<_> = call
+        let mut classes = BTreeSet::new();
+        for value in call
             .positional
             .iter()
             .chain(call.keywords.iter().map(|(_, value)| value))
-            .filter_map(
-                |value| match self.probe_identity(call.scope, value, call.before) {
-                    Value::Instance(class) => Some(class),
-                    Value::Module(module) => {
-                        modules.insert(module);
-                        None
-                    }
-                    _ => None,
-                },
-            )
-            .collect();
+        {
+            match self.probe_identity(call.scope, value, call.before) {
+                Value::Instance(class) => {
+                    classes.insert(class);
+                }
+                Value::Module(module) => {
+                    modules.insert(module);
+                }
+                Value::Callable(invocation)
+                    if !invocation.verified
+                        && matches!(
+                            value.kind,
+                            ExpressionKind::Name(_) | ExpressionKind::Member(..)
+                        )
+                        && matches!(self.symbols[invocation.target].binding,
+                        Binding::Definition(definition, _) if definition.kind == DefinitionKind::Function) =>
+                {
+                    self.edge(
+                        call.scope,
+                        invocation.target,
+                        UNRESOLVED_CALLBACK,
+                        "possible",
+                    );
+                }
+                _ => {}
+            }
+        }
         for module in modules {
             self.record_opaque_module_members(call.scope, module, call.before);
         }

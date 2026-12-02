@@ -18,6 +18,9 @@ _MODULE_ESCAPE = "test_reflection_and_module_escape_are_uncertain_roots"
 _FACADE_ESCAPE = "test_escaping_facade_module_protects_reexported_functions"
 _MODULE_EXPRESSIONS = {"getattr(worker, requested)()", "vars(worker)", "external(worker)"}
 _DYNAMIC_EXPORTS = "test_dynamic_export_list_stays_conservative"
+_REBOUND_IMPORT = "test_rebound_import_alias_keeps_its_original_possible_target"
+_REBOUND_FUNCTION = "test_rebinding_is_excluded_from_supported_negative_scope"
+_REBOUND_SCOPES = {"module", "live-function", "dead-function"}
 _EXPORT_EXPRESSIONS = {
     "__all__ = computed_names",
     "__all__ = []; __all__.extend(names)",
@@ -36,6 +39,8 @@ _ENGINE_LINES = {
     _MODULE_ESCAPE: (193, 194),
     _FACADE_ESCAPE: (405, 406),
     _DYNAMIC_EXPORTS: (420, 421),
+    _REBOUND_IMPORT: (379, 380),
+    _REBOUND_FUNCTION: (236,),
 }
 _CALLS = {
     "from worker import beta as alias-alias()": ("from worker import beta as alias", "alias()"),
@@ -70,6 +75,8 @@ def _test_arguments(key):
     if name == _MODULE_ESCAPE and parameters in _MODULE_EXPRESSIONS:
         return name, (parameters,)
     if name == _DYNAMIC_EXPORTS and parameters in _EXPORT_EXPRESSIONS:
+        return name, (parameters,)
+    if name == _REBOUND_IMPORT and parameters in _REBOUND_SCOPES:
         return name, (parameters,)
     prefix, _, live = parameters.rpartition("-")
     if live not in {"True", "False"}:
@@ -160,6 +167,20 @@ def replay_core_engine(key, source, fixture, argv, env, trace):
     hashes = {}
     observations = {}
 
+    def retained_callable(report, kind, reason=None):
+        retained = [
+            (row["qualified_name"], row["file"], row["line"])
+            for row in report["dead_code_evidence"]["symbols"]
+            if row.get("classification") == "uncertain" and any(
+                event["kind"] == kind and event["certainty"] == "possible"
+                and (reason is None or event.get("details", {}).get("retention_reason") == reason)
+                for event in row["evidence"]
+            )
+        ]
+        if retained != [("worker.leaf", "worker.py", 1)]:
+            raise ValueError(f"Native uncertainty did not retain the original callable: {retained}")
+        observations.update(retained=retained, coverage=report["coverage"])
+
     def scan(definitions, files, root):
         nonlocal outcome
         if outcome is not None or root != fixture:
@@ -186,35 +207,27 @@ def replay_core_engine(key, source, fixture, argv, env, trace):
                 for issue in port.incomplete_reasons
             ):
                 raise ValueError("The opaque module escape lost its native call-site diagnostic")
-            retained = [
-                (row["qualified_name"], row["file"], row["line"])
-                for row in report["dead_code_evidence"]["symbols"]
-                if row.get("classification") == "uncertain" and any(
-                    event["kind"] == "uncertainty" and event["certainty"] == "possible"
-                    and event.get("details", {}).get("retention_reason") == "unresolved_receiver"
-                    for event in row["evidence"]
-                )
-            ]
-            if retained != [("worker.leaf", "worker.py", 1)]:
-                raise ValueError(f"Native module escape did not retain the actual callable: {retained}")
-            observations.update(retained=retained, coverage=report["coverage"])
+            retained_callable(report, "uncertainty", "unresolved_receiver")
         elif test == _DYNAMIC_EXPORTS:
             if port.complete or report["coverage"]["extracted_files"] != len(paths) or not any(
                 issue["path"] == "worker.py" and issue["line"] == 2 and issue["kind"] == "opaque_exports"
                 for issue in port.incomplete_reasons
             ):
                 raise ValueError("The dynamic export lost its native coverage diagnostic")
-            retained = [
-                (row["qualified_name"], row["file"], row["line"])
-                for row in report["dead_code_evidence"]["symbols"]
-                if row.get("classification") == "uncertain" and any(
-                    event["kind"] == "opaque_export_candidate" and event["certainty"] == "possible"
-                    for event in row["evidence"]
-                )
-            ]
-            if retained != [("worker.leaf", "worker.py", 1)]:
-                raise ValueError(f"Native export uncertainty did not retain the actual callable: {retained}")
-            observations.update(retained=retained, coverage=report["coverage"])
+            retained_callable(report, "opaque_export_candidate")
+        elif test == _REBOUND_IMPORT and parameters == ("dead-function",):
+            if not port.complete or "worker.leaf" not in port.unreachable_keys:
+                raise ValueError("Rebinding in a dormant owner did not preserve native unreachability")
+            observations.update(coverage=report["coverage"])
+        elif test in {_REBOUND_IMPORT, _REBOUND_FUNCTION}:
+            path = "worker.py" if test == _REBOUND_FUNCTION else "app.py"
+            line = 3 if parameters == ("live-function",) else 2
+            if port.complete or report["coverage"]["extracted_files"] != len(paths) or not any(
+                issue["path"] == path and issue["line"] == line and issue["kind"] == "unresolved_call"
+                for issue in port.incomplete_reasons
+            ):
+                raise ValueError("The rebinding operation lost its native call-site diagnostic")
+            retained_callable(report, "uncertainty", "unresolved_callback")
         if port.complete and not set(definitions) <= {
             row["name"] for row in report["definitions"].values()
         }:

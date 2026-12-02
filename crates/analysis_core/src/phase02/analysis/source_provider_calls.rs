@@ -577,47 +577,6 @@ impl<'a> Graph<'a> {
         }
     }
 
-    pub(super) fn record_opaque_callback_argument(
-        &mut self,
-        function: &Expression,
-        call: CallArguments<'_>,
-    ) {
-        let ExpressionKind::Name(name) = &function.kind else {
-            return;
-        };
-        let LexicalBinding::Found(binding) =
-            self.lexical_binding(call.scope, name, call.before, true)
-        else {
-            return;
-        };
-        let Binding::Import(import) = self.symbols[binding].binding else {
-            return;
-        };
-        if import.level != 0
-            || import.member.is_none()
-            || self.modules.contains_key(import.module.as_str())
-        {
-            return;
-        }
-        for argument in call
-            .positional
-            .iter()
-            .chain(call.keywords.iter().map(|(_, value)| value))
-        {
-            if matches!(
-                argument.kind,
-                ExpressionKind::Name(_) | ExpressionKind::Member(..)
-            ) && let Value::Callable(actual) =
-                self.probe_identity(call.scope, argument, call.before)
-                && !actual.verified
-                && matches!(self.symbols[actual.target].binding,
-                    Binding::Definition(definition, _) if definition.kind == DefinitionKind::Function)
-            {
-                self.edge(call.scope, actual.target, UNRESOLVED_CALLBACK, "possible");
-            }
-        }
-    }
-
     pub(super) fn activate_source_provider_calls(
         &mut self,
         reach: &mut Reachability,
