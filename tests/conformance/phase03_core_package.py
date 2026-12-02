@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import runpy
 import subprocess
@@ -68,7 +69,14 @@ def replay_frozen_package(args, case, scan_candidate, trace):
         def scan(path):
             if path != package or "fallback" in receipt:
                 raise ValueError("Frozen test changed its package or scan count")
-            accelerated, fallback = helper(path)
+            go_engine = getattr(args, "reference_go_engine", None)
+            engine_env = {}
+            if go_engine is not None:
+                if not go_engine.is_file() or not os.access(go_engine, os.X_OK):
+                    raise ValueError("Frozen reference Go engine is not executable")
+                engine_env["SKYLOS_GO_BIN"] = str(go_engine)
+            with patch.dict(os.environ, engine_env):
+                accelerated, fallback = helper(path)
             for backend, report in (("accelerated", accelerated), ("fallback", fallback)):
                 summary = report["analysis_summary"]
                 count = summary["total_files"]

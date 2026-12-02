@@ -415,6 +415,11 @@ jobs:
             tests/conformance/baselines/skylos-5.7.0-provider-runtime.txt
             phase03-evidence/
           if-no-files-found: error
+      - name: Install Go for the frozen reference
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: phase03-skylos-frozen/skylos/engines/go/go.mod
+          cache: false
       - name: Record full frozen-package coverage
         timeout-minutes: 26
         shell: bash
@@ -424,12 +429,18 @@ jobs:
           accelerator_wheels=(phase03-evidence/reference-accelerator/*.whl)
           test "${#wheels[@]}" -eq 1
           test "${#accelerator_wheels[@]}" -eq 1
+          go_engine="$RUNNER_TEMP/skylos-go"
+          (
+            cd phase03-skylos-frozen/skylos/engines/go
+            go build -mod=readonly -buildvcs=false -trimpath -o "$go_engine" ./cmd/skylos-go
+          )
           "$RUNNER_TEMP/phase03-skylos-accelerator/bin/python" tests/conformance/run_phase03_seed.py \
             --upstream phase03-skylos \
             --inventory tests/conformance/phase03-inventory.toml \
             --variant "$DEAD_CODE_SDK_ACCELERATOR_VARIANT" \
             --sdk-python "$RUNNER_TEMP/phase03-sdk/bin/python" \
             --accelerator-wheel "${accelerator_wheels[0]}" \
+            --reference-go-engine "$go_engine" \
             --artifact "${wheels[0]}" \
             --candidate-revision "$(git rev-parse HEAD)" \
             --diagnostics --output phase03-evidence/sdk-accelerator-diagnostics.json

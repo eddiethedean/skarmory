@@ -397,6 +397,9 @@ def port_cases(args):
     if layer == "sdk" and args.sdk_python is None:
         raise ValueError("--sdk-python is required for the SDK variant")
     accelerator_wheel = getattr(args, "accelerator_wheel", None)
+    reference_go_engine = getattr(args, "reference_go_engine", None)
+    if reference_go_engine is not None and FROZEN_PACKAGE_CASE not in cases:
+        raise ValueError("--reference-go-engine is only supported by the frozen package diagnostic")
     accelerator_sdk_cases = {FROZEN_PACKAGE_CASE} if args.diagnostics else {ACCELERATOR_CASE}
     if args.variant == ACCELERATOR_VARIANT and (layer != "sdk" or set(cases) != accelerator_sdk_cases):
         raise ValueError("the accelerator SDK variant requires its exact case")
@@ -1467,6 +1470,8 @@ def write_receipt(args):
     native_cli = args.native_cli if SDK_CLI_PARITY_CASE in cases else None
     native_cli_digest = sha256(native_cli) if native_cli is not None else None
     accelerator_wheel = getattr(args, "accelerator_wheel", None)
+    reference_go_engine = getattr(args, "reference_go_engine", None)
+    reference_go_digest = sha256(reference_go_engine) if reference_go_engine is not None else None
     accelerator_digest = sha256(accelerator_wheel) if accelerator_wheel is not None else None
     accelerator_lock_digest = sha256(args.upstream / "rust/Cargo.lock") if accelerator_wheel is not None else None
     env = environment()
@@ -1497,7 +1502,10 @@ def write_receipt(args):
             common.append("--diagnostics")
         for mode in ("reference", "candidate"):
             output = work / (mode + ".json")
-            commands[mode] = [*common, "--mode", mode, "--output", str(output)]
+            command = [*common, "--mode", mode]
+            if mode == "reference" and reference_go_engine is not None:
+                command.extend(("--reference-go-engine", str(reference_go_engine)))
+            commands[mode] = [*command, "--output", str(output)]
 
         try:
             platform_id = f"{sys.platform}-{platform.machine()}-cp{sys.version_info.major}{sys.version_info.minor}"
@@ -1543,6 +1551,8 @@ def write_receipt(args):
         or sha256(args.upstream / "rust/Cargo.lock") != accelerator_lock_digest
     ):
         errors.append("reference accelerator wheel or lock changed during execution")
+    if reference_go_engine is not None and sha256(reference_go_engine) != reference_go_digest:
+        errors.append("frozen reference Go engine changed during execution")
     results = []
     for case_id, case in cases.items():
         reference = reports.get("reference", {}).get(case_id, {})
@@ -1662,6 +1672,8 @@ def write_receipt(args):
     if accelerator_wheel is not None:
         receipt["reference_accelerator_sha256"] = accelerator_digest
         receipt["reference_accelerator_lock_sha256"] = accelerator_lock_digest
+    if reference_go_digest is not None:
+        receipt["reference_go_engine_sha256"] = reference_go_digest
     args.output.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     for error in errors:
         print(error, file=sys.stderr)
@@ -1680,6 +1692,7 @@ def main():
     parser.add_argument("--native-cli", type=Path)
     parser.add_argument("--fastapi-wheels", type=Path)
     parser.add_argument("--accelerator-wheel", type=Path)
+    parser.add_argument("--reference-go-engine", type=Path)
     parser.add_argument("--artifact", required=True, type=Path)
     parser.add_argument("--candidate-revision")
     parser.add_argument("--output", required=True, type=Path)
@@ -1689,7 +1702,7 @@ def main():
     args.upstream = args.upstream.resolve()
     for name in (
         "inventory", "sdk_python", "provider_runtime_python", "native_cli", "fastapi_wheels",
-        "accelerator_wheel", "output", "artifact",
+        "accelerator_wheel", "reference_go_engine", "output", "artifact",
     ):
         path = getattr(args, name)
         if path is not None:
