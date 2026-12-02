@@ -258,9 +258,11 @@ from those roots through the selected import graph. These observations are
 separate from unused-file findings and runtime reachability. The gate also
 replays the original synthetic module graph inputs against the native model.
 
-The standalone smoke diagnostic stages the six original files and records
-coverage for each original confidence threshold. The native scan currently
-reports unresolved calls and a subscript in that fixture. The pinned
+The standalone smoke replay stages the six original files and checks complete
+native coverage at each original confidence threshold across cache states
+and worker counts. Its findings cover basic unused code, test and magic
+methods, and public functions and imports in a bounded package initializer.
+The pinned
 package-service-layers benchmark exercises a standard-library UUID call
 and a dictionary read whose reachable callers all supply fresh literals.
 The frozen Skylos

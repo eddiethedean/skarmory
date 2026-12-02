@@ -51,6 +51,40 @@ fn pinned_source_exclusion_matcher() {
 }
 
 #[test]
+fn globals_attribute_guard_follows_dict_attributes_instead_of_keys() {
+    let project = tempfile::tempdir().unwrap();
+    let source = project.path().join("app.py");
+    let options = Options {
+        profile: Profile::SkylosPhase03,
+        grep_verify: Some(false),
+        ..Options::default()
+    };
+    for (attribute, unused) in [("branch", true), ("keys", false)] {
+        std::fs::write(
+            &source,
+            format!(
+                "def branch(): return 1\nif hasattr(globals(), {attribute:?}):\n    branch()\n"
+            ),
+        )
+        .unwrap();
+        let report = scan(project.path(), &options).unwrap();
+        assert_eq!(
+            report.coverage.status, "complete",
+            "{:?}",
+            report.coverage.issues
+        );
+        assert_eq!(
+            report
+                .categories
+                .unused_functions
+                .iter()
+                .any(|item| item.name.as_deref() == Some("branch")),
+            unused,
+        );
+    }
+}
+
+#[test]
 fn dictionary_parameter_read_requires_fresh_literals_at_every_reachable_caller() {
     let project = tempfile::tempdir().unwrap();
     let source = project.path().join("app.py");

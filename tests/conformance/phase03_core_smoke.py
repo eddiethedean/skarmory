@@ -8,6 +8,8 @@ import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from phase03_registry import verify_cache_and_workers
+
 SOURCE = "test/test_skylos.py"
 PREFIX = f"script:{SOURCE}::SkylosTest."
 FIXTURES = {
@@ -56,13 +58,18 @@ def replay_core_smoke(args, cases, scan_candidate):
                 if Path(path) != project:
                     raise ValueError("The standalone test changed its source root")
                 if args.mode == "candidate":
-                    raw = scan_candidate(args.sdk_python, path, {"conf": confidence, "grep_verify": True})
+                    options = {"conf": confidence, "grep_verify": True}
+                    raw = scan_candidate(args.sdk_python, path, options)
                     report = json.loads(raw)
                     coverage = report["coverage"]
                     if set(report["selected_paths"]) != FIXTURES or coverage["selected_files"] != len(FIXTURES):
                         raise ValueError("The native scan changed the standalone file selection")
                     if report["analysis_summary"]["grep_verify"]["enabled"] is not True:
                         raise ValueError("The standalone scan did not use the pinned grep option")
+                    verify_cache_and_workers(
+                        project, options, report,
+                        lambda path, settings: json.loads(scan_candidate(args.sdk_python, path, settings)),
+                    )
                 else:
                     raw = reference(path, confidence)
                     summary = json.loads(raw)["analysis_summary"]
@@ -81,7 +88,14 @@ def replay_core_smoke(args, cases, scan_candidate):
 
         if [scan["confidence"] for scan in observed] != expected_thresholds:
             raise ValueError("The standalone script did not run its pinned confidence thresholds")
-        complete = all(scan["coverage"]["status"] == "complete" for scan in observed)
+        complete = all(
+            scan["coverage"]["status"] == "complete"
+            and (args.mode != "candidate" or (
+                scan["coverage"]["extracted_files"] == len(FIXTURES)
+                and not scan["coverage"]["issues"]
+            ))
+            for scan in observed
+        )
         passed = complete and runner.tests_failed == 0 and runner.tests_passed == len(assertions)
         prerequisites = dict.fromkeys(case["prerequisites"], "blocked")
         if passed:

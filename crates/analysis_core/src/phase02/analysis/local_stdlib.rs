@@ -167,6 +167,136 @@ fn literal_stdlib_wrapper(definition: &Definition) -> Option<(Wrapper, &Expressi
 }
 
 impl Graph<'_> {
+    pub(super) fn bounded_defaultdict(&mut self, call: CallArguments<'_>) -> bool {
+        call.keywords.is_empty()
+            && self.unshadowed_stdlib_imports("collections")
+            && self.unmodified_stdlib_members(
+                &[("collections", &["defaultdict"])],
+                (call.scope, call.before),
+            )
+            && match call.positional {
+                [] => true,
+                [factory] => match self.probe_identity(call.scope, factory, call.before) {
+                    Value::None => true,
+                    Value::Provider(ref name) if name == "builtins.list" => self
+                        .module_member_write("builtins", "list", (call.scope, call.before))
+                        .is_none(),
+                    _ => false,
+                },
+                _ => false,
+            }
+    }
+
+    pub(super) fn passive_stdlib_json_import(&mut self, call: CallArguments<'_>) -> bool {
+        self.full_phase03_sources
+            && call.keywords.is_empty()
+            && matches!(call.positional, [module] if matches!(
+                self.probe_identity(call.scope, module, call.before),
+                Value::Text(name) if name == "json"
+            ))
+            && self.unshadowed_stdlib_imports("importlib")
+            && self.unshadowed_json_imports()
+            && self.unmodified_stdlib_members(
+                &[("importlib", &["import_module"]), ("json", &[])],
+                (call.scope, call.before),
+            )
+            && self.symbols.iter().all(|symbol| {
+                let Binding::Import(import) = symbol.binding else {
+                    return true;
+                };
+                import.level != 0 || import.module != "sys"
+                    || self.scopes[symbol.scope].body.iter().all(|statement| {
+                        matches!(&statement.kind, StatementKind::Import(candidate) if std::ptr::eq(candidate, import))
+                            || !public_api::statement_mentions_name(statement, &symbol.name.text)
+                    }) && self.symbols.iter().all(|other| {
+                        let Binding::Import(other_import) = other.binding else {
+                            return true;
+                        };
+                        let file = self.scopes[symbol.scope].file;
+                        self.scopes[other.scope].file == file
+                            || self.import_module(self.scopes[other.scope].file, other_import)
+                                .is_none_or(|module| module != self.files[file].module)
+                    })
+            })
+    }
+
+    pub(super) fn fresh_json_value(
+        &mut self,
+        scope: ScopeId,
+        value: &Expression,
+        before: Location,
+        depth: usize,
+    ) -> bool {
+        if depth >= MAX_BINDING_CHAIN {
+            return false;
+        }
+        match &value.kind {
+            ExpressionKind::Name(name) => {
+                matches!(
+                    self.probe_identity(scope, value, before),
+                    Value::None
+                        | Value::Bool(_)
+                        | Value::Integer(_)
+                        | Value::Text(_)
+                        | Value::UnknownText
+                ) || self.local_json_scalar_return(scope, name, before)
+            }
+            ExpressionKind::Dictionary(items) => {
+                let (pairs, rest) = items.as_chunks::<2>();
+                rest.is_empty()
+                    && pairs.iter().all(|[key, value]| {
+                        matches!(key.kind, ExpressionKind::Text(_))
+                            && self.fresh_json_value(scope, value, before, depth + 1)
+                    })
+            }
+            ExpressionKind::Sequence { items, .. } => items
+                .iter()
+                .all(|value| self.fresh_json_value(scope, value, before, depth + 1)),
+            _ => literal_json_value(value, depth),
+        }
+    }
+
+    fn local_json_scalar_return(&mut self, scope: ScopeId, name: &str, before: Location) -> bool {
+        let LexicalBinding::Found(value) = self.lexical_binding(scope, name, before, true) else {
+            return false;
+        };
+        let Binding::Variable(
+            Some(Expression {
+                kind:
+                    ExpressionKind::Call {
+                        function,
+                        arguments,
+                        keywords,
+                    },
+                ..
+            }),
+            at,
+        ) = self.symbols[value].binding
+        else {
+            return false;
+        };
+        if self.symbols[value].scope != scope
+            || self.binding_depends_on_branch(value, before)
+            || !arguments.is_empty()
+            || !keywords.is_empty()
+        {
+            return false;
+        }
+        let Value::Callable(target) = self.probe_identity(scope, function, at) else {
+            return false;
+        };
+        !target.verified
+            && matches!(target.receiver, Receiver::Ordinary)
+            && matches!(self.symbols[target.target].binding, Binding::Definition(definition, _)
+                if definition.kind == DefinitionKind::Function && !definition.is_generator
+                    && definition.decorators.is_empty() && definition.parameters.is_empty()
+                    && matches!(body_without_docstring(definition),
+                        [Statement { kind: StatementKind::Return(Some(Expression {
+                            kind: ExpressionKind::None | ExpressionKind::Bool(_)
+                                | ExpressionKind::Scalar(Some(_)) | ExpressionKind::Text(_), ..
+                        })), .. }]))
+    }
+
     pub(super) fn unmodified_cookiejar(&self, access: (ScopeId, Location)) -> bool {
         // With no supplied policy, CookieJar initializes a DefaultCookiePolicy,
         // an RLock, and an empty dictionary. None receives objects from the caller.

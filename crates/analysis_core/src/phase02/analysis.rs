@@ -9186,6 +9186,63 @@ impl<'a> Graph<'a> {
             }
             return Some(false);
         }
+        if self.phase03
+            && scope == self.scopes[scope].file
+            && let ExpressionKind::Call {
+                function,
+                arguments,
+                keywords,
+            } = &test.kind
+            && let [namespace, member] = arguments.as_slice()
+            && keywords.is_empty()
+            && let ExpressionKind::Name(name) = &function.kind
+            && name == "hasattr"
+            && matches!(
+                self.lexical_binding(scope, name, before, true),
+                LexicalBinding::Missing
+            )
+            && matches!(
+                self.lexical_binding(scope, "__builtins__", before, true),
+                LexicalBinding::Missing
+            )
+            && !self.scopes[self.scopes[scope].file].open_wildcard
+            && self
+                .module_member_write("builtins", "hasattr", (scope, before))
+                .is_none()
+            && self
+                .module_member_write("builtins", "globals", (scope, before))
+                .is_none()
+            && let ExpressionKind::Call {
+                function: accessor,
+                arguments: args,
+                keywords: kwargs,
+            } = &namespace.kind
+            && args.is_empty()
+            && kwargs.is_empty()
+            && matches!(self.probe_identity(scope, accessor, before),
+                Value::Provider(provider) if provider == "builtins.globals")
+            && let Value::Text(member_name) = self.probe_identity(scope, member, before)
+            && !member_name.starts_with('_')
+        {
+            // globals() returns a builtin dict. Its public attributes are
+            // independent of its keys, including keys that name callables.
+            self.walk(scope, namespace, before);
+            self.walk(scope, member, before);
+            return Some(matches!(
+                member_name.as_str(),
+                "clear"
+                    | "copy"
+                    | "fromkeys"
+                    | "get"
+                    | "items"
+                    | "keys"
+                    | "pop"
+                    | "popitem"
+                    | "setdefault"
+                    | "update"
+                    | "values"
+            ));
+        }
         match &test.kind {
             ExpressionKind::Not(operand) => self
                 .walk_if_test(scope, operand, before)
@@ -9653,6 +9710,13 @@ impl<'a> Graph<'a> {
                 arguments,
                 keywords,
             } => {
+                if self.phase03
+                    && arguments.is_empty()
+                    && keywords.is_empty()
+                    && self.bounded_object_super_init(scope, function, before)
+                {
+                    return;
+                }
                 if self.phase03 && self.walk_bounded_generator_consumer(scope, expr, before) {
                     return;
                 }
@@ -10818,6 +10882,10 @@ impl<'a> Graph<'a> {
                         }, 0) => {
                             self.scopes[scope].imports.push(target);
                     }
+                    Value::Provider(name) if self.phase03 && name == "importlib.import_module"
+                        && self.passive_stdlib_json_import(CallArguments {
+                            scope, before, at: expr.at, positional: arguments, keywords,
+                        }) => {}
                     Value::Provider(name) if self.phase03 && name == "builtins.getattr"
                         && let Some(Value::Callable(target)) = self.passive_importlib_member(function, CallArguments {
                             scope, at: expr.at, before, positional: arguments, keywords,
@@ -10949,8 +11017,12 @@ impl<'a> Graph<'a> {
                     }
                     Value::Provider(name) if self.phase03 && name == "json.dumps"
                         && let [value] = arguments.as_slice() && keywords.is_empty()
-                        && literal_json_value(value, 0)
+                        && self.fresh_json_value(scope, value, before, 0)
                         && self.unmodified_json_encoder((scope, before)) => {}
+                    Value::Provider(name) if self.phase03 && name == "collections.defaultdict"
+                        && self.bounded_defaultdict(CallArguments {
+                            scope, before, at: expr.at, positional: arguments, keywords,
+                        }) => {}
                     Value::Provider(name) if name == "torch.zeros"
                         && self.tensor_startup.as_ref().is_some_and(|startup| {
                             startup.is_allocation(self.scopes[scope].file, expr.at)
@@ -16321,6 +16393,71 @@ impl<'a> Graph<'a> {
         }
     }
 
+    fn bounded_object_super_init(
+        &mut self,
+        scope: ScopeId,
+        function: &Expression,
+        before: Location,
+    ) -> bool {
+        let ExpressionKind::Member(receiver, member) = &function.kind else {
+            return false;
+        };
+        let ExpressionKind::Call {
+            function: builtin,
+            arguments,
+            keywords,
+        } = &receiver.kind
+        else {
+            return false;
+        };
+        if member != "__init__"
+            || !arguments.is_empty()
+            || !keywords.is_empty()
+            || !matches!(&builtin.kind, ExpressionKind::Name(name) if name == "super")
+            || ["super", "__class__", "__builtins__"].iter().any(|name| {
+                !matches!(
+                    self.lexical_binding(scope, name, before, true),
+                    LexicalBinding::Missing
+                )
+            })
+            || self.scopes[self.scopes[scope].file].open_wildcard
+            || self
+                .module_member_write("builtins", "super", (scope, before))
+                .is_some()
+        {
+            return false;
+        }
+        let Some(owner) = self.scopes[scope].owner else {
+            return false;
+        };
+        let Some(class) = self.scopes[self.symbols[owner].scope].owner else {
+            return false;
+        };
+        if !self.is_class(class)
+            || self.subclassed.contains(&class)
+            || !self
+                .receiver_parameter(owner)
+                .is_some_and(|parameter| self.instance_receivers.get(&parameter) == Some(&class))
+        {
+            return false;
+        }
+        let (lineage, resolved) = self.class_lineage(class);
+        resolved
+            && lineage.iter().enumerate().all(|(depth, &class_scope)| {
+                let class_id = self.scopes[class_scope].owner.expect("class has an owner");
+                matches!(self.symbols[class_id].binding, Binding::Definition(definition, _)
+                if definition.decorators.is_empty() && !definition.has_class_keywords())
+                    && self
+                        .class_member_write(class_id, "__bases__", (scope, before))
+                        .is_none()
+                    && (depth == 0
+                        || !self.scopes[class_scope].names.contains_key("__init__")
+                            && self
+                                .class_member_write(class_id, "__init__", (scope, before))
+                                .is_none())
+            })
+    }
+
     fn defer_dictionary_parameter_read(
         &mut self,
         function: &Expression,
@@ -16745,7 +16882,12 @@ impl<'a> Graph<'a> {
             let bounded_package_surface = self.phase03
                 && self.files[file].is_package
                 && (all.is_none() || edit.is_some())
-                && self.bounded_package_public_surface(file, edit.map(|edit| edit.read));
+                && self.bounded_package_public_surface(file, edit.map(|edit| edit.read), false);
+            let relative_package_surface = self.phase03
+                && self.files[file].is_package
+                && all.is_none()
+                && !bounded_package_surface
+                && self.bounded_package_public_surface(file, None, true);
             if bounded_package_surface {
                 package_surfaces.push(Export {
                     scope: file,
@@ -16783,7 +16925,15 @@ impl<'a> Graph<'a> {
                         self.read.insert(target);
                         self.edge(file, target, "public_export", "possible");
                     }
-                    if !bounded_package_surface && has_class_binding {
+                    let relative_member = relative_package_surface
+                        && latest.is_some_and(|target| match self.symbols[target].binding {
+                            Binding::Definition(..) => true,
+                            Binding::Import(import) => {
+                                import.level > 0 && import.member.as_deref() == Some(name.as_str())
+                            }
+                            _ => false,
+                        });
+                    if !bounded_package_surface && (has_class_binding || relative_member) {
                         let value = self.external_member(
                             file,
                             &name,
@@ -16795,6 +16945,9 @@ impl<'a> Graph<'a> {
                             },
                         );
                         if !matches!(value, Value::Unknown) {
+                            if relative_member {
+                                self.read.extend(latest);
+                            }
                             package_surfaces.push(Export {
                                 scope: file,
                                 at: Location { line: 1, column: 1 },
@@ -17150,7 +17303,12 @@ impl<'a> Graph<'a> {
         roots
     }
 
-    fn bounded_package_public_surface(&self, file: ScopeId, named_read: Option<Location>) -> bool {
+    fn bounded_package_public_surface(
+        &self,
+        file: ScopeId,
+        named_read: Option<Location>,
+        allow_relative_imports: bool,
+    ) -> bool {
         !self.scopes[file].body.is_empty()
             && self.scopes[file].body.iter().all(|statement| match &statement.kind {
             StatementKind::Evaluate(value) => {
@@ -17182,6 +17340,15 @@ impl<'a> Graph<'a> {
                                         if closures::inert_default(value))
                                         && !self.has_module_binding_write(file, name)
                                 })))
+            }
+            StatementKind::Import(import) if allow_relative_imports => {
+                import.level > 0
+                    && !import.module.is_empty()
+                    && import.member.is_some()
+                    && self.import_module(file, import).is_some_and(|source| {
+                        self.modules.get(source.as_str())
+                            .is_some_and(|&provider| !self.files[provider].is_package)
+                    })
             }
             _ => false,
             })
