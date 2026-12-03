@@ -19733,6 +19733,12 @@ impl<'a> Graph<'a> {
             definitions,
             evidence: retained,
             #[cfg(test)]
+            source_module_identities: self
+                .modules
+                .iter()
+                .map(|(&name, &file)| (self.files[file].path.clone(), name.to_owned()))
+                .collect(),
+            #[cfg(test)]
             read_imports: self
                 .read
                 .iter()

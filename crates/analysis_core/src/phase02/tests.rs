@@ -1457,12 +1457,8 @@ fn pinned_core_module_identities() {
         true,
         analysis::FrameworkInputs::default(),
     );
-    let modules = files
-        .iter()
-        .map(|file| (&file.path, &file.module))
-        .collect::<BTreeMap<_, _>>();
     let report = json!({
-        "modules": modules,
+        "modules": analysis.source_module_identities,
         "issues": analysis.issues,
         "definitions": analysis.definitions,
         "evidence": analysis.evidence,

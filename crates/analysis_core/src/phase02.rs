@@ -231,6 +231,8 @@ struct Analysis {
     #[cfg(test)]
     read_imports: BTreeSet<String>,
     #[cfg(test)]
+    source_module_identities: BTreeMap<String, String>,
+    #[cfg(test)]
     module_loader_contracts: Vec<(String, bool, bool)>,
     #[cfg(test)]
     direct_argument_audit: Vec<(String, bool, BTreeMap<String, String>)>,
