@@ -1049,6 +1049,90 @@ fn builtin_exception_paths_keep_reachable_handlers_and_withhold_unknown_handler_
 }
 
 #[test]
+fn simple_exception_paths_keep_fresh_locals_and_resolve_qualified_matchers() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let source = root.join("worker.py");
+    let code = concat!(
+        "import builtins as errors\n",
+        "def recover(message): return message\n",
+        "def recover_all(): return -1\n",
+        "def dormant(): return 0\n",
+        "def parse(value):\n",
+        "    try:\n",
+        "        message = 'bad input'\n",
+        "        return int(value)\n",
+        "    except (errors.ValueError, errors.TypeError):\n",
+        "        return recover(message)\n",
+        "def parse_all(value):\n",
+        "    try:\n        return int(value)\n",
+        "    except:\n        return recover_all()\n",
+        "def constant():\n",
+        "    try:\n        return 1\n",
+        "    except errors.ValueError:\n        return dormant()\n",
+        "parse(input())\nparse_all(input())\nconstant()\n",
+    );
+    let options = Options {
+        profile: Profile::SkylosPhase03,
+        grep_verify: Some(false),
+        ..Options::default()
+    };
+    let scan_json = |options: &Options| serde_json::to_value(scan(root, options).unwrap()).unwrap();
+    std::fs::write(&source, code).unwrap();
+    let baseline = scan_json(&options);
+    assert_eq!(baseline["coverage"]["status"], "complete", "{baseline}");
+    let findings = baseline["unused_functions"].as_array().unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["full_name"], "worker.dormant");
+    assert!(baseline["unused_variables"].as_array().unwrap().is_empty());
+
+    let cache = tempfile::tempdir().unwrap();
+    for workers in [1, 4] {
+        let mut replay = scan_json(&Options {
+            cache_dir: Some(cache.path().to_owned()),
+            workers,
+            ..options.clone()
+        });
+        replay.as_object_mut().unwrap().remove("cache");
+        assert_eq!(replay, baseline);
+    }
+
+    std::fs::write(
+        &source,
+        code.replace("import builtins as errors", "errors = object()"),
+    )
+    .unwrap();
+    let unresolved = scan_json(&options);
+    assert_eq!(unresolved["coverage"]["status"], "incomplete");
+    assert_eq!(unresolved["coverage"]["extracted_files"], 1);
+    assert!(
+        unresolved["coverage"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue["kind"] == "unresolved_exception_matcher" && issue["line"] == 9)
+    );
+
+    std::fs::write(
+        &source,
+        code.replace(
+            "def parse(value):\n",
+            "def parse(value):\n    message = object()\n",
+        ),
+    )
+    .unwrap();
+    let overwrite = scan_json(&options);
+    assert_eq!(overwrite["coverage"]["status"], "incomplete");
+    assert!(
+        overwrite["coverage"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue["kind"] == "unsupported_construct" && issue["line"] == 7)
+    );
+}
+
+#[test]
 fn phase03_uses_git_visibility_and_respects_explicit_sources() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
@@ -1342,6 +1426,49 @@ fn pinned_core_source_reachability() {
     };
     let report = scan(&root, &options).unwrap().to_json().unwrap();
     std::fs::write(output, report).unwrap();
+}
+
+#[test]
+#[ignore = "invoked by the pinned source reachability adapter"]
+fn pinned_core_module_identities() {
+    let root = PathBuf::from(std::env::var_os("SKARMORY_CORE_FIXTURE").unwrap());
+    let output = PathBuf::from(std::env::var_os("SKARMORY_CORE_REPORT").unwrap());
+    let modules: BTreeMap<String, String> =
+        serde_json::from_str(&std::env::var("SKARMORY_CORE_MODULES").unwrap()).unwrap();
+    let files = modules
+        .into_iter()
+        .map(|(path, module)| {
+            let source = std::fs::read_to_string(root.join(&path)).unwrap();
+            AnalyzedFile {
+                is_package: Path::new(&path).file_name() == Some(OsStr::new("__init__.py")),
+                path,
+                module,
+                fastapi_router_mode: config::FastapiRouterMode::Auto,
+                facts: skarmory_python::phase02::extract_with_project_wildcards(&source).unwrap(),
+            }
+        })
+        .collect::<Vec<_>>();
+    let analysis = analysis::analyze_with_verification(
+        &files,
+        &[],
+        None,
+        None,
+        None,
+        true,
+        analysis::FrameworkInputs::default(),
+    );
+    let modules = files
+        .iter()
+        .map(|file| (&file.path, &file.module))
+        .collect::<BTreeMap<_, _>>();
+    let report = json!({
+        "modules": modules,
+        "issues": analysis.issues,
+        "definitions": analysis.definitions,
+        "evidence": analysis.evidence,
+        "unreachable": analysis.unreachable_function_evidence,
+    });
+    std::fs::write(output, serde_json::to_vec(&report).unwrap()).unwrap();
 }
 
 #[test]

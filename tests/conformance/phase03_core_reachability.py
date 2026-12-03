@@ -12,6 +12,7 @@ from unittest.mock import patch
 SOURCE = "test/test_python_reachability.py"
 ENGINE_PROOF = "native-core-source-reachability"
 ENGINE_TEST = "phase02::tests::pinned_core_source_reachability"
+MODULE_IDENTITY_TEST = "phase02::tests::pinned_core_module_identities"
 SDK_PACKAGE_PREFIX = f"{SOURCE}::test_analyzer_preserves_real_package_names["
 SDK_PACKAGE_ROOT = f"{SOURCE}::test_actual_analyzer_uses_nonstandard_package_root["
 _MODULE_ESCAPE = "test_reflection_and_module_escape_are_uncertain_roots"
@@ -26,6 +27,10 @@ _STAR_EXPORT = "test_star_reexport_keeps_public_names_like_named_imports"
 _OPAQUE_LAZY_EXPORT = "test_dynamic_module_attribute_preserves_its_returned_function"
 _COUNTED_RECURSION = "test_counted_recursive_references_are_edges_not_roots"
 _ATTRIBUTE_CREDIT = "test_global_attribute_name_credit_does_not_override_source_identity"
+_MODULE_IDENTITY_LINES = {
+    "test_authoritative_names_resolve_nonstandard_source_layout": (680, 681, 682, 683, 684),
+    "test_explicit_empty_root_module_identity_is_valid": (658, 659, 660),
+}
 _UNSUPPORTED_BINDING = "test_unsupported_binding_scopes_never_create_new_negative"
 _BINDING_BOUNDARIES = {
     "if (leaf := provider):\\n        return leaf()": (1, "unresolved_call", 4),
@@ -63,6 +68,7 @@ _ENGINE_LINES = {
     _COUNTED_RECURSION: (174,),
     _ATTRIBUTE_CREDIT: (576, 579),
     _UNSUPPORTED_BINDING: (554, 555),
+    **_MODULE_IDENTITY_LINES,
 }
 _CALLS = {
     "from worker import beta as alias-alias()": ("from worker import beta as alias", "alias()"),
@@ -88,6 +94,11 @@ def engine_assertions(key):
         return None
     lines = _ENGINE_LINES.get(test)
     return [f"{SOURCE}:{line}" for line in lines] if lines else None
+
+
+def engine_test(key):
+    name = key.split("::", 1)[1].split("[", 1)[0]
+    return MODULE_IDENTITY_TEST if name in _MODULE_IDENTITY_LINES else ENGINE_TEST
 
 
 def _test_arguments(key):
@@ -194,6 +205,53 @@ def native_reachability(report, root):
     )
 
 
+def _module_identity_report(report, inputs, definitions, root):
+    if report["modules"] != inputs or report["issues"]:
+        raise ValueError(f"Native graph did not resolve the supplied identities: {report['issues']}")
+
+    # The pinned definition keys retain their original path-based spelling.
+    # Match native claims by declaration and verify its canonical name separately.
+    original = {
+        (Path(definition.filename).relative_to(root).as_posix(), definition.line,
+         definition.simple_name): key
+        for key, definition in definitions.items()
+    }
+    native = {}
+    for row in report["definitions"].values():
+        if row["type"] == "function":
+            relative, name, line = row["file"], row["name"], row["line"]
+            simple = name.rsplit(".", 1)[-1]
+            module = inputs[relative]
+            if name != (f"{module}.{simple}" if module else simple):
+                raise ValueError(f"Unexpected native function identity for {relative}:{line}: {name}")
+            native[relative, line, name] = original[relative, line, simple]
+    if set(native.values()) != set(definitions):
+        raise ValueError("Native module graph changed the original declaration set")
+
+    def claims(rows, kinds):
+        return {
+            native[row["file"], row["line"], row["full_name"]]
+            for row in rows
+            if row["certainty"] == "certain" and row["kind"] in kinds
+            and (row["file"], row["line"], row["full_name"]) in native
+        }
+
+    unreachable = claims(report["unreachable"], {
+        "no_static_references", "no_reachable_callers", "unrooted_package_call",
+    })
+    reachable = claims(report["evidence"], {"direct_call"})
+    if unreachable & reachable:
+        raise ValueError("Native module graph returned conflicting reachability evidence")
+    return SimpleNamespace(
+        complete=True,
+        index=SimpleNamespace(modules={
+            root / path: SimpleNamespace(names={module}) for path, module in report["modules"].items()
+        }),
+        unreachable_keys=unreachable,
+        proven_reachable_keys=reachable,
+    )
+
+
 def replay_core_engine(key, source, fixture, argv, env, trace):
     test, parameters = _test_arguments(key)
     original = source[test]
@@ -216,7 +274,7 @@ def replay_core_engine(key, source, fixture, argv, env, trace):
             raise ValueError(f"Native uncertainty did not retain the original callable: {retained}")
         observations.update(retained=retained, coverage=report["coverage"])
 
-    def scan(definitions, files, root):
+    def scan(definitions, files, root, *, module_names=None):
         nonlocal outcome
         if outcome is not None or root != fixture:
             raise ValueError("Unexpected core reachability fixture replay")
@@ -226,6 +284,12 @@ def replay_core_engine(key, source, fixture, argv, env, trace):
         }:
             raise ValueError("Pinned reachability fixture changed its source universe")
         hashes.update({relative: hashlib.sha256(path.read_bytes()).hexdigest() for relative, path in paths.items()})
+        native_env = {**env, "SKARMORY_CORE_FIXTURE": str(root), "SKARMORY_CORE_REPORT": str(output)}
+        if test in _MODULE_IDENTITY_LINES:
+            if module_names is None or set(module_names) != set(files):
+                raise ValueError("Pinned canonical identities did not cover the original fixture")
+            identities = {label: module_names[path] for label, path in paths.items()}
+            native_env["SKARMORY_CORE_MODULES"] = json.dumps(identities, sort_keys=True)
         if test in {_COUNTED_RECURSION, _ATTRIBUTE_CREDIT}:
             metadata = {
                 key: [definition.references, sorted(definition.called_by),
@@ -242,12 +306,18 @@ def replay_core_engine(key, source, fixture, argv, env, trace):
             if metadata != expected:
                 raise ValueError("Original synthetic reference metadata changed")
         outcome = subprocess.run(
-            argv, env={**env, "SKARMORY_CORE_FIXTURE": str(root), "SKARMORY_CORE_REPORT": str(output)},
-            capture_output=True, text=True, timeout=60, check=False,
+            argv, env=native_env, capture_output=True, text=True, timeout=60, check=False,
         )
         if outcome.returncode:
             raise ValueError("Native core reachability probe failed")
         report = json.loads(output.read_text(encoding="utf-8"))
+        if test in _MODULE_IDENTITY_LINES:
+            port = _module_identity_report(report, identities, definitions, root)
+            observations.update(
+                modules=report["modules"], unreachable=sorted(port.unreachable_keys),
+                proven_reachable=sorted(port.proven_reachable_keys),
+            )
+            return port
         if sorted(report["selected_paths"]) != sorted(paths):
             raise ValueError("Native core probe did not select the original fixture paths")
         port = native_reachability(report, root)
@@ -324,8 +394,9 @@ def replay_core_engine(key, source, fixture, argv, env, trace):
 
     previous = sys.gettrace()
     failure = None
+    entrypoint = "analyze_python_reachability" if test in _MODULE_IDENTITY_LINES else "_analyze"
     try:
-        with patch.dict(original.__globals__, {"_analyze": scan}):
+        with patch.dict(original.__globals__, {entrypoint: scan}):
             sys.settrace(trace)
             original(fixture, *parameters)
     except (AssertionError, OSError, ValueError) as error:

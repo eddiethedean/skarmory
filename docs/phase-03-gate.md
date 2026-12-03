@@ -682,6 +682,11 @@ before checking the projected findings. Two cache cases compare findings,
 evidence, and coverage with uncached runs and check native fact-cache hits
 and misses after source edits or repeated scans of external configuration.
 
+The native graph also replays the pinned issue #194 fixtures that supply
+canonical module names for relocated sources and an empty name for the root
+package. The receipt verifies the graph's module identities and maps liveness
+proofs back to the original declarations by path and line.
+
 ### Analyzer regression tranche
 
 The frozen workflow runs 38 reviewed cases from `test/test_analyzer.py` by

@@ -38,9 +38,9 @@ from phase03_core_discovery import (
 )
 from phase03_core_reachability import (
     ENGINE_PROOF as CORE_REACHABILITY_PROOF,
-    ENGINE_TEST as CORE_REACHABILITY_TEST,
     SOURCE as CORE_REACHABILITY_SOURCE,
     engine_assertions as core_reachability_assertions,
+    engine_test as core_reachability_test,
     replay_core_engine,
 )
 
@@ -1431,7 +1431,7 @@ def engine_case(args, key, case, env, trace=None):
         )
     elif (core_assertions := core_reachability_assertions(key)) is not None:
         source_file, assertions, prerequisites, test = (
-            CORE_REACHABILITY_SOURCE, core_assertions, [CORE_REACHABILITY_PROOF], CORE_REACHABILITY_TEST,
+            CORE_REACHABILITY_SOURCE, core_assertions, [CORE_REACHABILITY_PROOF], core_reachability_test(key),
         )
     elif key in INCLUDE_CASES:
         assertions, prerequisites = INCLUDE_CASES[key]

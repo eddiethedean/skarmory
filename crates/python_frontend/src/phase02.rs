@@ -744,7 +744,23 @@ fn optional_import_matcher(node: &StmtTry) -> Option<&Expr> {
     .then_some(matcher)
 }
 
-fn simple_exception_handler(node: &StmtTry, local: bool) -> Option<(&Expr, &[Stmt], bool)> {
+fn exception_matcher_is_path(expression: &Expr) -> bool {
+    let mut value = expression;
+    while let Expr::Attribute(attribute) = value {
+        value = &attribute.value;
+    }
+    matches!(value, Expr::Name(_))
+}
+
+struct SimpleExceptionHandler<'a> {
+    prefix: &'a [Stmt],
+    operation: &'a Stmt,
+    matcher: Option<&'a Expr>,
+    body: &'a [Stmt],
+    guaranteed_success: bool,
+}
+
+fn simple_exception_handler(node: &StmtTry, local: bool) -> Option<SimpleExceptionHandler<'_>> {
     let [ExceptHandler::ExceptHandler(handler)] = node.handlers.as_slice() else {
         return None;
     };
@@ -755,18 +771,25 @@ fn simple_exception_handler(node: &StmtTry, local: bool) -> Option<(&Expr, &[Stm
     {
         return None;
     }
-    let exception = handler.type_.as_deref()?;
-    if !matches!(exception, Expr::Name(_))
+    let exception = handler.type_.as_deref();
+    if let Some(exception) = exception
+        && !exception_matcher_is_path(exception)
         && !matches!(exception, Expr::Tuple(tuple) if !tuple.elts.is_empty()
-                    && tuple.elts.iter().all(|element| matches!(element, Expr::Name(_))))
+                    && tuple.elts.iter().all(exception_matcher_is_path))
     {
         return None;
     }
-    let value = match node.body.as_slice() {
-        [Stmt::Pass(_)] => None,
-        [Stmt::Return(statement)] => statement.value.as_deref(),
-        [Stmt::Expr(statement)] => Some(statement.value.as_ref()),
-        [Stmt::Assign(statement)]
+    let (operation, prefix) = node.body.split_last()?;
+    if !prefix.iter().all(|statement| {
+        matches!(statement, Stmt::Pass(_)) || local && literal_local_store(statement)
+    }) {
+        return None;
+    }
+    let value = match operation {
+        Stmt::Pass(_) => None,
+        Stmt::Return(statement) => statement.value.as_deref(),
+        Stmt::Expr(statement) => Some(statement.value.as_ref()),
+        Stmt::Assign(statement)
             if local && matches!(statement.targets.as_slice(), [Expr::Name(_)]) =>
         {
             Some(statement.value.as_ref())
@@ -802,7 +825,20 @@ fn simple_exception_handler(node: &StmtTry, local: bool) -> Option<(&Expr, &[Stm
                 | Expr::EllipsisLiteral(_)
         )
     });
-    Some((exception, &handler.body, guaranteed_success))
+    Some(SimpleExceptionHandler {
+        prefix,
+        operation,
+        matcher: exception,
+        body: &handler.body,
+        guaranteed_success,
+    })
+}
+
+fn literal_local_store(statement: &Stmt) -> bool {
+    matches!(statement, Stmt::Assign(assign)
+        if matches!(assign.targets.as_slice(), [Expr::Name(_)])
+            && matches!(assign.value.as_ref(), Expr::NoneLiteral(_) | Expr::BooleanLiteral(_)
+                | Expr::NumberLiteral(_) | Expr::StringLiteral(_)))
 }
 
 fn try_body_may_raise_import_error(body: &[Stmt]) -> bool {
@@ -1790,20 +1826,11 @@ impl Lowering<'_> {
     }
 
     fn finally_initializes_fresh_locals(&self, node: &StmtTry) -> bool {
-        if !node.body.iter().all(|statement| match statement {
-            Stmt::Pass(_) => true,
-            Stmt::Assign(assign) => {
-                matches!(assign.targets.as_slice(), [Expr::Name(_)])
-                    && matches!(
-                        assign.value.as_ref(),
-                        Expr::NoneLiteral(_)
-                            | Expr::BooleanLiteral(_)
-                            | Expr::NumberLiteral(_)
-                            | Expr::StringLiteral(_)
-                    )
-            }
-            _ => false,
-        }) {
+        if !node
+            .body
+            .iter()
+            .all(|statement| matches!(statement, Stmt::Pass(_)) || literal_local_store(statement))
+        {
             return false;
         }
         self.local_overwrites()
@@ -3493,36 +3520,51 @@ impl Lowering<'_> {
                 }
                 Stmt::Try(node)
                     if self.4
-                        && let Some((exception, handler, guaranteed_success)) =
+                        && let Some(handler) =
                             simple_exception_handler(
                                 node,
                                 matches!(
                                     self.1,
                                     SyntaxScope::Function | SyntaxScope::AsyncFunction
                                 ),
-                            ) =>
+                            )
+                        && handler.prefix.iter().all(|statement| {
+                            matches!(statement, Stmt::Pass(_)) || self.local_overwrites().is_some_and(
+                                |overwrites| overwrites.range(statement.start()..statement.end()).next().is_none(),
+                            )
+                        }) =>
                 {
-                    let matcher = expression(exception)?;
-                    let mut otherwise = vec![Statement {
-                        at: matcher.at,
-                        kind: StatementKind::Evaluate(Expression {
+                    // The fresh local stores happen before the operation on either path.
+                    result.extend(self.suite(handler.prefix, next, in_loop)?);
+                    let mut otherwise = Vec::new();
+                    if let Some(exception) = handler.matcher {
+                        let matcher = expression(exception)?;
+                        otherwise.push(Statement {
                             at: matcher.at,
-                            kind: ExpressionKind::ExceptionMatcher(Box::new(matcher)),
-                        }),
-                    }];
-                    otherwise.extend(self.suite(handler, next, in_loop)?);
-                    StatementKind::If {
-                        test: Expression {
-                            at: self.0.locate(node.start()),
-                            kind: if guaranteed_success {
-                                ExpressionKind::Bool(true)
-                            } else {
-                                ExpressionKind::TryOutcome
-                            },
-                        },
-                        body: self.suite(&node.body, next, in_loop)?,
-                        otherwise,
+                            kind: StatementKind::Evaluate(Expression {
+                                at: matcher.at,
+                                kind: ExpressionKind::ExceptionMatcher(Box::new(matcher)),
+                            }),
+                        });
                     }
+                    otherwise.extend(self.suite(handler.body, next, in_loop)?);
+                    let at = self.0.locate(handler.operation.start());
+                    result.push(Statement {
+                        at,
+                        kind: StatementKind::If {
+                            test: Expression {
+                                at,
+                                kind: if handler.guaranteed_success {
+                                    ExpressionKind::Bool(true)
+                                } else {
+                                    ExpressionKind::TryOutcome
+                                },
+                            },
+                            body: self.suite(std::slice::from_ref(handler.operation), next, in_loop)?,
+                            otherwise,
+                        },
+                    });
+                    continue;
                 }
                 Stmt::Match(node)
                     if self.4
