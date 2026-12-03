@@ -458,9 +458,7 @@ impl<'a> Graph<'a> {
         }
         let registry_syntax = self.scopes.iter().any(|scope| {
             scope.body.iter().any(|statement| match &statement.kind {
-                StatementKind::WriteDictionaryEntry { .. }
-                | StatementKind::AugmentRegistryAttribute { .. } => true,
-                StatementKind::While { .. } => true,
+                StatementKind::WriteDictionaryEntry { .. } => true,
                 StatementKind::Import(import) => {
                     import.level == 0
                         && (matches!(
@@ -486,12 +484,9 @@ impl<'a> Graph<'a> {
                 })) => true,
                 StatementKind::Assign {
                     value: Some(value), ..
-                } => {
-                    matches!(value.kind, ExpressionKind::AugmentedAssignment { .. })
-                        || nested_mapping(value)
-                }
+                } => uses_bounded_update(statement) || nested_mapping(value),
                 StatementKind::Return(Some(value)) => member_list_projection(value),
-                _ => false,
+                _ => uses_bounded_update(statement),
             })
         });
         let method_registration = self.files.iter().enumerate().any(|(file, _)| {
@@ -1135,6 +1130,22 @@ fn nested_mapping(expr: &Expression) -> bool {
     }
 }
 
+fn uses_bounded_update(statement: &Statement) -> bool {
+    match &statement.kind {
+        StatementKind::While { .. } | StatementKind::AugmentRegistryAttribute { .. } => true,
+        StatementKind::Assign {
+            value: Some(value), ..
+        } => {
+            matches!(value.kind, ExpressionKind::AugmentedAssignment { .. })
+        }
+        StatementKind::If {
+            body, otherwise, ..
+        } => body.iter().chain(otherwise).any(uses_bounded_update),
+        StatementKind::RegistryLoop { body, .. } => body.iter().any(uses_bounded_update),
+        _ => false,
+    }
+}
+
 fn member_list_projection(expression: &Expression) -> bool {
     let ExpressionKind::Comprehension {
         form: ComprehensionForm::List,
@@ -1764,7 +1775,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     }
                 }
                 StatementKind::Evaluate(expr) => {
-                    self.expression(frame, expr)?;
+                    self.evaluate_expression(frame, expr, true)?;
                 }
                 StatementKind::Return(value) => {
                     return Some(Flow::Return(match value {
@@ -3699,6 +3710,15 @@ impl<'graph, 'a> Proof<'graph, 'a> {
     }
 
     fn expression(&mut self, frame: usize, expr: &'a Expression) -> Option<Datum> {
+        self.evaluate_expression(frame, expr, false)
+    }
+
+    fn evaluate_expression(
+        &mut self,
+        frame: usize,
+        expr: &'a Expression,
+        discard_result: bool,
+    ) -> Option<Datum> {
         self.charge(1)?;
         let scope = self.frames[frame].scope;
         let file = self.graph.scopes[scope].file;
@@ -4095,6 +4115,20 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                     .iter()
                     .map(|(name, expr)| Some((name.as_str(), self.expression(frame, expr)?)))
                     .collect::<Option<Vec<_>>>()?;
+                if discard_result
+                    && matches!(function, Datum::Builtin(Builtin::Getattr))
+                    && matches!(
+                        arguments.as_slice(),
+                        [Datum::Object, Datum::InputText, Datum::None]
+                    )
+                    && keywords.is_empty()
+                {
+                    // Lookup on a fresh object only exposes builtin members or
+                    // the default. Keep the result opaque and let the input
+                    // proof account for EOF independently.
+                    self.selected = true;
+                    return Some(Datum::Opaque);
+                }
                 if matches!(
                     function,
                     Datum::Builtin(Builtin::Getattr | Builtin::Hasattr)

@@ -1152,14 +1152,15 @@ fn augmented_assignments_rebind_proven_values_and_abstain_on_in_place_mutation()
             "def stale(): return 3\n",
             "def dispatch():\n",
             "    count = 6\n",
-            "    count += 2\n",
-            "    count -= 1\n",
-            "    count |= 8\n",
             "    label = 'run_'\n",
-            "    label += 'calls'\n",
             "    calls = (first,)\n",
             "    alias = calls\n",
-            "    calls += (second,)\n",
+            "    if count == 6:\n",
+            "        count += 2\n",
+            "        count -= 1\n",
+            "        count |= 8\n",
+            "        label += 'calls'\n",
+            "        calls += (second,)\n",
             "    if count == 15 and label == 'run_calls' and len(alias) == 1:\n",
             "        alias[0]()\n",
             "        calls[1]()\n",
@@ -1279,7 +1280,11 @@ fn while_loops_follow_normal_exit_break_and_continue_with_a_step_budget() {
         assert_eq!(replay, baseline);
     }
 
-    std::fs::write(&source, "def tail(): return 1\nwhile True: pass\ntail()\n").unwrap();
+    std::fs::write(
+        &source,
+        "def tail(): return 1\nif True:\n    while True: pass\ntail()\n",
+    )
+    .unwrap();
     let bounded_out = report(&options);
     assert_eq!(bounded_out["coverage"]["extracted_files"], 1);
     assert_eq!(bounded_out["coverage"]["status"], "incomplete");
@@ -1288,7 +1293,7 @@ fn while_loops_follow_normal_exit_break_and_continue_with_a_step_budget() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|issue| issue["kind"] == "registry_step_budget" && issue["line"] == 2)
+            .any(|issue| issue["kind"] == "registry_step_budget" && issue["line"] == 3)
     );
     assert!(
         bounded_out["dead_code_evidence"]["symbols"]

@@ -20,6 +20,9 @@ PROTOCOL_EDGE = ("external_protocol", "possible")
 FINITE_CALL = "finite_dispatch_call"
 REGISTRY_DECLARATION = "callback_registry_declaration"
 UNRESOLVED_RECEIVER = f"{PATTERNS_SOURCE}::TestWeightedHeuristicRefs::test_heuristic_refs_in_json_output"
+UNRELATED_LOOKUP = (
+    "test/test_pr1237_liveness_proof_boundaries.py::test_unnamed_methods_remain_dead_beside_an_unrelated_lookup"
+)
 
 REFLECTION_CALLS = {
     "test_attribute_pattern_is_bounded_to_receiver_and_spelling": {("dispatch.Dispatcher.do_refund_now", "dispatch.Dispatcher.dispatch")},
@@ -284,6 +287,45 @@ def verify_dispatch(case, target, options, report, scan):
             ("app.make_handler.handler", None),
         }:
             raise ValueError("The consumed list entry must point to the actual closure")
+    elif case["id"] == UNRELATED_LOOKUP:
+        evidence = {
+            (row["qualified_name"], row["file"], row["line"], event["kind"], event["certainty"])
+            for row in report["dead_code_evidence"]["symbols"] for event in row["evidence"]
+        }
+        expected = {
+            ("app.Holder.use", "app.py", 6, "closed_registry_call", "certain"),
+            ("app.Cache.get", "app.py", 2, "closed_registry_call", "certain"),
+        }
+        if (report["coverage"]["status"] != "complete" or report["selected_paths"] != ["app.py"]
+            or not expected <= evidence or any(row[3] == "finite_reflective_member" for row in evidence)
+            or finite_calls(report)):
+            raise ValueError("Discarded builtin lookup must leave the exact source method calls intact")
+        lookup = "getattr(object(), input(), None)"
+        source_text = (target / "app.py").read_text(encoding="utf-8")
+        if not source_text.endswith(f"{lookup}\n"):
+            raise ValueError("The pinned unrelated lookup changed")
+        with TemporaryDirectory(prefix="skarmory-lookup-control-") as directory:
+            control = Path(directory)
+            source_path = control / "app.py"
+            source_path.write_text(source_text.replace(lookup, "getattr(Cache(), input(), None)"),
+                                   encoding="utf-8")
+            source_lookup = scan(control, options)
+            source_path.write_text(
+                source_text.replace(lookup, f"value = {lookup}\nif value is None:\n    Holder().use()"),
+                encoding="utf-8",
+            )
+            consumed_lookup = scan(control, options)
+        if not all(
+            replay["coverage"]["status"] == "incomplete" and any(
+                issue["kind"] == "unresolved_call" and issue["path"] == "app.py" and issue["line"] == 8
+                for issue in replay["coverage"]["issues"]
+            ) for replay in (source_lookup, consumed_lookup)
+        ) or not any(
+            row["qualified_name"] == "app.Cache.idle"
+            and {"kind": "finite_reflective_member", "certainty": "possible"} in row["evidence"]
+            for row in source_lookup["dead_code_evidence"]["symbols"]
+        ):
+            raise ValueError("A source receiver or consumed builtin result must retain lookup uncertainty")
     elif source == BLIND_REPO_SOURCE:
         certain = {
             (row["qualified_name"], event["kind"])

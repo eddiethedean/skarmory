@@ -247,8 +247,16 @@ The bounded evaluator follows `while` conditions, loop exits, and augmented
 assignments with proven immutable operands. It records incomplete coverage
 when a reached loop exhausts its budget or an assignment may mutate shared
 state. The issue #194 SDK controls check that an inherited hook tuple dispatches
-to the actual subclass, that a projection keeps method names as text, and that
-a decorator's counter update leaves its callback dormant.
+to the actual subclass, that a projection keeps method names as text, that
+a decorator's counter update leaves its callback dormant, and that discarding
+a lookup on a fresh builtin object leaves unrelated source methods dormant.
+The lookup controls preserve uncertainty if reflection reaches a source class
+or if subsequent code consumes the unknown result.
+
+The frozen `test_method_name_string_in_another_class_does_not_keep_method`
+expects `pkg.chan.Chan._cli_read` to be unused. CPython 3.11 executes it from
+`pkg.dispatch.run` with `target="x"`. The native graph records the same finite
+dispatch. The variant stays blocked pending review of the pinned assertion.
 
 The native CLI also checks computed mutations on local dictionaries. Keys can
 come from a bounded lookup in another local dictionary or from a tuple whose
