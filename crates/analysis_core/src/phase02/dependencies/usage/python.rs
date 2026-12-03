@@ -399,6 +399,18 @@ impl<'a> Python<'a> {
                     let else_bindings = self.suite(otherwise, &bindings);
                     bindings = merge_bindings(then_bindings, else_bindings);
                 }
+                Stmt::While {
+                    test,
+                    body,
+                    otherwise,
+                } => {
+                    self.expression(test, &bindings);
+                    let iterated = self.suite(body, &bindings);
+                    let exit_bindings = merge_bindings(bindings, iterated);
+                    self.expression(test, &exit_bindings);
+                    let normal_exit = self.suite(otherwise, &exit_bindings);
+                    bindings = merge_bindings(exit_bindings, normal_exit);
+                }
                 Stmt::With { items, body } => {
                     let mut inside = bindings.clone();
                     for (value, name) in items {
@@ -742,6 +754,12 @@ impl<'a> Python<'a> {
             | Expr::OrderingComparison {
                 left: value,
                 right: index,
+                ..
+            }
+            | Expr::AugmentedAssignment {
+                left: value,
+                right: index,
+                ..
             } => {
                 self.expression(value, bindings);
                 self.expression(index, bindings);
@@ -930,6 +948,9 @@ fn shadow<'a>(body: &'a [Statement], bindings: &mut Bindings<'a>) {
                 bindings.insert(&name.text, None);
             }
             Stmt::If {
+                body, otherwise, ..
+            }
+            | Stmt::While {
                 body, otherwise, ..
             } => {
                 shadow(body, bindings);

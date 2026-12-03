@@ -4,6 +4,7 @@
 //! complete selected program has been checked. It executes no Python code.
 
 use super::*;
+use skarmory_python::phase02::{AugmentedOperator, Comparison, ComprehensionForm};
 use std::rc::Rc;
 
 const STEPS: usize = 50_000;
@@ -374,6 +375,7 @@ struct Proof<'graph, 'a> {
     package_members: BTreeMap<(ScopeId, String), ScopeId>,
     builtin_overrides: BTreeMap<String, Datum>,
     functions: Vec<Function<'a>>,
+    function_locals: BTreeMap<ScopeId, BTreeSet<&'a str>>,
     nullary_functions: Vec<(usize, &'a Expression)>,
     classes: BTreeMap<Type, Class>,
     dynamic_classes: usize,
@@ -389,6 +391,7 @@ struct Proof<'graph, 'a> {
     local_namespaces: BTreeMap<usize, BTreeMap<&'a str, Slot>>,
     steps: usize,
     step_limit: usize,
+    while_budget_location: Option<(ScopeId, Location)>,
     depth: usize,
     read: BTreeSet<SymbolId>,
     edges: RegistryEdges,
@@ -455,7 +458,9 @@ impl<'a> Graph<'a> {
         }
         let registry_syntax = self.scopes.iter().any(|scope| {
             scope.body.iter().any(|statement| match &statement.kind {
-                StatementKind::WriteDictionaryEntry { .. } => true,
+                StatementKind::WriteDictionaryEntry { .. }
+                | StatementKind::AugmentRegistryAttribute { .. } => true,
+                StatementKind::While { .. } => true,
                 StatementKind::Import(import) => {
                     import.level == 0
                         && (matches!(
@@ -481,7 +486,11 @@ impl<'a> Graph<'a> {
                 })) => true,
                 StatementKind::Assign {
                     value: Some(value), ..
-                } => nested_mapping(value),
+                } => {
+                    matches!(value.kind, ExpressionKind::AugmentedAssignment { .. })
+                        || nested_mapping(value)
+                }
+                StatementKind::Return(Some(value)) => member_list_projection(value),
                 _ => false,
             })
         });
@@ -737,8 +746,13 @@ impl<'a> Graph<'a> {
                     let symbol = &self.symbols[target];
                     (symbol.scope, symbol.name.at)
                 });
+                let budget_location = proof
+                    .while_budget_location
+                    .or(nested_context)
+                    .or(type_context)
+                    .or(registration);
                 self.read_only_registries = false;
-                if let Some((scope, at)) = nested_context.or(type_context).or(registration) {
+                if let Some((scope, at)) = budget_location {
                     self.issue(
                         self.scopes[scope].file,
                         at,
@@ -1121,6 +1135,26 @@ fn nested_mapping(expr: &Expression) -> bool {
     }
 }
 
+fn member_list_projection(expression: &Expression) -> bool {
+    let ExpressionKind::Comprehension {
+        form: ComprehensionForm::List,
+        iterators,
+        elements,
+    } = &expression.kind
+    else {
+        return false;
+    };
+    let ([iterator], [element]) = (iterators.as_slice(), elements.as_slice()) else {
+        return false;
+    };
+    iterator.unpacked_targets.is_empty()
+        && iterator.filters.is_empty()
+        && matches!(iterator.iterable.kind, ExpressionKind::Member(..))
+        && matches!(&element.kind, ExpressionKind::Member(receiver, _)
+            if matches!(receiver.kind, ExpressionKind::IterationVariable(at)
+                if position(at) == position(iterator.target)))
+}
+
 fn is_type_lookup(statement: &Statement) -> bool {
     match &statement.kind {
         StatementKind::RegistryLoop { sequence, .. } => {
@@ -1158,6 +1192,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             package_members: BTreeMap::new(),
             builtin_overrides: BTreeMap::new(),
             functions: Vec::new(),
+            function_locals: BTreeMap::new(),
             nullary_functions: Vec::new(),
             classes: BTreeMap::new(),
             dynamic_classes: 0,
@@ -1173,6 +1208,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             local_namespaces: BTreeMap::new(),
             steps: 0,
             step_limit,
+            while_budget_location: None,
             depth: 0,
             read: BTreeSet::new(),
             edges: BTreeSet::new(),
@@ -1700,6 +1736,21 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                 }
                 StatementKind::RegistryBreak => return Some(Flow::Break),
                 StatementKind::RegistryContinue => return Some(Flow::Continue),
+                StatementKind::While {
+                    test,
+                    body,
+                    otherwise,
+                } => {
+                    let flow = self.while_loop(frame, test, body, otherwise);
+                    if flow.is_none() && self.steps > self.step_limit {
+                        self.while_budget_location
+                            .get_or_insert((self.frames[frame].scope, statement.at));
+                    }
+                    let flow = flow?;
+                    if !matches!(flow, Flow::Next) {
+                        return Some(flow);
+                    }
+                }
                 StatementKind::If {
                     test,
                     body,
@@ -1733,6 +1784,34 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             }
         }
         Some(Flow::Next)
+    }
+
+    fn while_loop(
+        &mut self,
+        frame: usize,
+        test: &'a Expression,
+        body: &'a [Statement],
+        otherwise: &'a [Statement],
+    ) -> Option<Flow> {
+        loop {
+            // Evaluating the test spends a step even for an empty body.
+            let condition = self.expression(frame, test)?;
+            if !self.truth(&condition)? {
+                self.selected = true;
+                return self.suite(frame, otherwise);
+            }
+            match self.suite(frame, body)? {
+                Flow::Next | Flow::Continue => {}
+                Flow::Break => {
+                    self.selected = true;
+                    return Some(Flow::Next);
+                }
+                result @ Flow::Return(_) => {
+                    self.selected = true;
+                    return Some(result);
+                }
+            }
+        }
     }
 
     fn binding(&self, scope: ScopeId, name: &Name) -> Option<SymbolId> {
@@ -1810,7 +1889,14 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             let frame = &self.frames[index];
             let scope = &self.graph.scopes[frame.scope];
             let local = scope.names.contains_key(name);
-            if frame.slots.contains_key(name) || local && self.graph.in_function(frame.scope) {
+            if frame.slots.contains_key(name)
+                || self.graph.in_function(frame.scope)
+                    && (local
+                        || self
+                            .function_locals
+                            .get(&frame.scope)
+                            .is_some_and(|names| names.contains(name)))
+            {
                 return self.read_slot(index, name, false);
             }
             current = if local && scope.owner.is_some_and(|owner| self.graph.is_class(owner)) {
@@ -2007,7 +2093,9 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                                     | Datum::None
                                     | Datum::Function(_, None)
                                     | Datum::StaticFunction(_)
-                            ) {
+                            ) || matches!(&value, Datum::Tuple(items) if items.iter().all(|item|
+                                matches!(item, Datum::None | Datum::Int(_) | Datum::Bool(_) | Datum::Text(_))))
+                            {
                                 value
                             } else {
                                 return None;
@@ -2214,6 +2302,9 @@ impl<'graph, 'a> Proof<'graph, 'a> {
         {
             self.record_abi_contract(self.frames[defaults_frame].scope, target);
         }
+        self.function_locals
+            .entry(body)
+            .or_insert_with(|| namespace_bound_and_free_names(definition, false).0);
         let id = self.functions.len();
         self.functions.push(Function {
             target,
@@ -2606,6 +2697,9 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             }
             Datum::Builtin(Builtin::Len) => match args.as_slice() {
                 [Datum::Text(text)] => Some(Datum::Int(text.chars().count().try_into().ok()?)),
+                [Datum::Tuple(items) | Datum::List(items)] => {
+                    Some(Datum::Int(items.len().try_into().ok()?))
+                }
                 _ => None,
             },
             Datum::Builtin(Builtin::ImportModule) => match args.as_slice() {
@@ -2678,7 +2772,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                 self.functions[function].target,
                 kind,
             ));
-        } else if matches!(value, Some(Datum::Table(_)))
+        } else if matches!(value, Some(Datum::Table(_) | Datum::Tuple(_)))
             && let Datum::Instance(id) = receiver
             && let Some(name) = name
             && !self.instances[*id].fields.contains_key(name)
@@ -2953,7 +3047,7 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             };
             let definition = self.classes.get(&class)?;
             if let Some(member) = definition.members.get(name) {
-                if !matches!(member, Datum::Table(_)) {
+                if !matches!(member, Datum::Table(_) | Datum::Tuple(_)) {
                     return None;
                 }
                 let Binding::Definition(_, body) = self.graph.symbols[symbol].binding else {
@@ -3301,6 +3395,11 @@ impl<'graph, 'a> Proof<'graph, 'a> {
             if self.instances[id].fields.contains_key(name) {
                 return Some(Some(member));
             }
+            if matches!(member, Datum::Tuple(_))
+                && let Some(target) = self.class_data_member(class, name)
+            {
+                self.read.insert(target);
+            }
             self.read_descriptor(frame, member, Some(id), class)
                 .map(Some)
         } else {
@@ -3616,13 +3715,17 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                 iterators,
                 elements,
             } => {
-                use skarmory_python::phase02::ComprehensionForm;
                 let mut output = Vec::new();
                 match (form, elements.as_slice()) {
                     (ComprehensionForm::Dictionary, [_, _]) | (ComprehensionForm::List, [_]) => {}
                     _ => return None,
                 }
                 self.collect_comprehension(frame, iterators, elements, &mut output)?;
+                if member_list_projection(expr)
+                    && output.iter().all(|item| matches!(item, Datum::Text(_)))
+                {
+                    self.selected = true;
+                }
                 match form {
                     ComprehensionForm::Dictionary => {
                         let Datum::Table(table) = self.alloc_table(Table::default())? else {
@@ -4082,6 +4185,16 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                 let arm = if self.truth(&test)? { body } else { otherwise };
                 self.expression(frame, arm)
             }
+            ExpressionKind::Boolean { and, values } => {
+                let (last, prefix) = values.split_last()?;
+                for value in prefix {
+                    let value = self.expression(frame, value)?;
+                    if self.truth(&value)? != *and {
+                        return Some(value);
+                    }
+                }
+                self.expression(frame, last)
+            }
             ExpressionKind::Compare {
                 left,
                 right,
@@ -4119,6 +4232,28 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                 };
                 Some(Datum::Bool(same == *equal))
             }
+            ExpressionKind::OrderingComparison {
+                operator,
+                left,
+                right,
+            } => {
+                let order = match (
+                    self.expression(frame, left)?,
+                    self.expression(frame, right)?,
+                ) {
+                    (Datum::Int(left), Datum::Int(right)) => left.cmp(&right),
+                    (Datum::Text(left), Datum::Text(right)) => left.cmp(&right),
+                    _ => return None,
+                };
+                let result = match operator {
+                    Comparison::Less => order.is_lt(),
+                    Comparison::LessOrEqual => order.is_le(),
+                    Comparison::Greater => order.is_gt(),
+                    Comparison::GreaterOrEqual => order.is_ge(),
+                    _ => return None,
+                };
+                Some(Datum::Bool(result))
+            }
             ExpressionKind::RegistryProduct(operands) => {
                 let [lhs, rhs] = operands.as_slice() else {
                     return None;
@@ -4148,15 +4283,40 @@ impl<'graph, 'a> Proof<'graph, 'a> {
                 let [lhs, rhs] = operands.as_slice() else {
                     return None;
                 };
-                match (self.expression(frame, lhs)?, self.expression(frame, rhs)?) {
-                    (Datum::Int(lhs), Datum::Int(rhs)) => lhs.checked_add(rhs).map(Datum::Int),
-                    (
-                        Datum::Text(lhs) | Datum::RegistryText(lhs),
-                        Datum::Text(rhs) | Datum::RegistryText(rhs),
-                    ) => (lhs.len() + rhs.len() <= SCALAR_BYTES)
-                        .then(|| Datum::Text(format!("{lhs}{rhs}").into())),
+                add_values(self.expression(frame, lhs)?, self.expression(frame, rhs)?)
+            }
+            ExpressionKind::AugmentedAssignment {
+                operator,
+                left,
+                right,
+            } => {
+                // Read the prior binding before evaluating the operand. Only
+                // values with a known immutable result may rebind the name.
+                let left = self.expression(frame, left)?;
+                let right = self.expression(frame, right)?;
+                let value = match (operator, left, right) {
+                    (AugmentedOperator::Add, Datum::Tuple(left), Datum::Tuple(right))
+                        if left.len() + right.len() <= ITEMS =>
+                    {
+                        self.charge(left.len() + right.len())?;
+                        Some(Datum::Tuple(
+                            left.iter().chain(right.iter()).cloned().collect(),
+                        ))
+                    }
+                    (AugmentedOperator::Add, left, right) => add_values(left, right),
+                    (AugmentedOperator::Subtract, Datum::Int(left), Datum::Int(right)) => {
+                        left.checked_sub(right).map(Datum::Int)
+                    }
+                    (AugmentedOperator::BitwiseOr, Datum::Int(left), Datum::Int(right)) => {
+                        Some(Datum::Int(left | right))
+                    }
+                    (AugmentedOperator::BitwiseOr, Datum::Bool(left), Datum::Bool(right)) => {
+                        Some(Datum::Bool(left | right))
+                    }
                     _ => None,
-                }
+                }?;
+                self.selected = true;
+                Some(value)
             }
             ExpressionKind::PercentFormat(operands) => {
                 let [template, value] = operands.as_slice() else {
@@ -4553,6 +4713,18 @@ fn displayable(value: &Datum) -> bool {
             | Datum::Bytes
             | Datum::NullaryFunction(_)
     )
+}
+
+fn add_values(left: Datum, right: Datum) -> Option<Datum> {
+    match (left, right) {
+        (Datum::Int(left), Datum::Int(right)) => left.checked_add(right).map(Datum::Int),
+        (
+            Datum::Text(left) | Datum::RegistryText(left),
+            Datum::Text(right) | Datum::RegistryText(right),
+        ) => (left.len() + right.len() <= SCALAR_BYTES)
+            .then(|| Datum::Text(format!("{left}{right}").into())),
+        _ => None,
+    }
 }
 
 fn builtin(name: &str) -> Option<Datum> {

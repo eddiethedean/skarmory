@@ -1428,9 +1428,9 @@ fn scan_selected(
         FactCache::for_project(
             directory,
             if project_wildcards {
-                "phase03-module-v91/ruff-0.0.12/py313/utf8-universal"
+                "phase03-module-v92/ruff-0.0.12/py313/utf8-universal"
             } else {
-                "phase02-module-v39/ruff-0.0.12/py311/utf8-universal"
+                "phase02-module-v40/ruff-0.0.12/py311/utf8-universal"
             },
             path,
             &roots,

@@ -827,7 +827,8 @@ impl<'a> Graph<'a> {
                 ..
             }
             | ExpressionKind::Compare { left, right, .. }
-            | ExpressionKind::OrderingComparison { left, right } => {
+            | ExpressionKind::OrderingComparison { left, right, .. }
+            | ExpressionKind::AugmentedAssignment { left, right, .. } => {
                 visit(self, left);
                 visit(self, right);
             }

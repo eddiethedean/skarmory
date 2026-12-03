@@ -1133,6 +1133,195 @@ fn simple_exception_paths_keep_fresh_locals_and_resolve_qualified_matchers() {
 }
 
 #[test]
+fn augmented_assignments_rebind_proven_values_and_abstain_on_in_place_mutation() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let source = root.join("app.py");
+    let options = Options {
+        profile: Profile::SkylosPhase03,
+        confidence: Some(0),
+        grep_verify: Some(false),
+        ..Options::default()
+    };
+    let report = |options: &Options| serde_json::to_value(scan(root, options).unwrap()).unwrap();
+    std::fs::write(
+        &source,
+        concat!(
+            "def first(): return 1\n",
+            "def second(): return 2\n",
+            "def stale(): return 3\n",
+            "def dispatch():\n",
+            "    count = 6\n",
+            "    count += 2\n",
+            "    count -= 1\n",
+            "    count |= 8\n",
+            "    label = 'run_'\n",
+            "    label += 'calls'\n",
+            "    calls = (first,)\n",
+            "    alias = calls\n",
+            "    calls += (second,)\n",
+            "    if count == 15 and label == 'run_calls' and len(alias) == 1:\n",
+            "        alias[0]()\n",
+            "        calls[1]()\n",
+            "    else:\n",
+            "        stale()\n",
+            "dispatch()\n",
+        ),
+    )
+    .unwrap();
+
+    let baseline = report(&options);
+    assert_eq!(baseline["coverage"]["status"], "complete", "{baseline}");
+    let functions = baseline["unused_functions"].as_array().unwrap();
+    assert_eq!(functions.len(), 1);
+    assert_eq!(functions[0]["full_name"], "app.stale");
+    let cache = tempfile::tempdir().unwrap();
+    for workers in [1, 4] {
+        let mut replay = report(&Options {
+            cache_dir: Some(cache.path().to_owned()),
+            workers,
+            ..options.clone()
+        });
+        replay.as_object_mut().unwrap().remove("cache");
+        assert_eq!(replay, baseline);
+    }
+
+    std::fs::write(
+        &source,
+        concat!(
+            "def first(): return 1\n",
+            "def second(): return 2\n",
+            "calls = [first]\n",
+            "alias = calls\n",
+            "calls += [second]\n",
+            "alias[1]()\n",
+        ),
+    )
+    .unwrap();
+    let incomplete = report(&options);
+    assert_eq!(incomplete["coverage"]["status"], "incomplete");
+    assert_eq!(incomplete["coverage"]["extracted_files"], 1);
+    assert!(
+        incomplete["coverage"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue["kind"] == "unresolved_augmented_assignment" && issue["line"] == 5)
+    );
+    assert!(
+        incomplete["unused_functions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn while_loops_follow_normal_exit_break_and_continue_with_a_step_budget() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let source = root.join("app.py");
+    let options = Options {
+        profile: Profile::SkylosPhase03,
+        confidence: Some(0),
+        grep_verify: Some(false),
+        ..Options::default()
+    };
+    let report = |options: &Options| serde_json::to_value(scan(root, options).unwrap()).unwrap();
+    std::fs::write(
+        &source,
+        concat!(
+            "def after_continue(): return 1\n",
+            "def exhausted(): return 2\n",
+            "def skipped_else(): return 3\n",
+            "def skipped_body(): return 4\n",
+            "def run():\n",
+            "    count = 0\n",
+            "    while count < 2:\n",
+            "        count += 1\n",
+            "        if count == 1:\n",
+            "            continue\n",
+            "        after_continue()\n",
+            "    else:\n",
+            "        exhausted()\n",
+            "    while True:\n",
+            "        break\n",
+            "    else:\n",
+            "        skipped_else()\n",
+            "    while False:\n",
+            "        skipped_body()\n",
+            "run()\n",
+        ),
+    )
+    .unwrap();
+
+    let baseline = report(&options);
+    assert_eq!(baseline["coverage"]["status"], "complete", "{baseline}");
+    let functions = baseline["unused_functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["full_name"].as_str().unwrap())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        functions,
+        BTreeSet::from(["app.skipped_body", "app.skipped_else"])
+    );
+
+    let cache = tempfile::tempdir().unwrap();
+    for workers in [1, 4] {
+        let mut replay = report(&Options {
+            cache_dir: Some(cache.path().to_owned()),
+            workers,
+            ..options.clone()
+        });
+        replay.as_object_mut().unwrap().remove("cache");
+        assert_eq!(replay, baseline);
+    }
+
+    std::fs::write(&source, "def tail(): return 1\nwhile True: pass\ntail()\n").unwrap();
+    let bounded_out = report(&options);
+    assert_eq!(bounded_out["coverage"]["extracted_files"], 1);
+    assert_eq!(bounded_out["coverage"]["status"], "incomplete");
+    assert!(
+        bounded_out["coverage"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue["kind"] == "registry_step_budget" && issue["line"] == 2)
+    );
+    assert!(
+        bounded_out["dead_code_evidence"]["symbols"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    std::fs::write(
+        &source,
+        concat!(
+            "def shadowed(): return 1\n",
+            "def run():\n",
+            "    while False: pass\n",
+            "    if False:\n",
+            "        (shadowed := 0)\n",
+            "    shadowed()\n",
+            "run()\n",
+        ),
+    )
+    .unwrap();
+    let dormant_store = report(&options);
+    assert_eq!(dormant_store["coverage"]["status"], "incomplete");
+    assert!(
+        dormant_store["dead_code_evidence"]["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["qualified_name"] != "app.shadowed")
+    );
+}
+
+#[test]
 fn phase03_uses_git_visibility_and_respects_explicit_sources() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();

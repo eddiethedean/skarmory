@@ -13,6 +13,7 @@ DYNAMIC_SOURCE = "test/test_dead_code_dynamic_dispatch.py"
 PATTERNS_SOURCE = "test/test_dynamic_patterns.py"
 REGISTRATION_SOURCE = "test/test_dead_code_registration_precision.py"
 RECEIVER_SOURCE = "test/test_dead_code_unnamed_members.py"
+BLIND_REPO_SOURCE = "test/test_blind_repo_dead_code_precision.py"
 DISPATCH_PROOF = "native-bounded-dispatch-and-cache"
 FINITE_FIXTURES = "Generated source or original tracked benchmarks/dead_code/fixtures/finite_globals_dispatch and finite_method_registry, including original mutations, switches, and completeness check."
 PROTOCOL_EDGE = ("external_protocol", "possible")
@@ -283,6 +284,41 @@ def verify_dispatch(case, target, options, report, scan):
             ("app.make_handler.handler", None),
         }:
             raise ValueError("The consumed list entry must point to the actual closure")
+    elif source == BLIND_REPO_SOURCE:
+        certain = {
+            (row["qualified_name"], event["kind"])
+            for row in report["dead_code_evidence"]["symbols"]
+            for event in row["evidence"] if event["certainty"] == "certain"
+        }
+        calls = finite_calls(report)
+        if function == "test_base_class_hook_tuple_keeps_subclass_hook_only":
+            hook = "pkg.hooks.Impl._on_start"
+            if calls != {(hook, "pkg.hooks.Base.fire")} or (hook, FINITE_CALL) not in certain:
+                raise ValueError("The inherited hook tuple must dispatch to the actual subclass receiver")
+        elif function == "test_method_name_strings_without_runtime_lookup_stay_text":
+            source_calls = {"pkg.dispatch.run", "pkg.chan.Chan.actions", "pkg.base.Action.__init__"}
+            if calls or not all((name, "closed_registry_call") in certain for name in source_calls):
+                raise ValueError("The text projection must read its own source values without dispatching")
+        elif function == "test_method_names_built_in_a_method_and_dispatched_by_getattr_are_used":
+            methods = {"pkg.chan.Chan._cli_read", "pkg.chan.Chan._api_read"}
+            if calls != {(name, "pkg.dispatch.run") for name in methods} or not all(
+                (name, FINITE_CALL) in certain for name in methods
+            ):
+                raise ValueError("The reflective control must dispatch to both exact receiver methods")
+        elif function == "test_decorator_factory_that_does_not_store_its_argument_registers_nothing":
+            factory = "pkg.table.Table.accepts"
+            callback = "pkg.app._upper"
+            active_callback = {"closed_registry_call", REGISTRY_DECLARATION, "registry_publication", FINITE_CALL}
+            if (calls or not {(factory, "closed_registry_call"),
+                              (f"{factory}.remember", "closed_registry_call")} <= certain
+                or any(
+                    row["qualified_name"] == callback and event["kind"] in active_callback
+                    for row in report["dead_code_evidence"]["symbols"] for event in row["evidence"]
+                )
+            ):
+                raise ValueError("The decorator must execute its factory without publishing or calling the callback")
+        else:
+            raise ValueError("Unknown receiver or decorator control")
     else:
         calls = finite_calls(report)
         if source == REFLECTION_SOURCE:

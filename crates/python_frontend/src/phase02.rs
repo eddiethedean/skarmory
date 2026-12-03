@@ -329,6 +329,11 @@ pub enum StatementKind {
         sequence: Expression,
         body: Vec<Statement>,
     },
+    While {
+        test: Expression,
+        body: Vec<Statement>,
+        otherwise: Vec<Statement>,
+    },
     RegistryBreak,
     RegistryContinue,
     AugmentRegistryAttribute {
@@ -972,6 +977,24 @@ impl Comparison {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub enum AugmentedOperator {
+    Add,
+    Subtract,
+    BitwiseOr,
+}
+
+impl AugmentedOperator {
+    fn from_ast(operator: Operator) -> Option<Self> {
+        Some(match operator {
+            Operator::Add => Self::Add,
+            Operator::Sub => Self::Subtract,
+            Operator::BitOr => Self::BitwiseOr,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ExpressionKind {
     Name(String),
@@ -1069,6 +1092,7 @@ pub enum ExpressionKind {
         identity: bool,
     },
     OrderingComparison {
+        operator: Comparison,
         left: Box<Expression>,
         right: Box<Expression>,
     },
@@ -1083,6 +1107,11 @@ pub enum ExpressionKind {
     Not(Box<Expression>),
     Await(Box<Expression>),
     Addition(Vec<Expression>),
+    AugmentedAssignment {
+        operator: AugmentedOperator,
+        left: Box<Expression>,
+        right: Box<Expression>,
+    },
     Divide(Vec<Expression>),
     RegistryProduct(Vec<Expression>),
     BitwiseUnion(Vec<Expression>),
@@ -3143,6 +3172,24 @@ impl Lowering<'_> {
                         addend,
                     }
                 }
+                Stmt::AugAssign(node)
+                    if self.4
+                        && matches!(node.target.as_ref(), Expr::Name(_))
+                        && let Some(operator) = AugmentedOperator::from_ast(node.op) =>
+                {
+                    StatementKind::Assign {
+                        names: vec![self.target(&node.target)?],
+                        value: Some(Expression {
+                            at: self.0.locate(node.start()),
+                            kind: ExpressionKind::AugmentedAssignment {
+                                operator,
+                                left: Box::new(expression(&node.target)?),
+                                right: Box::new(expression(&node.value)?),
+                            },
+                        }),
+                        annotation: None,
+                    }
+                }
                 Stmt::Delete(node) if node.targets.len() == 1 => match &node.targets[0] {
                     Expr::Name(name) => {
                         StatementKind::DeleteName(self.binding_name(name.id.as_str(), name)?)
@@ -3346,6 +3393,11 @@ impl Lowering<'_> {
                             .unsupported(node, "statement is outside the compatibility subset"));
                     }
                 }
+                Stmt::While(node) if self.4 => StatementKind::While {
+                    test: expression(&node.test)?,
+                    body: self.suite(&node.body, next, true)?,
+                    otherwise: self.suite(&node.orelse, next, in_loop)?,
+                },
                 Stmt::Break(node) if self.4 => {
                     if !in_loop {
                         return Err(self.0.error("parse_error", node, "break outside a loop"));
@@ -4186,6 +4238,7 @@ impl Lowering<'_> {
                     && matches!(node.ops[0], CmpOp::Lt | CmpOp::LtE | CmpOp::Gt | CmpOp::GtE) =>
             {
                 ExpressionKind::OrderingComparison {
+                    operator: Comparison::from_ast(node.ops[0]).expect("ordering comparison"),
                     left: Box::new(lower(&node.left)?),
                     right: Box::new(lower(&node.comparators[0])?),
                 }

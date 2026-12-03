@@ -95,6 +95,7 @@ fn lazy_table_read_only_expression(expression: &Expression, table: &str) -> bool
         | ExpressionKind::OrderingComparison {
             left: element,
             right: container,
+            ..
         } => {
             lazy_table_read_only_expression(element, table)
                 && lazy_table_read_only_expression(container, table)
@@ -135,6 +136,7 @@ fn lazy_table_read_only_expression(expression: &Expression, table: &str) -> bool
         | ExpressionKind::IdentityDefaultLambda(value)
         | ExpressionKind::DeferredLambda(value) => lazy_table_read_only_expression(value, table),
         ExpressionKind::SetLiteral(_)
+        | ExpressionKind::AugmentedAssignment { .. }
         | ExpressionKind::ExpandedDictionary(_)
         | ExpressionKind::ComparisonChain { .. }
         | ExpressionKind::SliceRead { .. }

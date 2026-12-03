@@ -2669,7 +2669,8 @@ pub(super) fn expression_mentions_name(expression: &Expression, wanted: &str) ->
             expression_mentions_name(element, wanted) || expression_mentions_name(container, wanted)
         }
         ExpressionKind::Compare { left, right, .. }
-        | ExpressionKind::OrderingComparison { left, right } => {
+        | ExpressionKind::AugmentedAssignment { left, right, .. }
+        | ExpressionKind::OrderingComparison { left, right, .. } => {
             expression_mentions_name(left, wanted) || expression_mentions_name(right, wanted)
         }
         ExpressionKind::ComparisonChain { first, rest } => {
@@ -2922,6 +2923,11 @@ pub(super) fn statement_mentions_name(statement: &Statement, wanted: &str) -> bo
             keywords,
         } => mentions(super_name) || mentions(positional) || mentions(keywords),
         StatementKind::If {
+            test,
+            body,
+            otherwise,
+        }
+        | StatementKind::While {
             test,
             body,
             otherwise,

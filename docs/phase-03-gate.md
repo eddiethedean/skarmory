@@ -243,6 +243,13 @@ alias uses the current table, and that importing a package alone leaves its
 submodules unattached. The installed SDK ports compare uncached results with
 cold single-worker and warm multi-worker scans.
 
+The bounded evaluator follows `while` conditions, loop exits, and augmented
+assignments with proven immutable operands. It records incomplete coverage
+when a reached loop exhausts its budget or an assignment may mutate shared
+state. The issue #194 SDK controls check that an inherited hook tuple dispatches
+to the actual subclass, that a projection keeps method names as text, and that
+a decorator's counter update leaves its callback dormant.
+
 The native CLI also checks computed mutations on local dictionaries. Keys can
 come from a bounded lookup in another local dictionary or from a tuple whose
 elements keep the values they had at construction. Unresolved keys and shared

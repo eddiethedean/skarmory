@@ -637,6 +637,7 @@ fn expression_may_raise_import_error(expression: &Expression) -> bool {
         | ExpressionKind::SliceRead { .. }
         | ExpressionKind::ExpandedDictionary(_)
         | ExpressionKind::ComparisonChain { .. }
+        | ExpressionKind::AugmentedAssignment { .. }
         | ExpressionKind::StringConversion { .. }
         | ExpressionKind::StaticStringFormat { .. }
         | ExpressionKind::ForwardingCall { .. } => true,
@@ -661,7 +662,7 @@ fn expression_may_raise_import_error(expression: &Expression) -> bool {
             values.iter().any(expression_may_raise_import_error)
         }
         ExpressionKind::Compare { left, right, .. }
-        | ExpressionKind::OrderingComparison { left, right }
+        | ExpressionKind::OrderingComparison { left, right, .. }
         | ExpressionKind::Subscript {
             value: left,
             index: right,
@@ -716,7 +717,8 @@ fn import_error_flow(body: &[Statement], body_may_raise: bool) -> ImportErrorFlo
             | StatementKind::GuardedProjectImport { .. }
             | StatementKind::TryImportError { .. }
             | StatementKind::GuardedLazyUnpack { .. }
-            | StatementKind::With { .. } => true,
+            | StatementKind::With { .. }
+            | StatementKind::While { .. } => true,
             StatementKind::Define(definition) => {
                 definition
                     .decorators
@@ -2055,6 +2057,22 @@ impl<'a> Graph<'a> {
                     }
                     self.index(scope, body);
                 }
+                StatementKind::While {
+                    test,
+                    body,
+                    otherwise,
+                } => {
+                    self.index_named_expression_bindings(scope, test);
+                    // The body and the normal-exit suite can both run, and
+                    // either can be skipped by the loop's control flow.
+                    for conditional_body in [body, otherwise] {
+                        let group = self.next_conditional_group;
+                        self.next_conditional_group += 1;
+                        let first_symbol = self.symbols.len();
+                        self.index(scope, conditional_body);
+                        self.mark_conditional(scope, first_symbol, conditional_body, group, true);
+                    }
+                }
                 StatementKind::CallbackRegistryLoop { target, .. } => {
                     self.bind(scope, target, Binding::Variable(None, statement.at));
                 }
@@ -2386,6 +2404,12 @@ impl<'a> Graph<'a> {
             | ExpressionKind::OrderingComparison {
                 left: value,
                 right: index,
+                ..
+            }
+            | ExpressionKind::AugmentedAssignment {
+                left: value,
+                right: index,
+                ..
             } => {
                 recurse(self, value);
                 recurse(self, index);
@@ -7049,6 +7073,7 @@ impl<'a> Graph<'a> {
                     | ExpressionKind::Comprehension { .. }
                     | ExpressionKind::OrderingComparison { .. }
                     | ExpressionKind::Addition(_)
+                    | ExpressionKind::AugmentedAssignment { .. }
                     | ExpressionKind::Divide(_)
                     | ExpressionKind::RegistryProduct(_)
                     | ExpressionKind::BitwiseUnion(_)
@@ -8668,7 +8693,7 @@ impl<'a> Graph<'a> {
                 }
                 result
             }
-            ExpressionKind::OrderingComparison { left, right } => {
+            ExpressionKind::OrderingComparison { left, right, .. } => {
                 let left = recurse(self, left);
                 let right = recurse(self, right);
                 if self.ordering_may_call_method(&left, &right) {
@@ -8691,6 +8716,7 @@ impl<'a> Graph<'a> {
             | ExpressionKind::RepeatedKeywordCall { .. }
             | ExpressionKind::ForwardingCall { .. }
             | ExpressionKind::TryOutcome
+            | ExpressionKind::AugmentedAssignment { .. }
             | ExpressionKind::OpaquePublicExportUpdate(_)
             | ExpressionKind::ExceptionMatcher(_) => Value::Unknown,
         }
@@ -11994,7 +12020,7 @@ impl<'a> Graph<'a> {
                     }
                 }
             }
-            ExpressionKind::OrderingComparison { left, right } => {
+            ExpressionKind::OrderingComparison { left, right, .. } => {
                 self.walk(scope, left, before);
                 self.walk(scope, right, before);
                 let left = self.identity(scope, left, before, 0);
@@ -12054,6 +12080,16 @@ impl<'a> Graph<'a> {
                 for item in values {
                     self.walk(scope, item, before);
                 }
+            }
+            ExpressionKind::AugmentedAssignment { left, right, .. } => {
+                self.walk(scope, left, before);
+                self.walk(scope, right, before);
+                self.scope_issue(
+                    scope,
+                    expr.at,
+                    "unresolved_augmented_assignment",
+                    "augmented assignment requires bounded operands and operation effects",
+                );
             }
             ExpressionKind::ExpandedSequence(items) => {
                 for item in items {
@@ -13953,7 +13989,9 @@ impl<'a> Graph<'a> {
                                 && self.unobserved_generator_field(scope, statement, value))
                         {
                             self.walk(scope, value, at);
-                            if self.future_result_raises(scope, value, at) {
+                            if matches!(value.kind, ExpressionKind::AugmentedAssignment { .. })
+                                || self.future_result_raises(scope, value, at)
+                            {
                                 return true;
                             }
                         }
@@ -14443,6 +14481,17 @@ impl<'a> Graph<'a> {
                     "unsupported_construct",
                     "registry iteration requires a closed receiver and sequence",
                 ),
+                StatementKind::While { test, .. } => {
+                    self.walk(scope, test, at);
+                    self.scope_issue(
+                        scope,
+                        at,
+                        "unsupported_construct",
+                        "while loop needs a bounded condition and iteration effects",
+                    );
+                    // An unresolved loop does not establish a path to the next statement.
+                    return true;
+                }
                 StatementKind::AugmentRegistryAttribute { receiver, .. } => {
                     self.walk(scope, receiver, at);
                     self.scope_issue(scope, at, "unresolved_attribute_write",
@@ -19854,6 +19903,9 @@ fn find_return_expression(body: &[Statement], at: [usize; 2]) -> Option<&Express
         let nested = match &statement.kind {
             StatementKind::If {
                 body, otherwise, ..
+            }
+            | StatementKind::While {
+                body, otherwise, ..
             } => find_return_expression(body, at).or_else(|| find_return_expression(otherwise, at)),
             StatementKind::With { body, .. } | StatementKind::RegistryLoop { body, .. } => {
                 find_return_expression(body, at)
@@ -19891,6 +19943,13 @@ fn namespace_span(body: &[Statement]) -> Option<RangeInclusive<[usize; 2]>> {
 
 // Python creates closure cells from lexical references even in skipped code.
 fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&str> {
+    namespace_bound_and_free_names(definition, postponed).1
+}
+
+fn namespace_bound_and_free_names(
+    definition: &Definition,
+    postponed: bool,
+) -> (BTreeSet<&str>, BTreeSet<&str>) {
     let class = definition.kind == DefinitionKind::Class;
     let mut assigned: BTreeSet<_> = definition
         .parameters
@@ -20064,6 +20123,11 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
                 test,
                 body,
                 otherwise,
+            }
+            | StatementKind::While {
+                test,
+                body,
+                otherwise,
             } => {
                 expressions.push(test);
                 statements.extend(body);
@@ -20132,7 +20196,7 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
         nested_reads.retain(|name| !assigned.contains(name));
     }
     reads.extend(nested_reads);
-    reads
+    (assigned, reads)
 }
 
 fn push_expression_children<'a>(expression: &'a Expression, expressions: &mut Vec<&'a Expression>) {
@@ -20209,7 +20273,8 @@ fn push_expression_children<'a>(expression: &'a Expression, expressions: &mut Ve
             }
         }
         ExpressionKind::Compare { left, right, .. }
-        | ExpressionKind::OrderingComparison { left, right } => {
+        | ExpressionKind::AugmentedAssignment { left, right, .. }
+        | ExpressionKind::OrderingComparison { left, right, .. } => {
             expressions.extend([left.as_ref(), right.as_ref()]);
         }
         ExpressionKind::ComparisonChain { first, rest } => {
@@ -20293,6 +20358,9 @@ fn suite_binds_name(body: &[Statement], name: &str) -> bool {
         StatementKind::CallbackRegistryLoop { target, .. } => target.text == name,
         StatementKind::If {
             body, otherwise, ..
+        }
+        | StatementKind::While {
+            body, otherwise, ..
         } => suite_binds_name(body, name) || suite_binds_name(otherwise, name),
         StatementKind::TryImportError {
             body,
@@ -20321,6 +20389,9 @@ fn suite_end(body: &[Statement]) -> [usize; 2] {
     let mut end = position(last.at);
     match &last.kind {
         StatementKind::If {
+            body, otherwise, ..
+        }
+        | StatementKind::While {
             body, otherwise, ..
         } => {
             end = end.max(suite_end(body)).max(suite_end(otherwise));
