@@ -73,6 +73,7 @@ impl Usage {
         let mut additional = Vec::new();
         let mut command_files = Vec::new();
         let root = project.base();
+        let selected: BTreeSet<_> = files.iter().map(|file| file.path.as_str()).collect();
         for directory in project.verification_directories() {
             let label = project.label(directory);
             if selection.exclusion(&label).is_some() && !selection.may_include_children(&label) {
@@ -88,9 +89,10 @@ impl Usage {
                 }
                 if in_command_scope && is_command_file(&path) {
                     command_files.push(path);
-                } else if path
-                    .extension()
-                    .is_some_and(|extension| extension == "pyi" || extension == "pyw")
+                } else if !selected.contains(label.as_str())
+                    && path
+                        .extension()
+                        .is_some_and(|extension| extension == "pyi" || extension == "pyw")
                     && let Some(file) = supplemental_file(root, &path, label, inputs)
                 {
                     additional.push(file);

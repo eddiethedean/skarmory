@@ -397,6 +397,8 @@ pub(super) fn analyze(
                     "js_reachable_module"
                 },
                 certainty: "definite",
+                documentation_sources: Vec::new(),
+                suppression: None,
             });
         } else {
             let has_importers = imported.contains(file.as_str());
@@ -409,8 +411,12 @@ pub(super) fn analyze(
                 line: 1,
                 column: 1,
                 method_owner: None,
+                function_local_class: false,
+                function_local_binding: false,
                 declaration_whitelist: None,
                 confidence: if has_importers { 65 } else { 80 },
+                deprecated_api: false,
+                signature_parameter: false,
                 rule_id: RULE,
                 reason: if has_importers {
                     DEAD_IMPORTERS

@@ -21,6 +21,96 @@ impl<'a> Graph<'a> {
         self.string_enum_members(class, 0).is_some()
     }
 
+    pub(super) fn string_enum_value_constructor(
+        &mut self,
+        class: SymbolId,
+        call: CallArguments<'_>,
+    ) -> Option<SymbolId> {
+        let [argument] = call.positional else {
+            return None;
+        };
+        if !call.keywords.is_empty()
+            || self
+                .module_member_write("enum", "Enum", (call.scope, call.before))
+                .is_some()
+            || self.has_unmodeled_class_write(class)
+            || !self.class_discovery_writes(class, call.scope).is_empty()
+        {
+            return None;
+        }
+        let Value::Text(value) = self.identity(call.scope, argument, call.before, 0) else {
+            return None;
+        };
+        self.string_enum_members(class, 0)?
+            .into_iter()
+            .find_map(|(member, candidate)| (candidate == value.as_str()).then_some(member))
+    }
+
+    pub(super) fn declare_native_enum(&mut self, class: SymbolId) -> bool {
+        let symbol = &self.symbols[class];
+        let Binding::Definition(definition, body) = symbol.binding else {
+            return false;
+        };
+        let [base] = definition.bases.as_slice() else {
+            return false;
+        };
+        let scope = symbol.scope;
+        let at = definition.name.at;
+        if definition.kind != DefinitionKind::Class
+            || definition.has_class_keywords()
+            || !definition.decorators.is_empty()
+            || !self.native_class_provider_available("enum")
+            || self.imported_module_write("enum", (scope, at)).is_some()
+            || self
+                .module_member_write("enum", "Enum", (scope, at))
+                .is_some()
+            || self
+                .module_member_write("enum", "EnumType", (scope, at))
+                .is_some()
+            || !matches!(self.probe_identity(scope, base, at), Value::Provider(provider) if provider == "enum.Enum")
+        {
+            return false;
+        }
+        let statements = body_without_docstring(definition);
+        if statements.len() > MAX_ENUM_MEMBERS {
+            return false;
+        }
+        let mut members = BTreeSet::new();
+        for statement in statements {
+            let StatementKind::Assign {
+                names,
+                annotation: None,
+                value:
+                    Some(Expression {
+                        kind: ExpressionKind::Text(_) | ExpressionKind::Scalar(Some(_)),
+                        ..
+                    }),
+            } = &statement.kind
+            else {
+                return false;
+            };
+            let [name] = names.as_slice() else {
+                return false;
+            };
+            if !name
+                .text
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_uppercase)
+                || !members.insert(name.text.as_str())
+            {
+                return false;
+            }
+        }
+        for name in members {
+            if let Some(target) = self.local(body, name, END) {
+                self.declaration_contracts
+                    .insert(target, "enum_member_declaration");
+            }
+        }
+        true
+    }
+
     pub(super) fn string_enum_members(
         &mut self,
         class: SymbolId,
@@ -162,13 +252,25 @@ impl<'a> Graph<'a> {
         let ExpressionKind::Member(base, method) = &function.kind else {
             return None;
         };
-        if !call.keywords.is_empty() || !matches!(method.as_str(), "format" | "join" | "split") {
+        if !call.keywords.is_empty()
+            || !matches!(method.as_str(), "format" | "join" | "split" | "lower")
+        {
             return None;
         }
-        let [argument] = call.positional else {
+        let Value::Text(receiver) = self.identity(call.scope, base, call.before, depth + 1) else {
             return None;
         };
-        let Value::Text(receiver) = self.identity(call.scope, base, call.before, depth + 1) else {
+        if method == "lower"
+            && call.positional.is_empty()
+            && receiver.is_ascii()
+            && receiver.len() <= MAX_TEXT_BYTES
+        {
+            return Some(TextCall {
+                value: Value::Text(receiver.to_ascii_lowercase()),
+                enum_projection: None,
+            });
+        }
+        let [argument] = call.positional else {
             return None;
         };
         if method == "join" {
@@ -252,12 +354,86 @@ impl<'a> Graph<'a> {
         }
     }
 
+    pub(super) fn walk_literal_local_format(
+        &mut self,
+        scope: ScopeId,
+        function: &Expression,
+        mapping: &Expression,
+        before: Location,
+    ) -> bool {
+        let ExpressionKind::Member(receiver, method) = &function.kind else {
+            return false;
+        };
+        let ExpressionKind::Text(template) = &receiver.kind else {
+            return false;
+        };
+        let Some(field) = template
+            .strip_prefix('{')
+            .and_then(|rest| rest.strip_suffix('}'))
+        else {
+            return false;
+        };
+        let ExpressionKind::Call {
+            function: locals,
+            arguments,
+            keywords,
+        } = &mapping.kind
+        else {
+            return false;
+        };
+        if method != "format"
+            || !skarmory_python::simple_name(field)
+            || !self.in_function(scope)
+            || !arguments.is_empty()
+            || !keywords.is_empty()
+            || !matches!(self.probe_identity(scope, locals, before),
+                Value::Provider(provider) if provider == "builtins.locals")
+        {
+            return false;
+        }
+
+        // One simple field reads one keyword. Restrict the selected value to
+        // built-in scalars so formatting cannot invoke a user-defined hook.
+        let bindings: Vec<_> = self
+            .local_namespace_bindings(scope, before)
+            .into_iter()
+            .filter(|&id| self.lexical_binding_key(scope, &self.symbols[id].name.text) == field)
+            .collect();
+        if bindings.is_empty()
+            || !bindings.iter().all(|&id| {
+                self.symbols[id].scope == scope && self.binding(id, before, 0).is_builtin_scalar()
+            })
+        {
+            return false;
+        }
+        self.walk_expression(scope, function, before, true);
+        self.walk_expression(scope, locals, before, true);
+        if self.scopes[scope].namespace_reads.is_empty() {
+            self.read.extend(bindings);
+        } else {
+            // Python 3.11 can refresh the dictionary from an earlier locals() call.
+            self.read_local_namespace(scope, before, mapping.at);
+        }
+        true
+    }
+
     pub(super) fn walk_literal_text_call(
         &mut self,
         function: &Expression,
         call: CallArguments<'_>,
     ) -> bool {
         let Some(result) = self.literal_text_call(function, call, 0) else {
+            if let Some(parameter) = self.text_lower_parameter(function, call)
+                && self.normalizes_property_parameter(call.scope, call.before, parameter)
+            {
+                self.walk_expression(call.scope, function, call.before, true);
+                self.text_parameter_calls.push(ParameterCall {
+                    scope: call.scope,
+                    parameter,
+                    at: call.at,
+                });
+                return true;
+            }
             return false;
         };
         self.walk_expression(call.scope, function, call.before, true);
@@ -266,9 +442,26 @@ impl<'a> Graph<'a> {
             self.read
                 .extend(projection.members.into_iter().map(|(symbol, _)| symbol));
         } else {
-            self.walk(call.scope, &call.positional[0], call.before);
+            for argument in call.positional {
+                self.walk(call.scope, argument, call.before);
+            }
         }
         true
+    }
+
+    pub(super) fn text_lower_parameter(
+        &self,
+        function: &Expression,
+        call: CallArguments<'_>,
+    ) -> Option<SymbolId> {
+        let ExpressionKind::Member(base, method) = &function.kind else {
+            return None;
+        };
+        if method != "lower" || !call.positional.is_empty() || !call.keywords.is_empty() {
+            return None;
+        }
+        self.parameter_binding(call.scope, base, call.before)
+            .filter(|&parameter| self.symbols[parameter].scope == call.scope)
     }
 }
 

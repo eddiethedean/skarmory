@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use skarmory_python::Location;
 use skarmory_python::phase02::{
     DefinitionKind, Expression, ExpressionKind as Expr, Statement, StatementKind as Stmt,
 };
@@ -40,6 +41,7 @@ pub(super) fn collect(
             path: &path,
             supplied,
             locals,
+            iteration_origin: None,
         }
         .suite(
             &file.facts.body,
@@ -53,9 +55,30 @@ struct Python<'a> {
     path: &'a Path,
     supplied: BTreeSet<&'a str>,
     locals: &'a BTreeSet<&'a str>,
+    iteration_origin: Option<(Location, String)>,
 }
 
 type Bindings<'a> = BTreeMap<&'a str, Option<String>>;
+
+fn body_always_raises_import_error(body: &[Statement]) -> bool {
+    body.last().is_some_and(|statement| {
+        matches!(
+            &statement.kind,
+            Stmt::Raise(Some(Expression {
+                kind: Expr::Call {
+                    function,
+                    arguments,
+                    keywords,
+                },
+                ..
+            })) if matches!(&function.kind, Expr::Name(name) if name == "ImportError")
+                && arguments.is_empty()
+                && keywords.is_empty()
+        )
+    }) && body[..body.len() - 1]
+        .iter()
+        .all(|statement| !matches!(statement.kind, Stmt::Return(_) | Stmt::Raise(_)))
+}
 
 impl<'a> Python<'a> {
     fn suite(&mut self, body: &'a [Statement], inherited: &Bindings<'a>) -> Bindings<'a> {
@@ -104,6 +127,51 @@ impl<'a> Python<'a> {
                     self.module(statement.at.line, package, "python_import");
                     bindings = self.suite(fallback, &bindings);
                 }
+                Stmt::GuardedProjectImport {
+                    import,
+                    raises_import_error,
+                    fallback,
+                    otherwise,
+                } => {
+                    let success = self.suite(std::slice::from_ref(import.as_ref()), &bindings);
+                    if *raises_import_error {
+                        bindings = self.suite(fallback, &merge_bindings(success, bindings));
+                    } else {
+                        let success = self.suite(otherwise, &success);
+                        let fallback = self.suite(fallback, &bindings);
+                        bindings = merge_bindings(success, fallback);
+                    }
+                }
+                Stmt::TryImportError {
+                    body,
+                    handler,
+                    otherwise,
+                    body_may_raise,
+                    optional_matcher,
+                } => {
+                    let entry = bindings.clone();
+                    let body_after = self.suite(body, &entry);
+                    if body_always_raises_import_error(body) {
+                        // The body still executes, so keep dependency evidence
+                        // from its imports, but only the handler's bindings
+                        // can reach the following statements.
+                        bindings = self.suite(handler, &entry);
+                    } else if *body_may_raise {
+                        let success = self.suite(otherwise, &body_after);
+                        let failure_start = merge_bindings(entry, body_after);
+                        if let Some(matcher) = optional_matcher {
+                            self.expression(matcher, &failure_start);
+                        }
+                        let failure = self.suite(handler, &failure_start);
+                        bindings = merge_bindings(success, failure);
+                    } else {
+                        bindings = self.suite(otherwise, &body_after);
+                    }
+                }
+                Stmt::GuardedEventLoopRun { run, handler } => {
+                    self.expression(run, &bindings);
+                    self.expression(handler, &bindings);
+                }
                 Stmt::Assign {
                     names,
                     value,
@@ -126,7 +194,8 @@ impl<'a> Python<'a> {
                         bindings.insert(&name.text, origin.clone());
                     }
                 }
-                Stmt::AssignUnpack { names, value } => {
+                Stmt::AssignUnpack { names, value }
+                | Stmt::GuardedLazyUnpack { names, value, .. } => {
                     self.expression(value, &bindings);
                     if let Expr::Sequence { items, .. } = &value.kind
                         && items.len() == names.len()
@@ -167,8 +236,17 @@ impl<'a> Python<'a> {
                     self.expression(positional, &bindings);
                     self.expression(keywords, &bindings);
                 }
-                Stmt::SetGlobalName { value, .. } => {
+                Stmt::SetGlobalName { value, .. } | Stmt::SetClassGlobal { value, .. } => {
                     self.expression(value, &bindings);
+                }
+                Stmt::SetNonlocalName { value, .. } => {
+                    self.expression(value, &bindings);
+                    self.usage.reasons.push(Reason::new(
+                        "unresolved_dependency_configuration",
+                        self.path,
+                        Some(statement.at.line),
+                        "a local callback can rebind a dependency configuration alias",
+                    ));
                 }
                 Stmt::DjangoSettingsGlobalCall(value) => {
                     self.expression(value, &bindings);
@@ -179,6 +257,90 @@ impl<'a> Python<'a> {
                         "a call can change Django dependency configuration",
                     ));
                 }
+                Stmt::LiteralReceiverLoop {
+                    target,
+                    values,
+                    call,
+                } => {
+                    // Every iterable element is evaluated before the loop
+                    // starts, including aliases of the previous target.
+                    let mut origins = Vec::with_capacity(values.len());
+                    for value in values {
+                        self.expression(value, &bindings);
+                        origins.push(qualified(value, &bindings));
+                    }
+                    for origin in origins {
+                        self.iteration_origin = origin.map(|origin| (target.at, origin));
+                        self.expression(call, &bindings);
+                    }
+                    // The nonempty literal loop leaves its last receiver bound.
+                    let last = self.iteration_origin.take().map(|(_, origin)| origin);
+                    bindings.insert(&target.text, last);
+                }
+                Stmt::CallbackRegistryLoop {
+                    target,
+                    registry,
+                    call,
+                } => {
+                    self.expression(registry, &bindings);
+                    bindings.insert(&target.text, None);
+                    self.expression(call, &bindings);
+                }
+                Stmt::RegistryBreak | Stmt::RegistryContinue => {}
+                Stmt::AugmentRegistryAttribute { receiver, .. } => {
+                    self.expression(receiver, &bindings)
+                }
+                Stmt::RegistryLoop {
+                    targets,
+                    sequence,
+                    body,
+                } => {
+                    self.expression(sequence, &bindings);
+                    for target in targets {
+                        bindings.insert(&target.text, None);
+                    }
+                    self.suite(body, &bindings);
+                }
+                Stmt::ModuleSubclassLoop {
+                    target,
+                    module,
+                    class_test,
+                    subclass_test,
+                    base,
+                    result,
+                } => {
+                    self.expression(module, &bindings);
+                    bindings.insert(&target.text, None);
+                    for value in [class_test, subclass_test, base, result] {
+                        self.expression(value, &bindings);
+                    }
+                }
+                Stmt::ModuleSubclassYield {
+                    targets,
+                    module,
+                    base,
+                    builtins,
+                } => {
+                    self.expression(module, &bindings);
+                    for target in targets {
+                        bindings.insert(&target.text, None);
+                    }
+                    for value in builtins.iter().chain([base]) {
+                        self.expression(value, &bindings);
+                    }
+                }
+                Stmt::DirectorySuffixYield {
+                    target,
+                    receiver,
+                    directory,
+                    prefix,
+                    ..
+                } => {
+                    for value in [receiver, directory, prefix] {
+                        self.expression(value, &bindings);
+                    }
+                    bindings.insert(&target.text, None);
+                }
                 Stmt::LiteralRouteLoop {
                     path, registration, ..
                 } => {
@@ -186,14 +348,33 @@ impl<'a> Python<'a> {
                     self.expression(registration, &bindings);
                 }
                 Stmt::Define(definition) => {
-                    for expression in definition
-                        .decorators
-                        .iter()
-                        .chain(&definition.defaults)
-                        .chain(&definition.annotations)
-                        .chain(&definition.bases)
-                    {
+                    for expression in definition.decorators.iter().chain(&definition.defaults) {
                         self.expression(expression, &bindings);
+                    }
+                    let scoped_bindings;
+                    let type_scope = if definition.type_parameters.is_empty() {
+                        &bindings
+                    } else {
+                        scoped_bindings = bindings
+                            .iter()
+                            .map(|(&key, value)| (key, value.clone()))
+                            .chain(
+                                definition
+                                    .type_parameters
+                                    .iter()
+                                    .map(|p| (p.name.text.as_str(), None)),
+                            )
+                            .collect();
+                        &scoped_bindings
+                    };
+                    for expression in definition.annotations.iter().chain(&definition.bases) {
+                        self.expression(expression, type_scope);
+                    }
+                    if let (Some(target), [value]) =
+                        (&definition.default_binding, definition.defaults.as_slice())
+                    {
+                        let origin = qualified(value, &bindings);
+                        bindings.insert(&target.text, origin);
                     }
                     if is_test_file(self.path)
                         && definition.name.text.starts_with("test_")
@@ -205,6 +386,9 @@ impl<'a> Python<'a> {
                     }
                     bindings.insert(&definition.name.text, None);
                 }
+                Stmt::TypeAlias { name, .. } => {
+                    bindings.insert(&name.text, None);
+                }
                 Stmt::If {
                     test,
                     body,
@@ -214,6 +398,18 @@ impl<'a> Python<'a> {
                     let then_bindings = self.suite(body, &bindings);
                     let else_bindings = self.suite(otherwise, &bindings);
                     bindings = merge_bindings(then_bindings, else_bindings);
+                }
+                Stmt::While {
+                    test,
+                    body,
+                    otherwise,
+                } => {
+                    self.expression(test, &bindings);
+                    let iterated = self.suite(body, &bindings);
+                    let exit_bindings = merge_bindings(bindings, iterated);
+                    self.expression(test, &exit_bindings);
+                    let normal_exit = self.suite(otherwise, &exit_bindings);
+                    bindings = merge_bindings(exit_bindings, normal_exit);
                 }
                 Stmt::With { items, body } => {
                     let mut inside = bindings.clone();
@@ -273,9 +469,16 @@ impl<'a> Python<'a> {
                     mapping: receiver,
                     value,
                     ..
+                }
+                | Stmt::WriteDictionaryEntry {
+                    mapping: receiver,
+                    value,
+                    ..
                 } => {
                     self.expression(receiver, &bindings);
-                    if let Stmt::WriteCeleryConfigEntry { key, .. } = &statement.kind {
+                    if let Stmt::WriteCeleryConfigEntry { key, .. }
+                    | Stmt::WriteDictionaryEntry { key, .. } = &statement.kind
+                    {
                         self.expression(key, &bindings);
                     }
                     if let Some(value) = value {
@@ -293,11 +496,33 @@ impl<'a> Python<'a> {
                 | Stmt::DiscardedComprehension(value) => {
                     self.expression(value, &bindings);
                 }
+                Stmt::DeferredRecordMutationLoop {
+                    names,
+                    receiver,
+                    mapping,
+                    setter,
+                } => {
+                    for operand in [receiver, mapping, setter] {
+                        self.expression(operand, &bindings);
+                    }
+                    for name in names {
+                        bindings.insert(name.text.as_str(), None);
+                    }
+                    self.usage.reasons.push(Reason::new(
+                        "unresolved_dependency_configuration",
+                        self.path,
+                        Some(statement.at.line),
+                        "a record mutation loop can change dependency resolution",
+                    ));
+                }
             }
         }
         for statement in body {
             if let Stmt::Define(definition) = &statement.kind {
                 let mut inner = bindings.clone();
+                for parameter in &definition.type_parameters {
+                    inner.insert(&parameter.name.text, None);
+                }
                 for parameter in &definition.parameters {
                     inner.insert(&parameter.text, None);
                 }
@@ -359,7 +584,7 @@ impl<'a> Python<'a> {
                 arguments,
                 keywords,
             } => {
-                let origin = qualified(function, bindings);
+                let origin = self.expression_origin(function, bindings);
                 let origin = origin.as_deref().unwrap_or_default();
                 if is_import_call(origin) {
                     let target = arguments.first().or_else(|| {
@@ -471,7 +696,7 @@ impl<'a> Python<'a> {
                 ));
             }
             Expr::Member(value, _) => {
-                let origin = qualified(expression, bindings);
+                let origin = self.expression_origin(expression, bindings);
                 let plugin = match origin.as_deref() {
                     Some("pytest.mark.timeout") => Some("pytest-timeout"),
                     Some("pytest.mark.flaky") => Some("pytest-rerunfailures"),
@@ -483,7 +708,9 @@ impl<'a> Python<'a> {
                 }
                 self.expression(value, bindings);
             }
-            Expr::Not(value) | Expr::Await(value) => self.expression(value, bindings),
+            Expr::Not(value) | Expr::Await(value) | Expr::IntegerHexFormat { value, .. } => {
+                self.expression(value, bindings);
+            }
             Expr::DeferredLambda(value) => {
                 self.expression(value, bindings);
                 self.usage.reasons.push(Reason::new(
@@ -493,12 +720,21 @@ impl<'a> Python<'a> {
                     "deferred callable dependency bindings are outside the bounded model",
                 ));
             }
+            Expr::DeferredCallbackLambda | Expr::RegistryDeferredLambda => {
+                self.usage.reasons.push(Reason::new(
+                    "unresolved_dependency_configuration",
+                    self.path,
+                    Some(expression.at.line),
+                    "deferred callable dependency bindings are outside the bounded model",
+                ))
+            }
             Expr::Sequence { items: values, .. }
             | Expr::Dictionary(values)
             | Expr::FormattedString(values)
             | Expr::Boolean { values, .. }
             | Expr::Addition(values)
             | Expr::Divide(values)
+            | Expr::RegistryProduct(values)
             | Expr::Operands(values) => {
                 for item in values {
                     self.expression(item, bindings);
@@ -518,9 +754,21 @@ impl<'a> Python<'a> {
             | Expr::OrderingComparison {
                 left: value,
                 right: index,
+                ..
+            }
+            | Expr::AugmentedAssignment {
+                left: value,
+                right: index,
+                ..
             } => {
                 self.expression(value, bindings);
                 self.expression(index, bindings);
+            }
+            Expr::ComparisonChain { first, rest } => {
+                self.expression(first, bindings);
+                for (_, operand) in rest {
+                    self.expression(operand, bindings);
+                }
             }
             Expr::Conditional {
                 test,
@@ -554,6 +802,21 @@ impl<'a> Python<'a> {
             }
             _ => {}
         }
+    }
+
+    fn expression_origin(
+        &self,
+        expression: &Expression,
+        bindings: &Bindings<'_>,
+    ) -> Option<String> {
+        if let Expr::Member(value, member) = &expression.kind
+            && let Expr::IterationVariable(at) = value.kind
+            && let Some((target, origin)) = &self.iteration_origin
+            && (at.line, at.column) == (target.line, target.column)
+        {
+            return Some(format!("{origin}.{member}"));
+        }
+        qualified(expression, bindings)
     }
 }
 
@@ -648,7 +911,9 @@ pub(super) fn is_local(locals: &BTreeSet<&str>, module: &str) -> bool {
 fn shadow<'a>(body: &'a [Statement], bindings: &mut Bindings<'a>) {
     for statement in body {
         match &statement.kind {
-            Stmt::Assign { names, .. } | Stmt::AssignUnpack { names, .. } => {
+            Stmt::Assign { names, .. }
+            | Stmt::AssignUnpack { names, .. }
+            | Stmt::RegistryLoop { targets: names, .. } => {
                 for name in names {
                     bindings.insert(&name.text, None);
                 }
@@ -656,16 +921,36 @@ fn shadow<'a>(body: &'a [Statement], bindings: &mut Bindings<'a>) {
             Stmt::DeleteName(name) => {
                 bindings.insert(&name.text, None);
             }
+            Stmt::LiteralReceiverLoop { target, .. }
+            | Stmt::ModuleSubclassLoop { target, .. }
+            | Stmt::DirectorySuffixYield { target, .. }
+            | Stmt::CallbackRegistryLoop { target, .. } => {
+                bindings.insert(&target.text, None);
+            }
+            Stmt::ModuleSubclassYield { targets, .. } => {
+                for target in targets {
+                    bindings.insert(&target.text, None);
+                }
+            }
             Stmt::LiteralRouteLoop { path, .. } => {
                 bindings.insert(&path.text, None);
             }
             Stmt::Define(definition) => {
                 bindings.insert(&definition.name.text, None);
+                if let Some(target) = &definition.default_binding {
+                    bindings.insert(&target.text, None);
+                }
             }
             Stmt::Import(import) => {
                 bindings.insert(&import.local.text, None);
             }
+            Stmt::TypeAlias { name, .. } => {
+                bindings.insert(&name.text, None);
+            }
             Stmt::If {
+                body, otherwise, ..
+            }
+            | Stmt::While {
                 body, otherwise, ..
             } => {
                 shadow(body, bindings);

@@ -103,6 +103,7 @@ impl Graph<'_> {
     pub(super) fn record_django_global_write(
         &mut self,
         scope: ScopeId,
+        name: &Name,
         value: &Expression,
         at: Location,
     ) {
@@ -118,6 +119,26 @@ impl Graph<'_> {
         self.walk(scope, value, at);
         if self.modeled_flask_global_setter(scope) {
             return;
+        }
+        let file = self.scopes[scope].file;
+        if self.files[file].is_package && !self.django_globals.writers.contains_key(&scope) {
+            if self.has_module_global_store(file, name.text.as_str()) {
+                // Package initializer exports are still selected from the
+                // module's ordered store facts. A Django callback slot needs
+                // its own ordered events.
+                return;
+            }
+            if let Some(binding) = self.local(file, name.text.as_str(), END)
+                && matches!(
+                    self.symbols[binding].binding,
+                    Binding::Variable(..) | Binding::Import(_)
+                )
+            {
+                // Keep an existing package API binding visible while ordered
+                // reads use the module mutation facts.
+                self.read.insert(binding);
+                return;
+            }
         }
         let Some(&slot) = self.django_globals.writers.get(&scope) else {
             self.scope_issue(

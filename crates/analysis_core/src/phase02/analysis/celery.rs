@@ -178,6 +178,16 @@ impl Graph<'_> {
         at: Location,
     ) {
         let value = self.identity(scope, mapping, before, 0);
+        self.record_celery_config_value(object, scope, at, value);
+    }
+
+    pub(super) fn record_celery_config_value(
+        &mut self,
+        object: Object,
+        scope: ScopeId,
+        at: Location,
+        value: Value,
+    ) {
         if matches!(&value, Value::Mapping(items) if items.as_chunks::<2>().0.iter().all(|[key, _]| matches!(key, Value::Text(_))))
         {
             if let Some(routes) = configured_mapping_member(&value, "task_routes") {
@@ -379,6 +389,137 @@ impl Graph<'_> {
                 Operation::Configure(setting),
             );
         }
+    }
+
+    pub(super) fn celery_broker_option(
+        &mut self,
+        object: Object,
+        access: (ScopeId, Location),
+    ) -> Value {
+        let Some(binding) = self.celery_broker_binding(object, access) else {
+            return Value::Unknown;
+        };
+        // CELERY_BROKER_URL can override the selected setting. Either branch is
+        // a string, but only the configured branch reads this source binding.
+        self.edge(access.0, binding, "celery_broker_configuration", "possible");
+        Value::Scalar
+    }
+
+    fn celery_broker_binding(
+        &mut self,
+        object: Object,
+        access: (ScopeId, Location),
+    ) -> Option<SymbolId> {
+        let (scope, at) = access;
+        if !self.full_phase03_sources
+            || scope != self.scopes[scope].file
+            || scope != object.0
+            || self.branch_depth != 0
+            || [
+                ("celery", "Celery"),
+                ("celery.app.base", "Celery"),
+                ("celery.Celery", "config_from_object"),
+                ("celery.Celery", "conf"),
+                ("celery.app.utils", "Settings"),
+            ]
+            .iter()
+            .any(|&(module, member)| self.module_member_write(module, member, access).is_some())
+        {
+            return None;
+        }
+        let body = self.scopes[scope].body;
+        let read = body
+            .iter()
+            .position(|statement| position(statement.at) == position(at))?;
+        let [creation, configure] = body.get(read.checked_sub(2)?..read)? else {
+            return None;
+        };
+        let StatementKind::Assign {
+            names,
+            value: Some(created),
+            annotation: None,
+        } = &creation.kind
+        else {
+            return None;
+        };
+        let [application] = names.as_slice() else {
+            return None;
+        };
+        let ExpressionKind::Call {
+            function: constructor,
+            arguments: creation_args,
+            keywords: creation_keywords,
+        } = &created.kind
+        else {
+            return None;
+        };
+        if !matches!(
+            creation_args.as_slice(),
+            [Expression {
+                kind: ExpressionKind::Text(_),
+                ..
+            }]
+        ) || !creation_keywords.is_empty()
+            || !matches!(self.probe_identity(scope, constructor, creation.at), Value::Provider(name)
+                if name == "celery.Celery")
+            || !matches!(self.probe_identity(scope, created, creation.at), Value::Object(created, ObjectKind::CeleryApp) if created == object)
+        {
+            return None;
+        }
+        let StatementKind::Evaluate(Expression {
+            kind:
+                ExpressionKind::Call {
+                    function,
+                    arguments,
+                    keywords,
+                },
+            ..
+        }) = &configure.kind
+        else {
+            return None;
+        };
+        let ExpressionKind::Member(receiver, option) = &function.kind else {
+            return None;
+        };
+        let [
+            Expression {
+                kind: ExpressionKind::Text(module),
+                ..
+            },
+        ] = arguments.as_slice()
+        else {
+            return None;
+        };
+        if option != "config_from_object"
+            || !keywords.is_empty()
+            || !matches!(&receiver.kind, ExpressionKind::Name(name) if *name == application.text)
+            || self
+                .module_member_write(module, "broker_url", access)
+                .is_some()
+        {
+            return None;
+        }
+        let &file = self.modules.get(module.as_str())?;
+        let [
+            Statement {
+                kind:
+                    StatementKind::Assign {
+                        names,
+                        value: Some(value),
+                        annotation: None,
+                    },
+                ..
+            },
+        ] = self.scopes[file].body
+        else {
+            return None;
+        };
+        if !matches!(names.as_slice(), [name] if name.text == "broker_url")
+            || !matches!(&value.kind, ExpressionKind::Text(value) if !value.is_empty())
+        {
+            return None;
+        }
+        self.local(file, "broker_url", END)
     }
 
     pub(super) fn record_celery_backend_write(

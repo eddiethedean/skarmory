@@ -208,6 +208,50 @@ pub(super) fn is_django_signal_edge(kind: &str) -> bool {
 }
 
 impl Graph<'_> {
+    pub(super) fn bounded_abc_class(&mut self, scope: ScopeId, class: &Definition) -> bool {
+        let [base] = class.bases.as_slice() else {
+            return false;
+        };
+        let access = (scope, class.name.at);
+        !class.has_class_keywords()
+            && class.decorators.is_empty()
+            && self.native_class_provider_available("abc")
+            && self.imported_module_write("abc", access).is_none()
+            && ["ABC", "ABCMeta", "_abc_init", "abstractmethod"]
+                .into_iter()
+                .all(|member| self.module_member_write("abc", member, access).is_none())
+            && self
+                .module_member_write("abc.ABC", "__init_subclass__", access)
+                .is_none()
+            && matches!(self.probe_identity(scope, base, class.name.at),
+                Value::Provider(provider) if provider == "abc.ABC")
+            && body_without_docstring(class).iter().all(|statement| {
+                matches!(&statement.kind,
+                StatementKind::Define(method) if method.kind == DefinitionKind::Function)
+            })
+    }
+
+    pub(super) fn abstract_method_declaration(&mut self, scope: ScopeId, method: SymbolId) -> bool {
+        let Some(owner) = self.scopes[scope].owner else {
+            return false;
+        };
+        let symbol = &self.symbols[owner];
+        let Binding::Definition(class, _) = symbol.binding else {
+            return false;
+        };
+        if class.kind != DefinitionKind::Class
+            || !matches!(self.symbols[method].binding, Binding::Definition(method, _)
+                if method.kind == DefinitionKind::Function && method.decorators.len() == 1)
+            || !self.bounded_abc_class(symbol.scope, class)
+        {
+            return false;
+        }
+        self.declaration_contracts
+            .insert(method, "abstract_method_declaration");
+        self.edge(scope, method, CLASS_ATTRIBUTE_DECLARATION, "certain");
+        true
+    }
+
     pub(super) fn register_attrs_fields(&mut self, class: SymbolId) -> bool {
         let Binding::Definition(definition, class_scope) = self.symbols[class].binding else {
             return false;
@@ -336,7 +380,7 @@ impl Graph<'_> {
                 continue;
             };
             if role == FrameworkClassRole::DjangoAdmin {
-                self.framework_class_whitelists
+                self.framework_declaration_whitelists
                     .insert(class, "Django framework class");
             }
             let (root, lifecycle, fields) = match role {
@@ -347,6 +391,8 @@ impl Graph<'_> {
                 | FrameworkClassRole::TraitletsConfigurable
                 | FrameworkClassRole::Unittest
                 | FrameworkClassRole::UnittestAsync
+                | FrameworkClassRole::PackagingCommand
+                | FrameworkClassRole::TwistedResource
                 | FrameworkClassRole::DjangoTestCase
                 | FrameworkClassRole::DjangoDatabaseTestCase => (None, &[][..], false),
                 FrameworkClassRole::DjangoAppConfig | FrameworkClassRole::DjangoCommand => {
@@ -407,6 +453,9 @@ impl Graph<'_> {
                 continue;
             };
             self.collect_framework_class_attributes(class, class_scope, role);
+            if role == FrameworkClassRole::PydanticModel {
+                self.collect_pydantic_config_class(class, class_scope);
+            }
             if role == FrameworkClassRole::DjangoModelForm {
                 self.retain_django_model_form_help_texts(class);
             }
@@ -475,6 +524,32 @@ impl Graph<'_> {
     ) {
         let (names, kind): (&[&str], _) = match role {
             FrameworkClassRole::BuiltinDict => (&["get", "keys"], BUILTIN_OVERRIDE_DECLARATION),
+            FrameworkClassRole::PackagingCommand => {
+                let source = &self.symbols[class];
+                let Binding::Definition(definition, _) = source.binding else {
+                    return;
+                };
+                let [base] = definition.bases.as_slice() else {
+                    return;
+                };
+                if !matches!(self.class_base(source.scope, base, definition.name.at, 0),
+                    Value::Provider(name) if framework_class_provider(&name) == Some(role))
+                {
+                    return;
+                }
+                (
+                    &[
+                        "user_options",
+                        "boolean_options",
+                        "negative_opt",
+                        "description",
+                        "initialize_options",
+                        "finalize_options",
+                        "run",
+                    ],
+                    CLASS_ATTRIBUTE_DECLARATION,
+                )
+            }
             FrameworkClassRole::StdlibAstVisitor => {
                 (&["generic_visit"], CLASS_ATTRIBUTE_DECLARATION)
             }
@@ -482,6 +557,13 @@ impl Graph<'_> {
                 (&["eof_received"], CLASS_ATTRIBUTE_DECLARATION)
             }
             FrameworkClassRole::StdlibCtypesStructure => {
+                let symbol = &self.symbols[class];
+                let Binding::Definition(definition, _) = symbol.binding else {
+                    return;
+                };
+                if !self.bounded_ctypes_layout(symbol.scope, definition) {
+                    return;
+                }
                 (&["_fields_"], CLASS_ATTRIBUTE_DECLARATION)
             }
             FrameworkClassRole::DjangoGuardianAdmin => (
@@ -589,12 +671,30 @@ impl Graph<'_> {
     }
 
     pub(super) fn bounded_ctypes_layout(&mut self, scope: ScopeId, class: &Definition) -> bool {
-        if class.has_class_keywords() {
+        if class.has_class_keywords()
+            || !class.decorators.is_empty()
+            || !self.unchanged_ctypes(scope, class.name.at)
+        {
             return false;
         }
+        let Some(&id) = self
+            .by_location
+            .get(&(scope, class.name.at.line, class.name.at.column))
+        else {
+            return false;
+        };
+        let Binding::Definition(_, body) = self.symbols[id].binding else {
+            return false;
+        };
+        // The ctypes metaclass installs field descriptors ahead of Python
+        // members with matching names, including inherited methods.
+        let (lineage, _) = self.class_lineage(id);
         body_without_docstring(class).iter().all(|statement| {
             let StatementKind::Assign { names, value, .. } = &statement.kind else {
-                return matches!(statement.kind, StatementKind::Define(_));
+                return matches!(
+                    statement.kind,
+                    StatementKind::Define(_) | StatementKind::SetClassGlobal { .. }
+                );
             };
             if names.iter().any(|name| {
                 matches!(
@@ -619,11 +719,126 @@ impl Graph<'_> {
                     return false;
                 };
                 matches!(items.as_slice(), [name, ctype]
-                    if matches!(name.kind, ExpressionKind::Text(_))
-                        && matches!(self.probe_identity(scope, ctype, statement.at),
-                            Value::Provider(provider) if provider == "ctypes.c_int"))
+                    if matches!(&name.kind, ExpressionKind::Text(name)
+                        if !name.starts_with("__") && lineage.iter().all(|&scope|
+                            self.local(scope, name, END).is_none()))
+                        && matches!(self.probe_identity(body, ctype, statement.at),
+                            Value::Provider(provider) if matches!(provider.as_str(),
+                                "ctypes.c_int" | "ctypes.c_uint32" | "ctypes.c_char")))
             })
         })
+    }
+
+    pub(super) fn ctypes_field_masks_member(
+        &mut self,
+        class: SymbolId,
+        body: ScopeId,
+        member: &str,
+    ) -> bool {
+        let Some(fields) = self.local_raw(body, "_fields_", END) else {
+            return false;
+        };
+        let Binding::Variable(
+            Some(Expression {
+                kind: ExpressionKind::Sequence { items, list: true },
+                ..
+            }),
+            _,
+        ) = self.symbols[fields].binding
+        else {
+            return false;
+        };
+        if !items.iter().any(|field| {
+            matches!(&field.kind,
+            ExpressionKind::Sequence { items, list: false }
+                if matches!(items.first(), Some(Expression {
+                    kind: ExpressionKind::Text(name), ..
+                }) if name == member))
+        }) {
+            return false;
+        }
+        let symbol = &self.symbols[class];
+        self.unchanged_ctypes(symbol.scope, symbol.name.at)
+            && self.framework_class_role(class, &mut BTreeSet::new(), 0)
+                == Some(FrameworkClassRole::StdlibCtypesStructure)
+    }
+
+    pub(super) fn bounded_ctypes_array(&mut self, scope: ScopeId, class: &Definition) -> bool {
+        if class.has_class_keywords()
+            || !class.decorators.is_empty()
+            || !self.unchanged_ctypes(scope, class.name.at)
+        {
+            return false;
+        }
+        let Some(&id) = self
+            .by_location
+            .get(&(scope, class.name.at.line, class.name.at.column))
+        else {
+            return false;
+        };
+        let Binding::Definition(_, body) = self.symbols[id].binding else {
+            return false;
+        };
+        let (Some(element), Some(length)) = (
+            self.local(body, "_type_", END),
+            self.local(body, "_length_", END),
+        ) else {
+            return false;
+        };
+        !["_type_", "_length_", "__slots__"].into_iter().any(|name| {
+            self.class_discovery_write(id, name, self.scopes[scope].file)
+                .is_some()
+        }) && !self.binding_depends_on_branch(element, END)
+            && !self.binding_depends_on_branch(length, END)
+            && matches!(self.binding(element, END, 0), Value::Provider(provider)
+                if matches!(provider.as_str(), "ctypes.c_int" | "ctypes.c_uint32" | "ctypes.c_char"))
+            && matches!(self.symbols[length].binding,
+                Binding::Variable(Some(Expression { kind: ExpressionKind::Scalar(Some(value)), .. }), _)
+                    if *value >= 0)
+    }
+
+    pub(super) fn bounded_ctypes_pointee(
+        &mut self,
+        scope: ScopeId,
+        before: Location,
+        value: &Expression,
+    ) -> bool {
+        if !self.unchanged_ctypes(scope, before)
+            || self
+                .module_member_write("ctypes", "POINTER", (scope, before))
+                .is_some()
+        {
+            return false;
+        }
+        let Value::Callable(target) = self.probe_identity(scope, value, before) else {
+            return false;
+        };
+        let symbol = &self.symbols[target.target];
+        let Binding::Definition(class, _) = symbol.binding else {
+            return false;
+        };
+        let decl = symbol.scope;
+        self.is_class(target.target)
+            && !target.verified
+            && matches!(
+                self.framework_class_role(target.target, &mut BTreeSet::new(), 0),
+                Some(FrameworkClassRole::StdlibCtypesStructure)
+            )
+            && self.bounded_ctypes_layout(decl, class)
+    }
+
+    fn unchanged_ctypes(&self, scope: ScopeId, before: Location) -> bool {
+        self.discovery
+            .is_some_and(|discovery| discovery.top_level_module_absent("ctypes"))
+            && self
+                .imported_module_write("ctypes", (scope, before))
+                .is_none()
+            && ["Structure", "Union", "Array", "c_int", "c_uint32", "c_char"]
+                .into_iter()
+                .all(|name| {
+                    self.module_member_write("ctypes", name, (scope, before))
+                        .is_none()
+                })
     }
 
     fn collect_dispatch_declaration(
@@ -819,6 +1034,7 @@ impl Graph<'_> {
     fn collect_test_frameworks(&mut self) {
         let mut plugins = BTreeSet::new();
         let mut declarations = Vec::new();
+        let mut unittest_fixture_modules = BTreeMap::new();
         for file in 0..self.files.len() {
             let path = &self.files[file].path;
             if let Some(prefix) = pytest_conftest_prefix(path)
@@ -839,7 +1055,10 @@ impl Graph<'_> {
             {
                 continue;
             }
-            self.collect_unittest_module(file);
+            self.collect_unittest_module(file, &mut unittest_fixture_modules);
+        }
+        for (file, certain) in unittest_fixture_modules {
+            self.collect_module_test_fixtures(file, "unittest_discovery", certain);
         }
         while let Some(file) = declarations.pop() {
             let Some(binding) = self.local(file, "pytest_plugins", END) else {
@@ -871,9 +1090,20 @@ impl Graph<'_> {
                 _ => self.unresolved_pytest_plugins(file, binding),
             }
         }
+        let pytest_detected =
+            !plugins.is_empty() || (0..self.files.len()).any(|file| self.imports_pytest(file));
         for file in 0..self.files.len() {
             if !plugins.contains(&file) {
                 self.collect_possible_pytest_hooks(file);
+            }
+            if pytest_detected
+                && let Some(target) =
+                    self.static_pytest_hook(file, "pytest_configure", &["config"], false)
+            {
+                // A known hook signature can be retained as a declaration
+                // even when the project does not select this module as a plugin.
+                self.framework_declaration_whitelists
+                    .insert(target, "pytest_hook_declaration");
             }
         }
         for file in plugins {
@@ -886,8 +1116,12 @@ impl Graph<'_> {
         }
     }
 
-    fn collect_unittest_module(&mut self, file: ScopeId) {
-        let mut runnable = None;
+    fn collect_unittest_module(
+        &mut self,
+        file: ScopeId,
+        unittest_fixture_modules: &mut BTreeMap<ScopeId, bool>,
+    ) {
+        let mut pytest_module_fixtures = None;
         for (class, certain) in self.pytest_registrations(&self.scopes[file].names, "") {
             let Some(&role) = self.unittest_classes.get(&class.target) else {
                 continue;
@@ -960,8 +1194,40 @@ impl Graph<'_> {
             }
             let certain_case =
                 certain && (opaque_test || tests.iter().any(|(_, selected)| *selected));
-            runnable = Some(runnable.unwrap_or(false) || certain_case);
+            let symbol = &self.symbols[class.target];
+            let defining_file = self.scopes[symbol.scope].file;
+            let Binding::Definition(_, class_scope) = symbol.binding else {
+                unreachable!("discovery requires a class definition");
+            };
+            let module_overridden = self.scopes[class_scope]
+                .names
+                .get("__module__")
+                .is_some_and(|bindings| {
+                    bindings
+                        .iter()
+                        .any(|&id| !matches!(self.symbols[id].binding, Binding::Variable(None, _)))
+                })
+                || self
+                    .class_discovery_write(class.target, "__module__", file)
+                    .is_some();
+            if module_overridden {
+                self.scope_issue(
+                    defining_file,
+                    symbol.name.at,
+                    "unresolved_unittest_fixture_module",
+                    "unittest module fixtures depend on an overridden class __module__",
+                );
+            } else {
+                // unittest uses the concrete test class's __module__, even
+                // when the loader finds the class in another module.
+                *unittest_fixture_modules.entry(defining_file).or_default() |= certain_case;
+            }
             if self.is_pytest_file(file) {
+                if defining_file != file || module_overridden {
+                    // pytest's xUnit fixtures belong to its collection module.
+                    pytest_module_fixtures =
+                        Some(pytest_module_fixtures.unwrap_or(false) || certain_case);
+                }
                 self.pytest_unittest_cases
                     .entry(file)
                     .or_default()
@@ -995,32 +1261,36 @@ impl Graph<'_> {
                 }
             }
         }
-        if let Some(certain) = runnable {
-            for name in ["setUpModule", "tearDownModule"] {
-                let Some(bindings) = self.scopes[file].names.get(name) else {
+        if let Some(certain) = pytest_module_fixtures {
+            self.collect_module_test_fixtures(file, "pytest_xunit_fixture", certain);
+        }
+    }
+
+    fn collect_module_test_fixtures(&mut self, file: ScopeId, kind: &'static str, certain: bool) {
+        for name in ["setUpModule", "tearDownModule"] {
+            let Some(bindings) = self.scopes[file].names.get(name) else {
+                continue;
+            };
+            let bindings: Vec<_> = bindings
+                .iter()
+                .copied()
+                .filter(|&id| !matches!(self.symbols[id].binding, Binding::Variable(None, _)))
+                .collect();
+            for (method, selected) in self.callable_candidates(&bindings) {
+                let target = method.target;
+                if !self.unittest_callable(target) || self.is_coroutine(target) {
                     continue;
-                };
-                let bindings: Vec<_> = bindings
-                    .iter()
-                    .copied()
-                    .filter(|&id| !matches!(self.symbols[id].binding, Binding::Variable(None, _)))
-                    .collect();
-                for (method, selected) in self.callable_candidates(&bindings) {
-                    let target = method.target;
-                    if !self.unittest_callable(target) || self.is_coroutine(target) {
-                        continue;
-                    }
-                    self.read.extend(method.bindings);
-                    self.framework_root(
-                        target,
-                        if self.is_generator(target) {
-                            "generator_creation"
-                        } else {
-                            "unittest_discovery"
-                        },
-                        certain && selected,
-                    );
                 }
+                self.read.extend(method.bindings);
+                self.framework_root(
+                    target,
+                    if self.is_generator(target) {
+                        "generator_creation"
+                    } else {
+                        kind
+                    },
+                    certain && selected,
+                );
             }
         }
     }
@@ -1096,15 +1366,7 @@ impl Graph<'_> {
         if !(basename == "plugin.py"
             || basename.starts_with("pytest_")
             || basename.ends_with("_plugin.py"))
-            || self.modules.contains_key("pytest")
-            || !self.scopes[file].names.values().any(|bindings| {
-                let &[id] = self.effective_bindings(bindings) else {
-                    return false;
-                };
-                !self.conditional.contains_key(&id)
-                    && matches!(self.symbols[id].binding, Binding::Import(import)
-                        if import.level == 0 && import.module == "pytest" && import.member.is_none())
-            })
+            || !self.imports_pytest(file)
         {
             return;
         }
@@ -1138,6 +1400,19 @@ impl Graph<'_> {
         }
     }
 
+    fn imports_pytest(&self, file: ScopeId) -> bool {
+        !self.modules.contains_key("pytest")
+            && self.discovery.is_none_or(|project| project.top_level_module_absent("pytest"))
+            && self.scopes[file].names.values().any(|bindings| {
+                let &[id] = self.effective_bindings(bindings) else {
+                    return false;
+                };
+                !self.conditional.contains_key(&id)
+                    && matches!(self.symbols[id].binding, Binding::Import(import)
+                        if import.level == 0 && import.module == "pytest" && import.member.is_none())
+            })
+    }
+
     fn retain_possible_pytest_hooks(&mut self, scope: ScopeId, method: bool) -> bool {
         const HOOKS: &[(&str, &[&str])] = &[
             ("pytest_addhooks", &["pluginmanager"]),
@@ -1147,39 +1422,48 @@ impl Graph<'_> {
             ),
             ("pytest_cmdline_main", &["config"]),
             ("pytest_collection_finish", &["session"]),
+            ("pytest_configure", &["config"]),
             ("pytest_fixture_setup", &["fixturedef", "request"]),
             ("pytest_sessionfinish", &["session", "exitstatus"]),
         ];
         let mut found = false;
         for (name, arguments) in HOOKS {
-            let Some(bindings) = self.scopes[scope].names.get(name) else {
-                continue;
-            };
-            let &[target] = self.effective_bindings(bindings) else {
-                continue;
-            };
-            let Binding::Definition(definition, _) = self.symbols[target].binding else {
-                continue;
-            };
-            let expected = method
-                .then_some("self")
-                .into_iter()
-                .chain(arguments.iter().copied());
-            if definition.kind == DefinitionKind::Function
-                && definition.decorators.is_empty()
-                && definition.simple_positional_parameters
-                && definition
-                    .parameters
-                    .iter()
-                    .map(|name| name.text.as_str())
-                    .eq(expected)
-                && !self.conditional.contains_key(&target)
-            {
+            if let Some(target) = self.static_pytest_hook(scope, name, arguments, method) {
                 self.framework_root(target, "pytest_hook_candidate", false);
                 found = true;
             }
         }
         found
+    }
+
+    fn static_pytest_hook(
+        &self,
+        scope: ScopeId,
+        name: &str,
+        arguments: &[&str],
+        method: bool,
+    ) -> Option<SymbolId> {
+        let [target] = self.effective_bindings(self.scopes[scope].names.get(name)?) else {
+            return None;
+        };
+        let Binding::Definition(definition, _) = self.symbols[*target].binding else {
+            return None;
+        };
+        let expected = method
+            .then_some("self")
+            .into_iter()
+            .chain(arguments.iter().copied());
+        (definition.kind == DefinitionKind::Function
+            && (name != "pytest_configure" || !definition.is_generator)
+            && definition.decorators.is_empty()
+            && definition.simple_positional_parameters
+            && definition
+                .parameters
+                .iter()
+                .map(|name| name.text.as_str())
+                .eq(expected)
+            && !self.conditional.contains_key(target))
+        .then_some(*target)
     }
 
     fn collect_pytest_plugin(
@@ -1845,6 +2129,11 @@ impl Graph<'_> {
             .collect::<BTreeSet<_>>();
         let result = !kinds.is_empty()
             && kinds.into_iter().all(|kind| match kind {
+                source_provider_calls::LITERAL_TEXT_CALL => {
+                    matches!(self.symbols[owner].binding, Binding::Definition(method, _)
+                        if source_provider_calls::literal_text_method_parameter(method)
+                            .is_some_and(|input| position(input.at) == position(symbol.name.at)))
+                }
                 "django_path_converter" => {
                     let mut candidates = self
                         .django_converter
@@ -1915,7 +2204,11 @@ impl Graph<'_> {
                 || self.scopes[scope]
                     .owner
                     .is_some_and(|owner| self.conditional.contains_key(&owner));
-            let value = self.identity_with_dormant_declarations(scope, callback, before, 0);
+            let value = self
+                .django_autoreload_parameter_value(scope, callback, before)
+                .unwrap_or_else(|| {
+                    self.identity_with_dormant_declarations(scope, callback, before, 0)
+                });
             if let Some(invocation) = self.django_autoreload_invocation(value) {
                 let certainty = if conditional { "possible" } else { "certain" };
                 self.invoke(scope, invocation, "django_autoreload", certainty, at);
@@ -1999,9 +2292,14 @@ impl Graph<'_> {
                 caller: call.scope,
                 at: call.at,
                 implicit_receiver: false,
+                bound_class: None,
                 values,
                 forwarded: BTreeMap::new(),
+                fresh_text_dictionaries: BTreeSet::new(),
+                list_arguments: BTreeSet::new(),
+                unittest_methods: BTreeMap::new(),
                 fresh_provider: None,
+                fresh_scalar_receiver: None,
                 verified: false,
                 conditional: certainty != "certain" || self.branch_depth != 0,
                 arguments_bound,

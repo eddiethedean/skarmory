@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
+use std::cmp::Ordering;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsStr;
@@ -10,23 +11,34 @@ use std::path::{Path, PathBuf};
 
 use skarmory_python::Location;
 use skarmory_python::phase02::{
-    ComprehensionForm, ComprehensionIterator, Definition, DefinitionKind, DjangoBackendListEdit,
-    Expression, ExpressionKind, Import, Name, Statement, StatementKind,
+    Comparison, ComprehensionForm, ComprehensionIterator, Definition, DefinitionKind,
+    DictionaryElement, DjangoBackendListEdit, Expression, ExpressionKind, Import, Name,
+    SequenceElement, Statement, StatementKind, StringConversion, TypeParameter, is_private_name,
 };
 
-use super::config::{Entrypoint, FastapiRouterMode};
+use super::config::{CONFIGURED_ENTRYPOINT, Entrypoint, EntrypointSuppression, FastapiRouterMode};
 use super::{
-    Analysis, AnalyzedFile, Category, DefinitionContext, Evidence, Finding, WEAK_HELPER_FUNCTION,
+    Analysis, AnalyzedFile, Category, DefinitionContext, Evidence, Finding,
+    OPAQUE_CALLBACK_ARGUMENT, OPAQUE_EXPORT_CANDIDATE, OPTIONAL_IMPORT_FALLBACK,
+    SOURCE_FACTORY_METHOD, SOURCE_PROXY_METHOD, UNRESOLVED_CALLBACK, UNRESOLVED_RECEIVER,
+    WEAK_HELPER_FUNCTION,
 };
 use super::{external_classes, package_entrypoints, runtime_evidence};
 use crate::Issue;
 use crate::grep_verification::{self, Evidence as VerificationEvidence};
 
 mod aiohttp;
+mod callback_registries;
 mod celery;
 mod celery_routes;
+mod class_fields;
 mod class_parameter_calls;
+mod class_protocols;
+mod closed_type_registry;
+mod closures;
+mod cog;
 mod comprehension;
+mod deprecation;
 mod django_checks;
 mod django_choices;
 mod django_forms;
@@ -38,25 +50,56 @@ mod django_template_paths;
 mod django_templates;
 mod django_urls;
 mod django_views;
+mod dotted_registry;
 mod drf;
+mod external_protocols;
 mod fastapi;
 mod field_dispatch;
+mod finite_dictionary;
 mod flask;
+mod frame_locals;
 mod frameworks;
+mod futures;
 mod gin;
 mod gunicorn;
+mod instance_replacement;
+mod lazy_tables;
+mod lazy_type_imports;
+mod literal_mapping;
+mod literal_module_lookup;
 mod literal_text;
+mod local_namespaces;
+mod local_stdlib;
+mod logging_calls;
 mod logging_config;
 mod mcp_tools;
 mod metaclasses;
+mod mock_import_patch;
+mod module_attribute_proxy;
+mod module_import_timing;
 mod mutations;
+mod provider_factory;
+mod public_api;
 mod pydantic;
+mod read_only_registry;
 mod sanic;
+mod source_properties;
 mod source_provider_calls;
+mod source_registry;
 mod starlette;
+mod stubs;
+mod subclass_discovery;
+mod tensor_startup;
 mod terminal;
 mod traitlets;
+#[cfg(test)]
+mod type_parameter_tests;
+mod type_parameters;
+mod typing_generics;
+mod typing_protocols;
 mod wagtail;
+mod weakref_proxy;
+mod wildcard_registry;
 
 pub(super) use django_templates::TemplateProject;
 pub(super) use gin::GinProject;
@@ -72,11 +115,16 @@ const END: Location = Location {
 
 type SymbolId = usize;
 type ScopeId = usize;
+type DirectArgumentContext = (SymbolId, ScopeId, [usize; 2]);
+type GuardedParameterValueKey = (SymbolId, Option<DirectArgumentContext>);
 type Object = (usize, usize, usize);
+type ProjectLoaderCallIndex =
+    BTreeMap<ScopeId, BTreeMap<ScopeId, (Location, Location, SymbolId, SymbolId)>>;
 
 #[derive(Clone)]
 enum Value {
     Callable(Invocation),
+    SourceProperty(Invocation),
     Instance(SymbolId),
     Alternatives(Vec<Value>),
     ReceiverParameter(SymbolId),
@@ -84,11 +132,25 @@ enum Value {
     Coroutine(Invocation),
     ScheduledTask,
     Module(usize),
+    StubModule {
+        visible: ScopeId,
+        loaded: ScopeId,
+    },
     InitializedStdlibOs,
     CommandNamespace(ScopeId),
+    ModuleNamespace(ScopeId),
     CommandNamespaceGet(ScopeId),
     FrameworkCode(SymbolId),
     Provider(String),
+    TypingTypeVariable,
+    NativeTypeParameter(SymbolId),
+    NativeTypeParameters(SymbolId),
+    NativeTypeAlias(SymbolId),
+    TypingGenericAlias,
+    WarningPrintReplacement,
+    WarningsContext,
+    StdlibLogger,
+    StdlibLoggerInfo,
     Object(Object, ObjectKind),
     Method(Object, ObjectKind, String),
     DjangoInclude(Object),
@@ -116,13 +178,24 @@ enum Value {
     CeleryLogging(Object),
     CeleryBackend(Object),
     DeferredComprehension,
+    CallbackGenerator(Vec<Invocation>),
     ComprehensionResult,
     DeferredLambda,
-    Executor,
-    Submit,
+    Executor(bool),
+    Submit(bool),
+    Future(futures::Future),
+    FutureMethod(futures::Future, String),
+    EventLoop(Object),
+    EventLoopMethod(Object, String),
+    AssignedProperty(SymbolId, Option<SymbolId>),
+    UnittestDescription(Option<(SymbolId, String)>),
+    TwistedResource(Object),
+    TwistedPutChild(Object),
     Process(Box<Value>),
     Start(Box<Value>),
     Text(String),
+    UnknownText,
+    TextLines,
     ProjectPath(PathBuf),
     ResolveProjectPath(PathBuf),
     Bool(bool),
@@ -141,7 +214,10 @@ enum Value {
     Scalar,
     ConstantFunction,
     NullaryConstantFunction,
+    EmptyListFunction,
     IdentityFunction,
+    IdentityDefaultFunction(Box<Value>),
+    BoundIdentityFunction(SymbolId),
     IdentityDecoratorFactory,
     EmptyFlaskContextEntry,
     FlaskConfig,
@@ -152,7 +228,41 @@ enum Value {
     Unknown,
 }
 
+#[derive(PartialEq)]
+enum SetKey {
+    Text(String),
+    Number(i64),
+    None,
+}
+
+#[derive(Clone, Copy)]
+enum Formatting {
+    Default,
+    StrCall,
+    Conversion(StringConversion),
+}
+
 impl Value {
+    fn set_key(self, expression: &Expression) -> Option<SetKey> {
+        if let ExpressionKind::Scalar(Some(number)) = expression.kind {
+            return Some(SetKey::Number(number));
+        }
+        match self {
+            Self::Text(text) => Some(SetKey::Text(text)),
+            Self::Integer(value) => Some(SetKey::Number(value)),
+            Self::Bool(value) => Some(SetKey::Number(i64::from(value))),
+            Self::None => Some(SetKey::None),
+            _ => None,
+        }
+    }
+
+    fn has_builtin_set_hash(&self, expression: &Expression) -> bool {
+        matches!(expression.kind, ExpressionKind::Scalar(_))
+            || matches!(
+                self,
+                Self::Text(_) | Self::UnknownText | Self::Integer(_) | Self::Bool(_) | Self::None
+            )
+    }
     fn alternatives(values: Vec<Self>) -> Self {
         fn flatten(value: Value, flattened: &mut Vec<Value>) {
             match value {
@@ -190,6 +300,17 @@ impl Value {
                 values.iter().any(Self::may_contain_namespace)
             }
             Self::Alternatives(values) => values.iter().any(Self::may_contain_namespace),
+            Self::IdentityDefaultFunction(default) => default.may_contain_namespace(),
+            _ => false,
+        }
+    }
+
+    fn contains_callback_generator(&self) -> bool {
+        match self {
+            Self::CallbackGenerator(_) => true,
+            Self::Sequence(values) | Self::Mapping(values) | Self::Alternatives(values) => {
+                values.iter().any(Self::contains_callback_generator)
+            }
             _ => false,
         }
     }
@@ -197,12 +318,103 @@ impl Value {
     fn is_builtin_scalar(&self) -> bool {
         matches!(
             self,
-            Self::Scalar | Self::Bool(_) | Self::Text(_) | Self::None
+            Self::Scalar | Self::Bool(_) | Self::Text(_) | Self::UnknownText | Self::None
         )
     }
 
     fn is_builtin_scalar_or_iterable(&self) -> bool {
-        self.is_builtin_scalar() || matches!(self, Self::Range | Self::BuiltinIterable)
+        self.is_builtin_scalar()
+            || matches!(self, Self::Range | Self::BuiltinIterable | Self::TextLines)
+    }
+}
+
+fn isolated_static_eval_exec(
+    provider: &str,
+    arguments: &[Expression],
+    keywords: &[(String, Expression)],
+) -> bool {
+    if !matches!(provider, "builtins.eval" | "builtins.exec")
+        || !keywords.is_empty()
+        || arguments.len() != 3
+        || !matches!(arguments[1].kind, ExpressionKind::Dictionary(ref items) if items.is_empty())
+        || !matches!(arguments[2].kind, ExpressionKind::Dictionary(ref items) if items.is_empty())
+    {
+        return false;
+    }
+    let ExpressionKind::Text(source) = &arguments[0].kind else {
+        return false;
+    };
+    let arithmetic = |text: &str| {
+        !text.is_empty()
+            && text.bytes().any(|byte| byte.is_ascii_digit())
+            && text.bytes().all(|byte| {
+                byte.is_ascii_digit()
+                    || byte.is_ascii_whitespace()
+                    || matches!(byte, b'+' | b'-' | b'*' | b'/' | b'%' | b'(' | b')' | b'.')
+            })
+    };
+    match provider {
+        "builtins.eval" => arithmetic(source),
+        "builtins.exec" => {
+            let Some((target, value)) = source.split_once('=') else {
+                return false;
+            };
+            let target = target.trim();
+            let value = value.trim();
+            let identifier = target.as_bytes();
+            !target.is_empty()
+                && source.matches('=').count() == 1
+                && (identifier[0].is_ascii_alphabetic() || identifier[0] == b'_')
+                && identifier
+                    .iter()
+                    .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                && arithmetic(value)
+        }
+        _ => false,
+    }
+}
+
+fn bounded_text_file_open(arguments: &[Expression], keywords: &[(String, Expression)]) -> bool {
+    let [
+        Expression {
+            kind: ExpressionKind::Name(_),
+            ..
+        },
+    ] = arguments
+    else {
+        return false;
+    };
+    matches!(keywords,
+        [(name, Expression { kind: ExpressionKind::Text(encoding), .. })]
+            if name == "encoding" && encoding == "utf-8")
+}
+
+#[derive(Clone, Default)]
+struct FactoryReturns {
+    classes: BTreeSet<SymbolId>,
+    unresolved_alternative: bool,
+}
+
+impl FactoryReturns {
+    fn record(&mut self, value: &Value, phase03: bool) {
+        match value {
+            Value::Instance(class) => {
+                self.classes.insert(*class);
+            }
+            Value::Alternatives(values) => {
+                for value in values {
+                    self.record(value, phase03);
+                }
+            }
+            Value::Sequence(values) if phase03 => {
+                for value in values {
+                    self.record(value, phase03);
+                }
+            }
+            Value::ComprehensionResult if phase03 => self.unresolved_alternative = true,
+            value if value.contains_unknown() => self.unresolved_alternative = true,
+            _ => {}
+        }
     }
 }
 
@@ -215,12 +427,13 @@ struct NamespaceCopy {
     keywords: BTreeMap<String, Value>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 struct Invocation {
     target: SymbolId,
     receiver: Receiver,
     implicit_descriptor_receiver: bool,
     verified: bool,
+    reflected: bool,
 }
 
 impl Invocation {
@@ -230,6 +443,7 @@ impl Invocation {
             receiver: Receiver::Ordinary,
             implicit_descriptor_receiver: false,
             verified: false,
+            reflected: false,
         }
     }
 
@@ -242,18 +456,19 @@ impl Invocation {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum Receiver {
     Ordinary,
     Bound(SymbolId),
     Explicit(Option<SymbolId>),
+    ExplicitFresh(SymbolId),
 }
 
 impl Receiver {
     fn supplied(self) -> Option<SymbolId> {
         match self {
             Self::Ordinary => None,
-            Self::Bound(class) => Some(class),
+            Self::Bound(class) | Self::ExplicitFresh(class) => Some(class),
             Self::Explicit(class) => class,
         }
     }
@@ -313,6 +528,8 @@ enum FrameworkClassRole {
     SqlAlchemyModel,
     SqlModel,
     PydanticModel,
+    PackagingCommand,
+    TwistedResource,
     MarshmallowSchema,
 }
 
@@ -345,6 +562,7 @@ struct Scope<'a> {
     namespace_reads: BTreeMap<[usize; 2], NamespaceRead>,
     namespace_copy_cutoffs: BTreeMap<[usize; 2], [usize; 2]>,
     namespace_captures: OnceCell<Vec<SymbolId>>,
+    dictionary_proof: OnceCell<Option<finite_dictionary::DictionaryProof<'a>>>,
     namespace_exclusions: Vec<RangeInclusive<[usize; 2]>>,
     namespace_escape_exclusions: BTreeMap<[usize; 2], Vec<RangeInclusive<[usize; 2]>>>,
     edges: Vec<Edge>,
@@ -380,6 +598,8 @@ enum Binding<'a> {
         before: Location,
     },
     Parameter,
+    TypeParameter(&'a TypeParameter, SymbolId),
+    TypeAlias(&'a Expression),
     Deleted,
 }
 
@@ -389,10 +609,267 @@ enum LexicalBinding {
     Missing,
 }
 
+struct ConditionalBindings {
+    selected: BTreeSet<SymbolId>,
+    has_unbound_path: bool,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ImportErrorFlow {
+    Never,
+    Possible,
+    Always,
+}
+
+#[derive(Default)]
+struct ImportErrorOutcomes {
+    normal: bool,
+    import_error: bool,
+    other_exit: bool,
+}
+
+fn expression_may_raise_import_error(expression: &Expression) -> bool {
+    match &expression.kind {
+        ExpressionKind::Call { .. }
+        | ExpressionKind::SingleArgumentExpansion { .. }
+        | ExpressionKind::KeywordMappingCall { .. }
+        | ExpressionKind::RepeatedKeywordCall { .. }
+        | ExpressionKind::SliceRead { .. }
+        | ExpressionKind::ExpandedDictionary(_)
+        | ExpressionKind::ComparisonChain { .. }
+        | ExpressionKind::AugmentedAssignment { .. }
+        | ExpressionKind::StringConversion { .. }
+        | ExpressionKind::StaticStringFormat { .. }
+        | ExpressionKind::ForwardingCall { .. } => true,
+        ExpressionKind::Member(receiver, _)
+        | ExpressionKind::Not(receiver)
+        | ExpressionKind::Await(receiver)
+        | ExpressionKind::IdentityDefaultLambda(receiver)
+        | ExpressionKind::DeferredLambda(receiver) => expression_may_raise_import_error(receiver),
+        ExpressionKind::IntegerHexFormat { value, .. } => expression_may_raise_import_error(value),
+        ExpressionKind::Boolean { values, .. }
+        | ExpressionKind::Addition(values)
+        | ExpressionKind::Divide(values)
+        | ExpressionKind::RegistryProduct(values)
+        | ExpressionKind::BitwiseUnion(values)
+        | ExpressionKind::PercentFormat(values)
+        | ExpressionKind::SuffixSlice(values)
+        | ExpressionKind::PrefixSlice(values)
+        | ExpressionKind::Operands(values)
+        | ExpressionKind::Sequence { items: values, .. }
+        | ExpressionKind::Dictionary(values)
+        | ExpressionKind::FormattedString(values) => {
+            values.iter().any(expression_may_raise_import_error)
+        }
+        ExpressionKind::Compare { left, right, .. }
+        | ExpressionKind::OrderingComparison { left, right, .. }
+        | ExpressionKind::Subscript {
+            value: left,
+            index: right,
+        }
+        | ExpressionKind::Membership {
+            element: left,
+            container: right,
+            ..
+        } => expression_may_raise_import_error(left) || expression_may_raise_import_error(right),
+        ExpressionKind::Conditional {
+            test,
+            body,
+            otherwise,
+        } => {
+            expression_may_raise_import_error(test)
+                || expression_may_raise_import_error(body)
+                || expression_may_raise_import_error(otherwise)
+        }
+        ExpressionKind::NamedAssignment { value, .. } => expression_may_raise_import_error(value),
+        ExpressionKind::Comprehension { .. }
+        | ExpressionKind::SetLiteral(_)
+        | ExpressionKind::ExpandedSequence(_)
+        | ExpressionKind::OpaquePublicExportUpdate(_)
+        | ExpressionKind::ExceptionMatcher(_) => true,
+        ExpressionKind::Text(_)
+        | ExpressionKind::Name(_)
+        | ExpressionKind::IterationVariable(_)
+        | ExpressionKind::Bool(_)
+        | ExpressionKind::Scalar(_)
+        | ExpressionKind::None
+        | ExpressionKind::ConstantLambda
+        | ExpressionKind::NullaryConstantLambda
+        | ExpressionKind::DeferredBoolLambda
+        | ExpressionKind::RegistryDeferredLambda
+        | ExpressionKind::LiteralTextSet(_)
+        | ExpressionKind::TryOutcome
+        | ExpressionKind::DeferredCallbackLambda
+        | ExpressionKind::IdentityLambda
+        | ExpressionKind::SecondArgumentIdentityLambda
+        | ExpressionKind::VariadicIdentityFactoryLambda
+        | ExpressionKind::EmptyListComprehension
+        | ExpressionKind::IdentityDecoratorLambda => false,
+    }
+}
+
+fn import_error_flow(body: &[Statement], body_may_raise: bool) -> ImportErrorFlow {
+    fn statement_may_raise(statement: &Statement) -> bool {
+        match &statement.kind {
+            StatementKind::Import(_)
+            | StatementKind::ProviderWildcardImport(_)
+            | StatementKind::ProjectWildcardImport { .. }
+            | StatementKind::GuardedProjectImport { .. }
+            | StatementKind::TryImportError { .. }
+            | StatementKind::GuardedLazyUnpack { .. }
+            | StatementKind::With { .. }
+            | StatementKind::While { .. } => true,
+            StatementKind::Define(definition) => {
+                definition
+                    .decorators
+                    .iter()
+                    .any(expression_may_raise_import_error)
+                    || definition
+                        .defaults
+                        .iter()
+                        .any(expression_may_raise_import_error)
+            }
+            StatementKind::Assign {
+                value, annotation, ..
+            } => value
+                .iter()
+                .chain(annotation.iter())
+                .any(expression_may_raise_import_error),
+            StatementKind::AssignUnpack { value, .. }
+            | StatementKind::DjangoSettingsGlobalCall(value)
+            | StatementKind::DiscardedComprehension(value)
+            | StatementKind::Evaluate(value)
+            | StatementKind::Assert(value) => expression_may_raise_import_error(value),
+            StatementKind::AssignDjangoSettings { environment, value } => {
+                expression_may_raise_import_error(environment)
+                    || expression_may_raise_import_error(value)
+            }
+            StatementKind::If {
+                test,
+                body,
+                otherwise,
+            } => {
+                expression_may_raise_import_error(test)
+                    || body.iter().any(statement_may_raise)
+                    || otherwise.iter().any(statement_may_raise)
+            }
+            StatementKind::Return(value) | StatementKind::Raise(value) => {
+                value.iter().any(expression_may_raise_import_error)
+            }
+            _ => false,
+        }
+    }
+
+    fn import_error_raise(statement: &Statement) -> bool {
+        matches!(&statement.kind, StatementKind::Raise(Some(Expression {
+            kind: ExpressionKind::Call { function, arguments, keywords }, ..
+        })) if matches!(function.kind, ExpressionKind::Name(ref name) if name == "ImportError")
+            && arguments.is_empty() && keywords.is_empty())
+    }
+
+    fn suite_outcomes(body: &[Statement]) -> ImportErrorOutcomes {
+        let mut outcomes = ImportErrorOutcomes {
+            normal: true,
+            ..Default::default()
+        };
+        for statement in body {
+            if !outcomes.normal {
+                break;
+            }
+            let next = statement_outcomes(statement);
+            outcomes.import_error |= next.import_error;
+            outcomes.other_exit |= next.other_exit;
+            outcomes.normal = next.normal;
+        }
+        outcomes
+    }
+
+    fn statement_outcomes(statement: &Statement) -> ImportErrorOutcomes {
+        match &statement.kind {
+            StatementKind::Raise(value) => {
+                if import_error_raise(statement) {
+                    return ImportErrorOutcomes {
+                        import_error: true,
+                        ..Default::default()
+                    };
+                }
+                ImportErrorOutcomes {
+                    import_error: value
+                        .as_ref()
+                        .is_some_and(expression_may_raise_import_error),
+                    other_exit: true,
+                    ..Default::default()
+                }
+            }
+            StatementKind::Return(value) => ImportErrorOutcomes {
+                import_error: value
+                    .as_ref()
+                    .is_some_and(expression_may_raise_import_error),
+                other_exit: true,
+                ..Default::default()
+            },
+            StatementKind::If {
+                test,
+                body,
+                otherwise,
+            } => {
+                let selected = static_bool(test)
+                    .map(|enabled| suite_outcomes(if enabled { body } else { otherwise }));
+                let mut branches = if let Some(selected) = selected {
+                    selected
+                } else {
+                    let body = suite_outcomes(body);
+                    let otherwise = suite_outcomes(otherwise);
+                    ImportErrorOutcomes {
+                        normal: body.normal || otherwise.normal,
+                        import_error: body.import_error || otherwise.import_error,
+                        other_exit: body.other_exit || otherwise.other_exit,
+                    }
+                };
+                if expression_may_raise_import_error(test) {
+                    branches.import_error = true;
+                }
+                branches
+            }
+            _ => {
+                let may_raise_import = statement_may_raise(statement);
+                ImportErrorOutcomes {
+                    normal: true,
+                    import_error: may_raise_import,
+                    // Calls, context managers and class initialization can
+                    // fail with exceptions other than ImportError. Imports
+                    // are modeled as the caught ImportError case here.
+                    other_exit: match &statement.kind {
+                        StatementKind::Import(_)
+                        | StatementKind::ProviderWildcardImport(_)
+                        | StatementKind::ProjectWildcardImport { .. }
+                        | StatementKind::GuardedProjectImport { .. } => false,
+                        _ => may_raise_import,
+                    },
+                }
+            }
+        }
+    }
+
+    let outcomes = suite_outcomes(body);
+    if outcomes.import_error && !outcomes.normal && !outcomes.other_exit {
+        return ImportErrorFlow::Always;
+    }
+    if outcomes.import_error
+        || outcomes.normal && (body_may_raise || body.iter().any(statement_may_raise))
+    {
+        ImportErrorFlow::Possible
+    } else {
+        ImportErrorFlow::Never
+    }
+}
+
 struct Symbol<'a> {
     scope: ScopeId,
     name: &'a Name,
     binding: Binding<'a>,
+    stub_declaration: bool,
+    runtime_annotation_only: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -419,16 +896,40 @@ struct ReceiverCall {
     bounded_comparison: bool,
 }
 
+struct LiteralLoopLifetime {
+    scope: ScopeId,
+    at: Location,
+    call_at: Location,
+    member: String,
+    previous_receiver: Option<Value>,
+    receivers: Vec<Value>,
+    discarded_results: Vec<Value>,
+}
+
+#[derive(Clone)]
 struct DirectArguments {
     caller: ScopeId,
     at: Location,
     implicit_receiver: bool,
+    bound_class: Option<SymbolId>,
     values: BTreeMap<String, Value>,
     forwarded: BTreeMap<String, SymbolId>,
-    fresh_provider: Option<SymbolId>,
+    fresh_text_dictionaries: BTreeSet<String>,
+    list_arguments: BTreeSet<String>,
+    unittest_methods: BTreeMap<String, String>,
+    fresh_provider: Option<source_provider_calls::FreshProviderArgument>,
+    fresh_scalar_receiver: Option<SymbolId>,
     verified: bool,
     conditional: bool,
     arguments_bound: bool,
+}
+
+struct PassiveParameterCall {
+    owner: SymbolId,
+    parameter: String,
+    expected: String,
+    scope: ScopeId,
+    at: Location,
 }
 
 #[derive(Clone, Copy)]
@@ -475,12 +976,21 @@ struct PytestFixtureRequests<'a> {
     certain_case: bool,
 }
 
+#[derive(Clone, Copy)]
+struct LazyTemporary<'a> {
+    names: &'a [Name],
+    value: &'a Expression,
+    at: Location,
+}
+
 struct LazyBranch<'a> {
     scope: ScopeId,
     imports: &'a [Statement],
+    temporary: Option<LazyTemporary<'a>>,
     value: &'a Expression,
     at: Location,
     argument: Option<(SymbolId, &'a str)>,
+    table_target: Option<lazy_tables::LazyTableTarget<'a>>,
 }
 
 #[derive(Clone, Copy)]
@@ -489,6 +999,7 @@ enum ValueEvaluation<'a> {
     Lazy {
         execution_scope: Option<ScopeId>,
         argument: Option<(SymbolId, &'a str)>,
+        temporary: Option<LazyTemporary<'a>>,
     },
 }
 
@@ -565,7 +1076,7 @@ impl<'a> NestedPackages<'a> {
     fn index(files: &'a [AnalyzedFile]) -> Self {
         let packages: BTreeMap<_, _> = files
             .iter()
-            .filter(|file| file.is_package)
+            .filter(|file| file.is_package && file.is_runtime_module())
             .filter_map(|file| Some((Path::new(&file.path).parent()?, file.module.as_str())))
             .collect();
         let names: BTreeMap<_, _> = packages
@@ -612,9 +1123,14 @@ pub(super) struct FrameworkInputs<'a> {
     pub(super) templates: Option<&'a TemplateProject<'a>>,
     pub(super) gin: Option<&'a GinProject<'a>>,
     pub(super) discovery: Option<&'a crate::preview_source::Project>,
+    pub(super) explicit_file_discovery: Option<&'a crate::preview_source::Project>,
+    pub(super) partial_sources: bool,
+    pub(super) changed_file_report: bool,
+    pub(super) source_only_grep: bool,
     pub(super) external_classes: Option<&'a external_classes::ExternalClassIndex>,
     pub(super) unresolved_project_wildcards: bool,
     pub(super) wildcard_guards: Option<&'a super::wildcards::Guards>,
+    pub(super) wildcard_modules: Option<&'a BTreeSet<String>>,
     #[cfg(test)]
     pub(super) fastapi_call_event_limit: Option<usize>,
 }
@@ -631,9 +1147,32 @@ pub(super) fn analyze_with_verification(
     let mut graph = Graph {
         files,
         discovery: framework.discovery,
+        file_native_providers: framework.explicit_file_discovery.map_or_else(
+            BTreeSet::new,
+            |project| {
+                project.explicit_file_absent_providers(&[
+                    "abc",
+                    "asyncio",
+                    "ctypes",
+                    "enum",
+                    "functools",
+                    "typing",
+                    "typing_extensions",
+                    "unittest",
+                    "distutils",
+                    "pydantic",
+                    "pydantic_settings",
+                    "setuptools",
+                    "twisted",
+                ])
+            },
+        ),
         external_classes: framework.external_classes,
         wildcard_guards: framework.wildcard_guards,
+        wildcard_modules: framework.wildcard_modules,
+        read_only_registries: false,
         modules: BTreeMap::new(),
+        stub_modules: BTreeMap::new(),
         nested_packages: if phase03 {
             NestedPackages::index(files)
         } else {
@@ -642,43 +1181,108 @@ pub(super) fn analyze_with_verification(
         scopes: Vec::new(),
         symbols: Vec::new(),
         direct_submodule_imports: BTreeMap::new(),
+        exposed_export_lists: BTreeSet::new(),
+        exposed_lazy_tables: BTreeSet::new(),
+        explicit_lazy_table_access: phase03
+            && files
+                .iter()
+                .any(|file| file.facts.explicit_lazy_table_access),
         by_location: BTreeMap::new(),
+        type_parameters: BTreeMap::new(),
+        generic_base_owners: BTreeMap::new(),
+        annotation_scope: None,
+        conditional_frame_calls: BTreeSet::new(),
         read: BTreeSet::new(),
+        returned_callable_imports: BTreeSet::new(),
+        called_imports: BTreeSet::new(),
+        nonnull_bindings: Vec::new(),
+        guarded_parameter_values: BTreeMap::new(),
+        expression_reader: None,
+        wildcard_import_path: Vec::new(),
+        wildcard_reads: BTreeSet::new(),
         namespace_exports: BTreeMap::new(),
+        documentation_sources: BTreeMap::new(),
+        #[cfg(test)]
+        public_api_targets: BTreeSet::new(),
+        #[cfg(test)]
+        public_api_export_names: BTreeMap::new(),
+        source_registry_writers: BTreeMap::new(),
+        callback_registries: callback_registries::Model::default(),
+        dotted_registry: None,
+        factory_returns: BTreeMap::new(),
+        factory_return_expressions: BTreeMap::new(),
         direct: BTreeSet::new(),
         conditional: BTreeMap::new(),
         conditional_groups: BTreeMap::new(),
+        conditional_test_groups: BTreeMap::new(),
+        conditional_outcomes: BTreeMap::new(),
+        optional_import_groups: BTreeMap::new(),
+        optional_import_fallbacks: BTreeMap::new(),
+        optional_import_reexports: BTreeSet::new(),
         next_conditional_group: 0,
         evaluated_module_booleans: BTreeMap::new(),
         branch_depth: 0,
         dormant_classes: BTreeSet::new(),
+        transparent_guarded_definitions: BTreeSet::new(),
         subclassed: BTreeSet::new(),
+        subclass_lookups: Vec::new(),
+        project_loader_targets: BTreeMap::new(),
+        project_loader_calls: BTreeMap::new(),
+        non_crediting_loader_files: BTreeSet::new(),
+        non_crediting_external_class_files: BTreeSet::new(),
+        #[cfg(test)]
+        module_loader_target_audit: BTreeMap::new(),
+        caller_frame_reads: Vec::new(),
+        literal_global_reads: Vec::new(),
+        local_stdlib_wrappers: local_stdlib::Wrappers::default(),
         instance_receivers: BTreeMap::new(),
+        fresh_explicit_receiver_methods: BTreeSet::new(),
         class_invocations: Vec::new(),
         atexit_receivers: BTreeMap::new(),
         method_receivers: BTreeMap::new(),
         receiver_calls: Vec::new(),
         fresh_field_calls: BTreeMap::new(),
         fresh_field_invocations: Vec::new(),
+        source_property_invocations: Vec::new(),
         constructor_hook_stores: Vec::new(),
         source_provider_calls: BTreeMap::new(),
+        shutdown_provider_calls: BTreeMap::new(),
+        source_factory_method_calls: Vec::new(),
+        unpacked_source_provider_calls: BTreeSet::new(),
         source_provider_invalidated: None,
         source_provider_opaque_arguments: BTreeSet::new(),
         resolved_receiver_calls: BTreeSet::new(),
         receiver_call_issues: BTreeSet::new(),
+        entrypoint_suppressions: BTreeMap::new(),
         issues: Vec::new(),
         scope_issues: Vec::new(),
         probing_identity: false,
+        ignore_bounded_direct_parameter_values: false,
         check_dormant_declarations: false,
         nested_lazy_imports: Vec::new(),
+        lazy_type_imports: BTreeSet::new(),
+        type_only_imports: BTreeSet::new(),
         uncertainties: Vec::new(),
         fixtures: BTreeMap::new(),
         direct_arguments: BTreeMap::new(),
+        direct_argument_context: None,
+        static_parameter_incomplete_methods: BTreeSet::new(),
+        unmodeled_static_parameter_method_calls: BTreeSet::new(),
+        passive_parameter_calls: Vec::new(),
+        #[cfg(test)]
+        module_loader_contracts: Vec::new(),
+        #[cfg(test)]
+        direct_argument_audit: Vec::new(),
         executor_arguments: BTreeMap::new(),
         parameter_calls: Vec::new(),
+        dictionary_parameter_reads: Vec::new(),
+        text_parameter_calls: Vec::new(),
+        protocol_parameters: BTreeMap::new(),
         static_parameter_calls: Vec::new(),
+        module_proxy_getters: BTreeMap::new(),
         closed_class_replacements: None,
         class_argument_consumers: BTreeMap::new(),
+        class_field_uses: class_fields::Uses::default(),
         has_ordering_hooks: false,
         has_equality_hooks: false,
         has_hash_hooks: false,
@@ -687,22 +1291,50 @@ pub(super) fn analyze_with_verification(
         has_format_hooks: false,
         has_iteration_hooks: false,
         iteration_locals: Vec::new(),
+        comprehension_depth: 0,
+        literal_loop_targets: BTreeSet::new(),
+        literal_loop_lifetimes: Vec::new(),
+        literal_mapping_reads: Vec::new(),
         grep_verify: verification.is_some(),
+        resolve_dynamic_calls: verification.is_some() || framework.source_only_grep,
         dynamic_references: BTreeSet::new(),
+        grep_import_declarations: BTreeMap::new(),
         phase03,
+        full_phase03_sources: phase03 && !framework.partial_sources,
+        logging_calls: logging_calls::Calls::default(),
+        guarded_import_members: BTreeMap::new(),
+        tensor_startup: None,
         terminal_proofs: entrypoints.is_empty()
             && package_entrypoints.is_none_or(|snapshot| snapshot.entries.is_empty())
             && runtime.is_none_or(|snapshot| snapshot.observations.is_empty()),
         failed_terminal_modules: BTreeSet::new(),
+        terminal_module_lookup_bodies: BTreeSet::new(),
         failed_flask_provider_initializers: BTreeMap::new(),
         failed_flask_import_initializers: BTreeMap::new(),
         flask_initializer_probe_cutoffs: BTreeMap::new(),
         mutations: mutations::Mutations::default(),
         metaclasses: BTreeMap::new(),
         framework_lifecycle: Vec::new(),
-        framework_class_whitelists: BTreeMap::new(),
+        framework_declaration_whitelists: BTreeMap::new(),
         framework_roots: Vec::new(),
         framework_fields: BTreeSet::new(),
+        declaration_contracts: BTreeMap::new(),
+        class_global_symbols: BTreeSet::new(),
+        future_callbacks: BTreeMap::new(),
+        default_executor: None,
+        future_callback_parameters: BTreeMap::new(),
+        future_exception_continuations: BTreeMap::new(),
+        future_decorated: BTreeSet::new(),
+        assigned_property_getters: BTreeMap::new(),
+        completed_futures: BTreeMap::new(),
+        asyncio_callbacks: Vec::new(),
+        event_loop_turns: BTreeMap::new(),
+        twisted_events: Vec::new(),
+        closed_event_loops: BTreeMap::new(),
+        deferred_metadata_reads: Vec::new(),
+        deferred_text_formatting: Vec::new(),
+        subclass_stores: field_dispatch::SubclassStores::default(),
+        typed_override_methods: BTreeSet::new(),
         pydantic_serialization: pydantic::Serialization::default(),
         mcp_registrations: BTreeMap::new(),
         gin_registrations: BTreeMap::new(),
@@ -722,6 +1354,7 @@ pub(super) fn analyze_with_verification(
         django_view_arguments: BTreeMap::new(),
         django_failed_view_initializers: BTreeMap::new(),
         django_globals: django_globals::Globals::default(),
+        closure_registries: BTreeMap::new(),
         rejected_django_callbacks: BTreeSet::new(),
         django_converter: frameworks::DjangoConverter::default(),
         django_autoreload_wrappers: Vec::new(),
@@ -750,7 +1383,14 @@ pub(super) fn analyze_with_verification(
         graph.push_scope(file, None, None, &source.facts.body);
     }
     for (file, source) in files.iter().enumerate() {
-        if graph.modules.insert(source.module.as_str(), file).is_some() {
+        let modules = if source.is_stub() {
+            &mut graph.stub_modules
+        } else if source.is_runtime_module() {
+            &mut graph.modules
+        } else {
+            continue;
+        };
+        if modules.insert(source.module.as_str(), file).is_some() {
             graph.issue(
                 file,
                 Location { line: 1, column: 1 },
@@ -759,8 +1399,18 @@ pub(super) fn analyze_with_verification(
             );
         }
     }
+    graph.tensor_startup = graph.closed_tensor_startup();
     for (file, source) in files.iter().enumerate() {
         graph.index(file, &source.facts.body);
+    }
+    if let Some(binding) = graph
+        .tensor_startup
+        .as_ref()
+        .and_then(|startup| startup.launcher_import(&graph))
+    {
+        // The launcher import is the action that executes the named
+        // initializer. Removing it would discard the proved work.
+        graph.read.insert(binding);
     }
     if framework.unresolved_project_wildcards {
         // An unresolved star import may add or replace arbitrary bindings.
@@ -775,6 +1425,7 @@ pub(super) fn analyze_with_verification(
     }
     if phase03 {
         graph.index_logging_os_initializers();
+        graph.index_logging_calls();
     }
     for symbol in &graph.symbols {
         if graph.scopes[symbol.scope]
@@ -797,20 +1448,39 @@ pub(super) fn analyze_with_verification(
     if phase03 {
         graph.index_metaclasses();
         graph.index_framework_mutations();
+        graph.index_lazy_type_imports();
+        graph.read_only_registries = graph.closed_read_only_registries();
     }
     graph.index_base_classes();
     if phase03 {
+        graph.index_typing_protocols();
+        graph.default_executor = graph.index_default_executor();
+        graph.index_property_declarations();
         graph.index_django_global_writes();
         graph.index_failed_flask_provider_initializers();
         graph.index_failed_django_view_initializers();
         graph.index_flask_context();
+        graph.index_callback_registries();
+        graph.index_dotted_registry();
     }
-    for scope in 0..graph.scopes.len() {
-        let body = graph.scopes[scope].body;
-        graph.suite(scope, body);
+    let leaf_registry_trace = entrypoints.is_empty()
+        && package_entrypoints.is_none_or(|snapshot| snapshot.entries.is_empty())
+        && runtime.is_some_and(|snapshot| graph.registry_trace_is_leaf_only(snapshot));
+    if !graph.prove_closed_type_registries(leaf_registry_trace) {
+        for scope in 0..graph.scopes.len() {
+            let body = graph.scopes[scope].body;
+            if !graph.consume_dotted_registry(scope) {
+                graph.suite(scope, body);
+            }
+        }
     }
     if phase03 {
+        graph.check_literal_loop_lifetimes();
+        graph.resolve_protocol_metadata();
+        graph.resolve_twisted_registrations();
+        graph.resolve_asyncio_callbacks();
         graph.resolve_fresh_field_invocations();
+        graph.resolve_source_property_invocations();
         graph.collect_logging_configs();
         graph.collect_django_converter_wrappers();
         graph.index_fastapi_parameter_routes();
@@ -877,59 +1547,148 @@ pub(super) fn analyze_with_verification(
             graph.runtime_roots(snapshot, &mut roots, &mut possible_roots)
         });
     graph.report_failed_terminal_module_consumers();
-    let mut analysis = graph.finish(roots, possible_roots, verification, framework.templates);
+    graph.report_class_global_reads();
+    #[cfg(test)]
+    let public_api_targets = std::mem::take(&mut graph.public_api_targets);
+    #[cfg(test)]
+    let public_api_export_names = std::mem::take(&mut graph.public_api_export_names);
+    let static_import_graph = (phase03
+        && framework.discovery.is_some()
+        && !framework.partial_sources
+        && !framework.changed_file_report)
+        .then(|| graph.static_import_graph(package_entrypoints));
+    let mut analysis = graph.finish(
+        roots,
+        possible_roots,
+        verification,
+        framework.templates,
+        framework.partial_sources,
+        framework.changed_file_report,
+    );
     analysis.runtime_evidence = observed;
     analysis.runtime_evidence_issues = rejected;
+    analysis.static_import_graph = static_import_graph;
+    #[cfg(test)]
+    {
+        analysis.public_api_targets = public_api_targets;
+        analysis.public_api_export_names = public_api_export_names;
+    }
     analysis
 }
 
 struct Graph<'a> {
+    type_parameters: BTreeMap<SymbolId, Vec<SymbolId>>,
+    generic_base_owners: BTreeMap<(ScopeId, [usize; 2]), SymbolId>,
+    annotation_scope: Option<(ScopeId, SymbolId)>,
     files: &'a [AnalyzedFile],
     discovery: Option<&'a crate::preview_source::Project>,
+    file_native_providers: BTreeSet<&'static str>,
     external_classes: Option<&'a external_classes::ExternalClassIndex>,
     wildcard_guards: Option<&'a super::wildcards::Guards>,
+    wildcard_modules: Option<&'a BTreeSet<String>>,
+    read_only_registries: bool,
+    expression_reader: Option<ScopeId>,
+    wildcard_import_path: Vec<SymbolId>,
+    wildcard_reads: BTreeSet<(ScopeId, SymbolId, bool)>,
     modules: BTreeMap<&'a str, usize>,
+    stub_modules: BTreeMap<&'a str, ScopeId>,
     nested_packages: NestedPackages<'a>,
     scopes: Vec<Scope<'a>>,
     symbols: Vec<Symbol<'a>>,
     direct_submodule_imports: BTreeMap<usize, Vec<SymbolId>>,
+    exposed_export_lists: BTreeSet<ScopeId>,
+    exposed_lazy_tables: BTreeSet<ScopeId>,
+    explicit_lazy_table_access: bool,
     by_location: BTreeMap<(ScopeId, usize, usize), SymbolId>,
+    conditional_frame_calls: BTreeSet<(ScopeId, [usize; 2])>,
     read: BTreeSet<SymbolId>,
+    returned_callable_imports: BTreeSet<SymbolId>,
+    called_imports: BTreeSet<SymbolId>,
+    nonnull_bindings: Vec<BTreeSet<SymbolId>>,
+    guarded_parameter_values: BTreeMap<GuardedParameterValueKey, Value>,
     namespace_exports: BTreeMap<ScopeId, Vec<Export>>,
+    documentation_sources: BTreeMap<SymbolId, BTreeSet<String>>,
+    #[cfg(test)]
+    public_api_targets: BTreeSet<String>,
+    #[cfg(test)]
+    public_api_export_names: BTreeMap<String, Vec<String>>,
+    source_registry_writers: BTreeMap<SymbolId, (ScopeId, Location)>,
+    callback_registries: callback_registries::Model,
+    dotted_registry: Option<dotted_registry::PackageFactory>,
+    factory_returns: BTreeMap<SymbolId, FactoryReturns>,
+    factory_return_expressions: BTreeMap<SymbolId, Vec<(ScopeId, [usize; 2])>>,
     direct: BTreeSet<SymbolId>,
     conditional: BTreeMap<SymbolId, Vec<RangeInclusive<[usize; 2]>>>,
     conditional_groups: BTreeMap<SymbolId, Vec<(usize, bool)>>,
+    conditional_test_groups: BTreeMap<(ScopeId, [usize; 2]), usize>,
+    conditional_outcomes: BTreeMap<usize, BTreeSet<bool>>,
+    optional_import_groups: BTreeMap<usize, &'a Expression>,
+    optional_import_fallbacks: BTreeMap<SymbolId, String>,
+    optional_import_reexports: BTreeSet<String>,
     next_conditional_group: usize,
     evaluated_module_booleans: BTreeMap<SymbolId, bool>,
     branch_depth: usize,
     dormant_classes: BTreeSet<SymbolId>,
+    transparent_guarded_definitions: BTreeSet<SymbolId>,
     subclassed: BTreeSet<SymbolId>,
+    subclass_lookups: Vec<subclass_discovery::Lookup>,
+    project_loader_targets: BTreeMap<ScopeId, BTreeMap<ScopeId, SymbolId>>,
+    project_loader_calls: ProjectLoaderCallIndex,
+    non_crediting_loader_files: BTreeSet<usize>,
+    non_crediting_external_class_files: BTreeSet<usize>,
+    #[cfg(test)]
+    module_loader_target_audit: BTreeMap<ScopeId, BTreeSet<ScopeId>>,
+    caller_frame_reads: Vec<frame_locals::Read>,
+    literal_global_reads: Vec<local_namespaces::GlobalRead>,
+    local_stdlib_wrappers: local_stdlib::Wrappers,
     instance_receivers: BTreeMap<SymbolId, SymbolId>,
+    fresh_explicit_receiver_methods: BTreeSet<SymbolId>,
     class_invocations: Vec<ClassInvocation>,
     atexit_receivers: BTreeMap<ScopeId, Vec<(Edge, SymbolId)>>,
     method_receivers: BTreeMap<SymbolId, BTreeSet<SymbolId>>,
     receiver_calls: Vec<ReceiverCall>,
     fresh_field_calls: BTreeMap<SymbolId, Location>,
     fresh_field_invocations: Vec<field_dispatch::FreshFieldInvocation>,
+    source_property_invocations: Vec<source_properties::SourcePropertyInvocation>,
     constructor_hook_stores: Vec<field_dispatch::ConstructorHookStore>,
     source_provider_calls: BTreeMap<SymbolId, source_provider_calls::SourceProviderCall<'a>>,
+    shutdown_provider_calls: BTreeMap<SymbolId, source_provider_calls::ShutdownProviderCall>,
+    source_factory_method_calls: Vec<provider_factory::FactoryMethodCall>,
+    unpacked_source_provider_calls: BTreeSet<(ScopeId, [usize; 2])>,
     source_provider_invalidated: Option<BTreeSet<SymbolId>>,
     source_provider_opaque_arguments: BTreeSet<SymbolId>,
     resolved_receiver_calls: BTreeSet<(usize, SymbolId)>,
     receiver_call_issues: BTreeSet<usize>,
+    entrypoint_suppressions: BTreeMap<SymbolId, EntrypointSuppression>,
     issues: Vec<Issue>,
     scope_issues: Vec<(ScopeId, Issue)>,
     probing_identity: bool,
+    ignore_bounded_direct_parameter_values: bool,
     check_dormant_declarations: bool,
     nested_lazy_imports: Vec<(ScopeId, &'a [Statement])>,
+    lazy_type_imports: BTreeSet<SymbolId>,
+    type_only_imports: BTreeSet<SymbolId>,
     uncertainties: Vec<Issue>,
     fixtures: BTreeMap<SymbolId, PytestFixture>,
     direct_arguments: BTreeMap<SymbolId, Vec<DirectArguments>>,
+    direct_argument_context: Option<DirectArgumentContext>,
+    static_parameter_incomplete_methods: BTreeSet<SymbolId>,
+    unmodeled_static_parameter_method_calls: BTreeSet<SymbolId>,
+    passive_parameter_calls: Vec<PassiveParameterCall>,
+    #[cfg(test)]
+    module_loader_contracts: Vec<(String, bool, bool)>,
+    #[cfg(test)]
+    direct_argument_audit: Vec<(String, bool, BTreeMap<String, String>)>,
     executor_arguments: BTreeMap<SymbolId, Vec<DirectArguments>>,
     parameter_calls: Vec<ParameterCall>,
+    dictionary_parameter_reads: Vec<ParameterCall>,
+    text_parameter_calls: Vec<ParameterCall>,
+    protocol_parameters: BTreeMap<SymbolId, class_protocols::Argument>,
     static_parameter_calls: Vec<class_parameter_calls::StaticParameterCall>,
+    module_proxy_getters: BTreeMap<SymbolId, (ScopeId, Location)>,
     closed_class_replacements: Option<BTreeSet<SymbolId>>,
     class_argument_consumers: BTreeMap<SymbolId, BTreeSet<(ScopeId, SymbolId)>>,
+    class_field_uses: class_fields::Uses,
     has_ordering_hooks: bool,
     has_equality_hooks: bool,
     has_hash_hooks: bool,
@@ -938,20 +1697,48 @@ struct Graph<'a> {
     has_format_hooks: bool,
     has_iteration_hooks: bool,
     iteration_locals: Vec<([usize; 2], Value)>,
+    comprehension_depth: usize,
+    literal_loop_targets: BTreeSet<(ScopeId, &'a str)>,
+    literal_loop_lifetimes: Vec<LiteralLoopLifetime>,
+    literal_mapping_reads: Vec<literal_mapping::MappingRead>,
     grep_verify: bool,
+    resolve_dynamic_calls: bool,
     dynamic_references: BTreeSet<(ScopeId, SymbolId, usize, usize)>,
+    grep_import_declarations: BTreeMap<SymbolId, SymbolId>,
     phase03: bool,
+    full_phase03_sources: bool,
+    tensor_startup: Option<tensor_startup::Startup>,
+    logging_calls: logging_calls::Calls,
+    guarded_import_members: BTreeMap<String, BTreeSet<String>>,
     terminal_proofs: bool,
     failed_terminal_modules: BTreeSet<ScopeId>,
+    terminal_module_lookup_bodies: BTreeSet<ScopeId>,
     failed_flask_provider_initializers: BTreeMap<ScopeId, Location>,
     failed_flask_import_initializers: BTreeMap<ScopeId, Location>,
     flask_initializer_probe_cutoffs: BTreeMap<ScopeId, Location>,
     mutations: mutations::Mutations,
     metaclasses: BTreeMap<SymbolId, metaclasses::ClassCreation>,
     framework_lifecycle: Vec<(SymbolId, SymbolId, &'static str)>,
-    framework_class_whitelists: BTreeMap<SymbolId, &'static str>,
+    framework_declaration_whitelists: BTreeMap<SymbolId, &'static str>,
     framework_roots: Vec<Edge>,
     framework_fields: BTreeSet<SymbolId>,
+    declaration_contracts: BTreeMap<SymbolId, &'static str>,
+    class_global_symbols: BTreeSet<SymbolId>,
+    future_callbacks: BTreeMap<futures::Future, Vec<SymbolId>>,
+    default_executor: Option<futures::DefaultExecutor<'a>>,
+    future_callback_parameters: BTreeMap<SymbolId, Option<futures::Future>>,
+    future_exception_continuations: BTreeMap<SymbolId, (futures::Future, Location)>,
+    future_decorated: BTreeSet<SymbolId>,
+    assigned_property_getters: BTreeMap<SymbolId, Option<Invocation>>,
+    completed_futures: BTreeMap<futures::Future, (futures::Completion, Location)>,
+    asyncio_callbacks: Vec<(ScopeId, Location, SymbolId, futures::Future)>,
+    event_loop_turns: BTreeMap<Object, Vec<Location>>,
+    twisted_events: Vec<class_protocols::TwistedEvent>,
+    closed_event_loops: BTreeMap<Object, Location>,
+    deferred_metadata_reads: Vec<ParameterCall>,
+    deferred_text_formatting: Vec<ParameterCall>,
+    subclass_stores: field_dispatch::SubclassStores,
+    typed_override_methods: BTreeSet<SymbolId>,
     pydantic_serialization: pydantic::Serialization,
     mcp_registrations: BTreeMap<(Object, String), Vec<mcp_tools::Registration>>,
     gin_registrations: BTreeMap<String, Vec<gin::Registration>>,
@@ -971,6 +1758,7 @@ struct Graph<'a> {
     django_view_arguments: django_views::ViewRouteArguments,
     django_failed_view_initializers: BTreeMap<ScopeId, Location>,
     django_globals: django_globals::Globals,
+    closure_registries: BTreeMap<SymbolId, closures::RegistryUse>,
     rejected_django_callbacks: BTreeSet<SymbolId>,
     django_converter: frameworks::DjangoConverter,
     django_autoreload_wrappers: Vec<frameworks::DjangoParameterRegistration>,
@@ -1011,6 +1799,7 @@ impl<'a> Graph<'a> {
             namespace_reads: BTreeMap::new(),
             namespace_copy_cutoffs: BTreeMap::new(),
             namespace_captures: OnceCell::new(),
+            dictionary_proof: OnceCell::new(),
             namespace_exclusions: Vec::new(),
             namespace_escape_exclusions: BTreeMap::new(),
             edges: Vec::new(),
@@ -1033,17 +1822,24 @@ impl<'a> Graph<'a> {
     }
 
     fn bind(&mut self, scope: ScopeId, name: &'a Name, binding: Binding<'a>) -> SymbolId {
-        let id = self.symbols.len();
-        self.symbols.push(Symbol {
-            scope,
-            name,
-            binding,
-        });
+        let id = self.define(scope, name, binding);
         self.scopes[scope]
             .names
             .entry(&name.text)
             .or_default()
             .push(id);
+        id
+    }
+
+    fn define(&mut self, scope: ScopeId, name: &'a Name, binding: Binding<'a>) -> SymbolId {
+        let id = self.symbols.len();
+        self.symbols.push(Symbol {
+            scope,
+            name,
+            binding,
+            stub_declaration: false,
+            runtime_annotation_only: false,
+        });
         if !matches!(self.symbols[id].binding, Binding::Import(import) if import.wildcard_member) {
             self.by_location
                 .insert((scope, name.at.line, name.at.column), id);
@@ -1053,9 +1849,28 @@ impl<'a> Graph<'a> {
 
     fn index(&mut self, scope: ScopeId, body: &'a [Statement]) {
         for statement in body {
+            let file = self.scopes[scope].file;
+            let stub_declaration = self.files[file]
+                .facts
+                .stub_declarations
+                .contains(&position(statement.at));
             match &statement.kind {
                 StatementKind::Define(definition) => {
-                    let file = self.scopes[scope].file;
+                    for expression in definition
+                        .decorators
+                        .iter()
+                        .chain(&definition.defaults)
+                        .chain(&definition.annotations)
+                        .chain(&definition.bases)
+                        .chain(&definition.metaclass)
+                    {
+                        self.index_named_expression_bindings(scope, expression);
+                    }
+                    if let (Some(name), [value]) =
+                        (&definition.default_binding, definition.defaults.as_slice())
+                    {
+                        self.bind(scope, name, Binding::Variable(Some(value), statement.at));
+                    }
                     let id = self.symbols.len();
                     let child = self.push_scope(file, Some(scope), Some(id), &definition.body);
                     self.bind(
@@ -1063,10 +1878,27 @@ impl<'a> Graph<'a> {
                         &definition.name,
                         Binding::Definition(definition, child),
                     );
+                    self.symbols[id].stub_declaration = stub_declaration;
+                    self.index_type_parameters(id, child, &definition.type_parameters);
+                    if !definition.type_parameters.is_empty() {
+                        for base in &definition.bases {
+                            self.generic_base_owners
+                                .insert((scope, position(base.at)), id);
+                        }
+                    }
                     for parameter in &definition.parameters {
-                        self.bind(child, parameter, Binding::Parameter);
+                        let id = self.bind(child, parameter, Binding::Parameter);
+                        self.symbols[id].stub_declaration = stub_declaration;
                     }
                     self.index(child, &definition.body);
+                }
+                StatementKind::TypeAlias {
+                    name,
+                    type_parameters,
+                    value,
+                } => {
+                    let id = self.bind(scope, name, Binding::TypeAlias(value));
+                    self.index_type_parameters(id, scope, type_parameters);
                 }
                 StatementKind::Import(import) => {
                     self.bind(scope, &import.local, Binding::Import(import));
@@ -1081,6 +1913,29 @@ impl<'a> Graph<'a> {
                 {
                     self.index(scope, fallback);
                 }
+                StatementKind::GuardedProjectImport {
+                    import,
+                    raises_import_error,
+                    fallback,
+                    otherwise,
+                } if self.proven_guarded_project_import(
+                    scope,
+                    statement.at,
+                    import,
+                    *raises_import_error,
+                ) =>
+                {
+                    self.register_guarded_project_import(scope, import, *raises_import_error);
+                    self.index(scope, std::slice::from_ref(import));
+                    self.index(
+                        scope,
+                        if *raises_import_error {
+                            fallback
+                        } else {
+                            otherwise
+                        },
+                    );
+                }
                 StatementKind::ProviderWildcardImport(imports)
                     if self.supported_provider_wildcard(scope, statement.at, imports) =>
                 {
@@ -1093,24 +1948,69 @@ impl<'a> Graph<'a> {
                         self.bind(scope, &import.local, Binding::Import(import));
                     }
                 }
-                StatementKind::Assign { names, value, .. } => {
+                StatementKind::Assign {
+                    names,
+                    value,
+                    annotation,
+                } => {
+                    // A runtime module annotation is a source declaration, but
+                    // it does not replace a binding in the module namespace.
+                    let runtime_annotation_only = self.phase03
+                        && scope == file
+                        && value.is_none()
+                        && annotation.is_some()
+                        && !stub_declaration;
+                    if let Some(value) = value {
+                        self.index_named_expression_bindings(scope, value);
+                    }
                     for name in names {
-                        self.bind(scope, name, Binding::Variable(value.as_ref(), statement.at));
+                        let binding = Binding::Variable(value.as_ref(), statement.at);
+                        let id = if runtime_annotation_only {
+                            self.define(scope, name, binding)
+                        } else {
+                            self.bind(scope, name, binding)
+                        };
+                        self.symbols[id].stub_declaration = stub_declaration;
+                        self.symbols[id].runtime_annotation_only = runtime_annotation_only;
+                    }
+                }
+                StatementKind::SetClassGlobal { name, value } => {
+                    self.index_named_expression_bindings(scope, value);
+                    // A class-suite global store contributes a module source
+                    // definition. Its value depends on executing the class.
+                    let id = self.bind(
+                        self.scopes[scope].file,
+                        name,
+                        Binding::Variable(None, statement.at),
+                    );
+                    self.class_global_symbols.insert(id);
+                }
+                StatementKind::GuardedLazyUnpack { names, value, .. } => {
+                    self.index_named_expression_bindings(scope, value);
+                    for name in names {
+                        self.bind(scope, name, Binding::Variable(None, statement.at));
                     }
                 }
                 StatementKind::AssignUnpack { names, value } => {
+                    self.index_named_expression_bindings(scope, value);
                     let items = match &value.kind {
                         ExpressionKind::Sequence { items, .. } if items.len() == names.len() => {
                             Some(items)
                         }
                         _ => None,
                     };
-                    let split = self.phase03
-                        && matches!(&value.kind, ExpressionKind::Call { function, .. }
-                            if matches!(&function.kind, ExpressionKind::Member(_, method) if method == "split"));
+                    let inferred_items = self.phase03
+                        && (matches!(
+                            value.kind,
+                            ExpressionKind::ExpandedSequence(_)
+                                | ExpressionKind::SliceRead { .. }
+                                | ExpressionKind::PrefixSlice(_)
+                                | ExpressionKind::SuffixSlice(_)
+                        ) || matches!(&value.kind, ExpressionKind::Call { function, .. }
+                            if matches!(&function.kind, ExpressionKind::Member(_, method) if method == "split")));
                     for (index, name) in names.iter().enumerate() {
                         // Every RHS element sees the namespace before any of the stores.
-                        let binding = if split {
+                        let binding = if inferred_items {
                             Binding::UnpackItem {
                                 value,
                                 arity: names.len(),
@@ -1134,8 +2034,56 @@ impl<'a> Graph<'a> {
                 StatementKind::LiteralRouteLoop { path, last, .. } => {
                     self.bind(scope, path, Binding::Variable(Some(last), statement.at));
                 }
+                StatementKind::LiteralReceiverLoop { target, values, .. } => {
+                    self.literal_loop_targets.insert((scope, &target.text));
+                    self.bind(
+                        scope,
+                        target,
+                        Binding::Variable(values.last(), statement.at),
+                    );
+                }
+                StatementKind::ModuleSubclassLoop { target, .. }
+                | StatementKind::DirectorySuffixYield { target, .. } => {
+                    self.bind(scope, target, Binding::Variable(None, statement.at));
+                }
+                StatementKind::ModuleSubclassYield { targets, .. } => {
+                    for target in targets {
+                        self.bind(scope, target, Binding::Variable(None, statement.at));
+                    }
+                }
+                StatementKind::RegistryLoop { targets, body, .. } => {
+                    for target in targets {
+                        self.bind(scope, target, Binding::Variable(None, statement.at));
+                    }
+                    self.index(scope, body);
+                }
+                StatementKind::While {
+                    test,
+                    body,
+                    otherwise,
+                } => {
+                    self.index_named_expression_bindings(scope, test);
+                    // The body and the normal-exit suite can both run, and
+                    // either can be skipped by the loop's control flow.
+                    for conditional_body in [body, otherwise] {
+                        let group = self.next_conditional_group;
+                        self.next_conditional_group += 1;
+                        let first_symbol = self.symbols.len();
+                        self.index(scope, conditional_body);
+                        self.mark_conditional(scope, first_symbol, conditional_body, group, true);
+                    }
+                }
+                StatementKind::CallbackRegistryLoop { target, .. } => {
+                    self.bind(scope, target, Binding::Variable(None, statement.at));
+                }
+                StatementKind::DeferredRecordMutationLoop { names, .. } => {
+                    for target in names {
+                        self.bind(scope, target, Binding::Variable(None, statement.at));
+                    }
+                }
                 StatementKind::With { items, body } => {
                     for (expression, name) in items {
+                        self.index_named_expression_bindings(scope, expression);
                         if let Some(name) = name {
                             self.bind(
                                 scope,
@@ -1146,11 +2094,62 @@ impl<'a> Graph<'a> {
                     }
                     self.index(scope, body);
                 }
+                StatementKind::TryImportError {
+                    body,
+                    handler,
+                    otherwise,
+                    body_may_raise,
+                    optional_matcher,
+                } => match import_error_flow(body, *body_may_raise) {
+                    ImportErrorFlow::Never => {
+                        self.index(scope, body);
+                        self.index_dormant(scope, handler);
+                        self.index(scope, otherwise);
+                    }
+                    ImportErrorFlow::Always => {
+                        self.index(scope, body);
+                        self.index(scope, handler);
+                        self.index_dormant(scope, otherwise);
+                    }
+                    ImportErrorFlow::Possible => {
+                        let group = self.next_conditional_group;
+                        self.next_conditional_group += 1;
+                        if let Some(matcher) = optional_matcher {
+                            self.optional_import_groups.insert(group, matcher);
+                        }
+
+                        let first_symbol = self.symbols.len();
+                        self.index(scope, body);
+                        self.mark_conditional(scope, first_symbol, body, group, true);
+
+                        let first_symbol = self.symbols.len();
+                        self.index(scope, otherwise);
+                        self.mark_conditional(scope, first_symbol, otherwise, group, true);
+
+                        let first_symbol = self.symbols.len();
+                        self.index(scope, handler);
+                        self.mark_conditional(scope, first_symbol, handler, group, false);
+                    }
+                },
                 StatementKind::If {
                     test,
                     body,
                     otherwise,
                 } => {
+                    self.index_named_expression_bindings(scope, test);
+                    if self.phase03
+                        && self.lazy_provider_member(
+                            scope,
+                            test,
+                            statement.at,
+                            "typing",
+                            "TYPE_CHECKING",
+                        )
+                    {
+                        self.index_type_only_imports(scope, body);
+                        self.index(scope, otherwise);
+                        continue;
+                    }
                     if let Some(enabled) = static_bool(test) {
                         self.index(scope, if enabled { body } else { otherwise });
                         continue;
@@ -1168,6 +2167,8 @@ impl<'a> Graph<'a> {
                         None => {
                             let group = self.next_conditional_group;
                             self.next_conditional_group += 1;
+                            self.conditional_test_groups
+                                .insert((scope, position(statement.at)), group);
                             self.index(scope, body);
                             self.mark_conditional(scope, first_symbol, body, group, true);
                             let first_symbol = self.symbols.len();
@@ -1176,8 +2177,244 @@ impl<'a> Graph<'a> {
                         }
                     }
                 }
+                StatementKind::DjangoSettingsGlobalCall(value)
+                | StatementKind::DiscardedComprehension(value)
+                | StatementKind::Evaluate(value)
+                | StatementKind::Assert(value) => {
+                    self.index_named_expression_bindings(scope, value);
+                }
+                StatementKind::AssignDjangoSettings { environment, value } => {
+                    self.index_named_expression_bindings(scope, environment);
+                    self.index_named_expression_bindings(scope, value);
+                }
+                StatementKind::SetGlobalName { value, .. }
+                | StatementKind::SetNonlocalName { value, .. } => {
+                    self.index_named_expression_bindings(scope, value);
+                }
+                StatementKind::Return(value) | StatementKind::Raise(value) => {
+                    if let Some(value) = value {
+                        self.index_named_expression_bindings(scope, value);
+                    }
+                }
                 _ => {}
             }
+        }
+    }
+
+    fn index_named_expression_bindings(&mut self, scope: ScopeId, expression: &'a Expression) {
+        self.index_named_expression_bindings_under(scope, expression, &[]);
+    }
+
+    fn index_named_expression_bindings_under(
+        &mut self,
+        scope: ScopeId,
+        expression: &'a Expression,
+        guards: &[(usize, bool)],
+    ) {
+        let recurse = |graph: &mut Self, value: &'a Expression| {
+            graph.index_named_expression_bindings_under(scope, value, guards);
+        };
+        match &expression.kind {
+            ExpressionKind::NamedAssignment { name, value } => {
+                let id = self.bind(scope, name, Binding::Variable(Some(value), name.at));
+                if !guards.is_empty() {
+                    self.conditional_groups
+                        .entry(id)
+                        .or_default()
+                        .extend_from_slice(guards);
+                    let start = position(expression.at).min(position(name.at));
+                    let end = position(expression.at).max(position(name.at));
+                    self.conditional.entry(id).or_default().push(start..=end);
+                }
+                self.index_named_expression_bindings_under(scope, value, guards);
+            }
+            ExpressionKind::Boolean { and, values } => {
+                let mut may_skip = false;
+                let mut active_guards = guards.to_vec();
+                for value in values {
+                    if may_skip {
+                        let group = self.next_conditional_group;
+                        self.next_conditional_group += 1;
+                        active_guards.push((group, true));
+                    }
+                    self.index_named_expression_bindings_under(scope, value, &active_guards);
+                    match static_bool(value) {
+                        Some(result) if result != *and => break,
+                        Some(_) => {}
+                        None => may_skip = true,
+                    }
+                }
+            }
+            ExpressionKind::ComparisonChain { first, rest } => {
+                recurse(self, first);
+                let mut left = first.as_ref();
+                let mut conditional = false;
+                let mut active_guards = guards.to_vec();
+                for (operator, right) in rest {
+                    if conditional {
+                        let group = self.next_conditional_group;
+                        self.next_conditional_group += 1;
+                        active_guards.push((group, true));
+                    }
+                    self.index_named_expression_bindings_under(scope, right, &active_guards);
+                    match literal_comparison(operator, left, right) {
+                        Some(false) => break,
+                        Some(true) => {}
+                        None => conditional = true,
+                    }
+                    left = right;
+                }
+            }
+            ExpressionKind::Conditional {
+                test,
+                body,
+                otherwise,
+            } => {
+                self.index_named_expression_bindings_under(scope, test, guards);
+                if let Some(enabled) = static_bool(test) {
+                    self.index_named_expression_bindings_under(
+                        scope,
+                        if enabled { body } else { otherwise },
+                        guards,
+                    );
+                } else {
+                    let group = self.next_conditional_group;
+                    self.next_conditional_group += 1;
+                    let mut body_guards = guards.to_vec();
+                    body_guards.push((group, true));
+                    self.index_named_expression_bindings_under(scope, body, &body_guards);
+                    let mut otherwise_guards = guards.to_vec();
+                    otherwise_guards.push((group, false));
+                    self.index_named_expression_bindings_under(scope, otherwise, &otherwise_guards);
+                }
+            }
+            ExpressionKind::Member(value, _)
+            | ExpressionKind::IdentityDefaultLambda(value)
+            | ExpressionKind::IntegerHexFormat { value, .. }
+            | ExpressionKind::StringConversion { value, .. }
+            | ExpressionKind::StaticStringFormat { value, .. }
+            | ExpressionKind::Not(value)
+            | ExpressionKind::Await(value) => recurse(self, value),
+            ExpressionKind::Call {
+                function,
+                arguments,
+                keywords,
+            }
+            | ExpressionKind::SingleArgumentExpansion {
+                function,
+                arguments,
+                keywords,
+            } => {
+                recurse(self, function);
+                for value in arguments
+                    .iter()
+                    .chain(keywords.iter().map(|(_, value)| value))
+                {
+                    recurse(self, value);
+                }
+            }
+            ExpressionKind::ForwardingCall {
+                function,
+                positional,
+                keywords,
+            } => {
+                for value in [function.as_ref(), positional.as_ref(), keywords.as_ref()] {
+                    recurse(self, value);
+                }
+            }
+            ExpressionKind::KeywordMappingCall {
+                function,
+                arguments,
+                mapping,
+            } => {
+                recurse(self, function);
+                for value in arguments {
+                    recurse(self, value);
+                }
+                recurse(self, mapping);
+            }
+            ExpressionKind::RepeatedKeywordCall {
+                function,
+                arguments,
+            } => {
+                recurse(self, function);
+                for value in arguments {
+                    recurse(self, value);
+                }
+            }
+            ExpressionKind::FormattedString(values)
+            | ExpressionKind::Sequence { items: values, .. }
+            | ExpressionKind::SetLiteral(values)
+            | ExpressionKind::OpaquePublicExportUpdate(values)
+            | ExpressionKind::Dictionary(values)
+            | ExpressionKind::Addition(values)
+            | ExpressionKind::Divide(values)
+            | ExpressionKind::RegistryProduct(values)
+            | ExpressionKind::BitwiseUnion(values)
+            | ExpressionKind::PercentFormat(values)
+            | ExpressionKind::Operands(values)
+            | ExpressionKind::SuffixSlice(values)
+            | ExpressionKind::PrefixSlice(values) => {
+                for value in values {
+                    recurse(self, value);
+                }
+            }
+            ExpressionKind::Comprehension {
+                iterators,
+                elements,
+                ..
+            } => {
+                for iterator in iterators {
+                    recurse(self, &iterator.iterable);
+                    for filter in &iterator.filters {
+                        recurse(self, filter);
+                    }
+                }
+                for element in elements {
+                    recurse(self, element);
+                }
+            }
+            ExpressionKind::ExpandedSequence(items) => {
+                for item in items {
+                    recurse(self, &item.value);
+                }
+            }
+            ExpressionKind::ExpandedDictionary(items) => {
+                for value in items.iter().flat_map(DictionaryElement::expressions) {
+                    recurse(self, value);
+                }
+            }
+            ExpressionKind::SliceRead { receiver, bounds } => {
+                recurse(self, receiver);
+                for bound in bounds.expressions() {
+                    recurse(self, bound);
+                }
+            }
+            ExpressionKind::Subscript { value, index }
+            | ExpressionKind::Membership {
+                element: value,
+                container: index,
+                ..
+            }
+            | ExpressionKind::Compare {
+                left: value,
+                right: index,
+                ..
+            }
+            | ExpressionKind::OrderingComparison {
+                left: value,
+                right: index,
+                ..
+            }
+            | ExpressionKind::AugmentedAssignment {
+                left: value,
+                right: index,
+                ..
+            } => {
+                recurse(self, value);
+                recurse(self, index);
+            }
+            _ => {}
         }
     }
 
@@ -1222,7 +2459,7 @@ impl<'a> Graph<'a> {
         depth: usize,
     ) -> Option<bool> {
         if depth == 0
-            && let Some(value) = self.wildcard_guard(scope, before)
+            && let Some(value) = self.module_guard(scope, before)
         {
             return Some(value);
         }
@@ -1258,6 +2495,20 @@ impl<'a> Graph<'a> {
             .copied()
     }
 
+    fn is_wildcard_module(&self, file: ScopeId) -> bool {
+        self.wildcard_modules
+            .is_some_and(|modules| modules.contains(&self.files[file].module))
+    }
+
+    fn module_guard(&self, scope: ScopeId, at: Location) -> Option<bool> {
+        self.wildcard_guard(scope, at).or_else(|| {
+            self.tensor_startup
+                .as_ref()
+                .is_some_and(|startup| startup.is_main_guard(scope, at))
+                .then_some(false)
+        })
+    }
+
     fn index_dormant(&mut self, scope: ScopeId, body: &'a [Statement]) {
         let first = self.symbols.len();
         self.index(scope, body);
@@ -1279,6 +2530,15 @@ impl<'a> Graph<'a> {
                 if entry.get().is_empty() {
                     entry.remove();
                 }
+            }
+        }
+    }
+
+    fn index_type_only_imports(&mut self, scope: ScopeId, body: &'a [Statement]) {
+        for statement in body {
+            if let StatementKind::Import(import) = &statement.kind {
+                let binding = self.bind(scope, &import.local, Binding::Import(import));
+                self.type_only_imports.insert(binding);
             }
         }
     }
@@ -1329,6 +2589,25 @@ impl<'a> Graph<'a> {
             .push((scope, Issue::new(kind, &file.path, message).at(at)));
     }
 
+    fn unresolved_loop_target(
+        &mut self,
+        scope: ScopeId,
+        binding_scope: ScopeId,
+        name: &str,
+        at: Location,
+    ) -> bool {
+        if scope == binding_scope || !self.literal_loop_targets.contains(&(binding_scope, name)) {
+            return false;
+        }
+        self.scope_issue(
+            scope,
+            at,
+            "unresolved_loop_target",
+            "a read outside the loop's module scope may observe an intermediate target value",
+        );
+        true
+    }
+
     fn uncertain(&mut self, scope: ScopeId, at: Location, message: &str) {
         self.uncertainties.push(
             Issue::new(
@@ -1341,16 +2620,79 @@ impl<'a> Graph<'a> {
     }
 
     fn local(&self, scope: ScopeId, name: &str, before: Location) -> Option<SymbolId> {
-        self.scopes[scope]
-            .names
-            .get(name)?
+        let key = self.lexical_binding_key(scope, name);
+        self.local_by_key(scope, &key, before)
+    }
+
+    fn local_by_key(&self, scope: ScopeId, key: &str, before: Location) -> Option<SymbolId> {
+        let primary = self.local_raw(scope, key, before);
+        let alias = self
+            .private_binding_spelling(scope, key)
+            .and_then(|name| self.local_raw(scope, name, before));
+        primary
+            .into_iter()
+            .chain(alias)
+            .max_by_key(|&id| position(self.symbols[id].name.at))
+    }
+
+    fn local_raw(&self, scope: ScopeId, name: &str, before: Location) -> Option<SymbolId> {
+        let candidates = self.scopes[scope].names.get(name)?;
+        candidates
             .iter()
-            .copied()
             .rev()
-            .find(|&id| {
+            .find(|&&id| {
                 let at = self.symbols[id].name.at;
                 (at.line, at.column) < (before.line, before.column)
+                    && !self.type_only_imports.contains(&id)
             })
+            .copied()
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .rev()
+                    .find(|&&id| {
+                        let at = self.symbols[id].name.at;
+                        (at.line, at.column) < (before.line, before.column)
+                            && self.type_only_imports.contains(&id)
+                    })
+                    .copied()
+            })
+    }
+
+    fn lexical_private_class(&self, mut scope: ScopeId) -> Option<&str> {
+        if !self.phase03 {
+            return None;
+        }
+        loop {
+            if let Some(owner) = self.scopes[scope].owner
+                && self.is_class(owner)
+            {
+                let name = self.symbols[owner].name.text.trim_start_matches('_');
+                return (!name.is_empty()).then_some(name);
+            }
+            scope = self.scopes[scope].parent?;
+        }
+    }
+
+    fn lexical_binding_key<'name>(&self, scope: ScopeId, name: &'name str) -> Cow<'name, str> {
+        if is_private_name(name)
+            && let Some(class) = self.lexical_private_class(scope)
+        {
+            Cow::Owned(format!("_{class}{name}"))
+        } else {
+            Cow::Borrowed(name)
+        }
+    }
+
+    fn private_binding_spelling<'name>(
+        &self,
+        scope: ScopeId,
+        key: &'name str,
+    ) -> Option<&'name str> {
+        if !key.starts_with('_') {
+            return None;
+        }
+        private_source_spelling(self.lexical_private_class(scope)?, key)
     }
 
     fn supported_provider_wildcard(
@@ -1366,19 +2708,22 @@ impl<'a> Graph<'a> {
                 let module = self.nested_packages.resolve(row.file, &import.module);
                 !self.modules.contains_key(module.as_ref())
             })
-            && row
-                .body
-                .iter()
-                .take_while(|statement| position(statement.at) < position(at))
-                .all(|statement| {
-                    matches!(
-                        &statement.kind,
-                        StatementKind::Evaluate(Expression {
-                            kind: ExpressionKind::Text(_),
-                            ..
-                        })
-                    )
-                })
+            && (imports
+                .first()
+                .is_some_and(|import| import.module == "builtins")
+                || row
+                    .body
+                    .iter()
+                    .take_while(|statement| position(statement.at) < position(at))
+                    .all(|statement| {
+                        matches!(
+                            &statement.kind,
+                            StatementKind::Evaluate(Expression {
+                                kind: ExpressionKind::Text(_),
+                                ..
+                            })
+                        )
+                    }))
             && row
                 .body
                 .iter()
@@ -1392,6 +2737,183 @@ impl<'a> Graph<'a> {
         }
     }
 
+    fn bounded_external_imported_constructor(
+        &mut self,
+        scope: ScopeId,
+        function: &Expression,
+        before: Location,
+        arguments: &[Expression],
+        keywords: &[(String, Expression)],
+    ) -> bool {
+        if !self.phase03 || !arguments.is_empty() || !keywords.is_empty() {
+            return false;
+        }
+        let ExpressionKind::Name(name) = &function.kind else {
+            return false;
+        };
+        let Some(id) = self.lexical(scope, name, before) else {
+            return false;
+        };
+        let Binding::Import(import) = self.symbols[id].binding else {
+            return false;
+        };
+        let Some(member) = import.member.as_deref() else {
+            return false;
+        };
+        if !member.chars().next().is_some_and(char::is_uppercase) {
+            return false;
+        }
+        let Some(module) = self.import_module(self.scopes[scope].file, import) else {
+            return false;
+        };
+        if !self.modules.contains_key(module.as_str()) {
+            return self.discovery.is_none_or(|project| {
+                matches!(
+                    project.lookup(module.split('.').next().unwrap_or(&module)),
+                    Err(crate::preview_source::LookupError::Missing)
+                )
+            });
+        }
+        // A project module may re-export an external class from a
+        // TYPE_CHECKING-only import. Accept that zero-argument constructor
+        // only after the source binding resolves back to an unavailable
+        // external provider; project-owned classes stay in the native model.
+        matches!(self.binding_value(id, 0), Value::Provider(provider)
+        if !self.modules.contains_key(provider.split('.').next().unwrap_or(&provider))
+            && self.discovery.is_none_or(|project| matches!(
+                project.lookup(provider.split('.').next().unwrap_or(&provider)),
+                Err(crate::preview_source::LookupError::Missing)
+            )))
+    }
+
+    fn name_binding_candidates(
+        &self,
+        scope: ScopeId,
+        name: &str,
+        before: Location,
+    ) -> Option<BTreeSet<SymbolId>> {
+        let id = self.lexical(scope, name, before)?;
+        if self.binding_depends_on_branch(id, before) {
+            self.finite_conditional_bindings(id, before)
+                .map(|bindings| bindings.selected)
+        } else {
+            Some(BTreeSet::from([id]))
+        }
+    }
+
+    fn record_direct_import_call(
+        &mut self,
+        scope: ScopeId,
+        function: &Expression,
+        before: Location,
+    ) {
+        let ExpressionKind::Name(name) = &function.kind else {
+            return;
+        };
+        if let Some(candidates) = self.name_binding_candidates(scope, name, before) {
+            self.called_imports.extend(
+                candidates
+                    .into_iter()
+                    .filter(|&id| matches!(self.symbols[id].binding, Binding::Import(_))),
+            );
+        }
+    }
+
+    fn retain_readline_import_for_input(&mut self, scope: ScopeId, before: Location) {
+        let Some(id) = self.lexical(scope, "readline", before) else {
+            return;
+        };
+        if self.binding_depends_on_branch(id, before)
+            || !matches!(self.symbols[id].binding, Binding::Import(import)
+                if import.level == 0 && import.module == "readline")
+        {
+            return;
+        }
+        // Importing readline installs the hook used by the built-in input().
+        self.mark_binding_read(id);
+    }
+
+    fn record_returned_import_callable(
+        &mut self,
+        scope: ScopeId,
+        value: &Expression,
+        before: Location,
+        result: &Value,
+    ) {
+        fn has_callable(value: &Value) -> bool {
+            match value {
+                Value::Callable(_) => true,
+                Value::Alternatives(values) => values.iter().any(has_callable),
+                _ => false,
+            }
+        }
+        if !has_callable(result) {
+            return;
+        }
+        let ExpressionKind::Name(name) = &value.kind else {
+            return;
+        };
+        if let Some(candidates) = self.name_binding_candidates(scope, name, before) {
+            self.returned_callable_imports.extend(
+                candidates
+                    .into_iter()
+                    .filter(|&id| matches!(self.symbols[id].binding, Binding::Import(_))),
+            );
+        }
+    }
+
+    fn nonnull_guard_binding(
+        &self,
+        scope: ScopeId,
+        test: &Expression,
+        before: Location,
+        branch: bool,
+    ) -> Option<BTreeSet<SymbolId>> {
+        let ExpressionKind::Compare {
+            left,
+            right,
+            equal,
+            identity: true,
+        } = &test.kind
+        else {
+            return None;
+        };
+        let name = match (&left.kind, &right.kind) {
+            (ExpressionKind::Name(name), ExpressionKind::None)
+            | (ExpressionKind::None, ExpressionKind::Name(name)) => name,
+            _ => return None,
+        };
+        if branch != !*equal {
+            return None;
+        }
+        self.name_binding_candidates(scope, name, before)
+    }
+
+    fn narrow_nonnull_binding(&self, id: SymbolId, value: Value) -> Value {
+        if !self
+            .nonnull_bindings
+            .iter()
+            .any(|bindings| bindings.contains(&id))
+        {
+            return value;
+        }
+        match value {
+            Value::None => Value::Unknown,
+            Value::Alternatives(values) => {
+                let values: Vec<_> = values
+                    .into_iter()
+                    .filter(|value| !matches!(value, Value::None))
+                    .collect();
+                match values.as_slice() {
+                    [] => Value::Unknown,
+                    [value] => value.clone(),
+                    _ => Value::alternatives(values),
+                }
+            }
+            value => value,
+        }
+    }
+
     fn lexical_binding(
         &self,
         origin: ScopeId,
@@ -1401,25 +2923,67 @@ impl<'a> Graph<'a> {
     ) -> LexicalBinding {
         let mut scope = origin;
         let mut before = before;
+        // Compile-time mangling belongs to the lookup's lexical class,
+        // including when lookup proceeds to a function outside that class.
+        let key = self.lexical_binding_key(origin, name);
+        if let Some((scope, owner)) = self.annotation_scope
+            && scope == origin
+            && let Some(id) = self.find_type_parameter(owner, &key, name)
+        {
+            return LexicalBinding::Found(id);
+        }
+        if let Some(owner) = self.scopes[origin].owner
+            && let Binding::Definition(definition, _) = self.symbols[owner].binding
+            && definition
+                .global_reads
+                .iter()
+                .any(|global| self.lexical_binding_key(origin, global) == key)
+        {
+            scope = self.scopes[origin].file;
+            if !self.immediately_encloses_class_body(origin, scope) {
+                before = END;
+            }
+        }
         loop {
             let row = &self.scopes[scope];
             let class = row.owner.is_some_and(|id| self.is_class(id));
             // A class body sees its own namespace, but nested scopes do not
             // capture a class namespace as an enclosing lexical scope.
             if scope == origin || !class {
-                if let Some(id) = self.local(scope, name, before) {
+                if let Some(id) = self.local_by_key(scope, &key, before) {
                     return LexicalBinding::Found(id);
+                }
+                let private = self.private_binding_spelling(scope, &key);
+                if class
+                    && let Some(private) = private
+                    && (suite_binds_name(row.body, &key) || suite_binds_name(row.body, private))
+                {
+                    // A declared class-local private name falls back to the
+                    // module before its assignment. It does not capture an
+                    // enclosing function's binding of the mangled name.
+                    if !self.immediately_encloses_class_body(scope, row.file) {
+                        before = END;
+                    }
+                    scope = row.file;
+                    continue;
                 }
                 if row.owner.is_some()
                     && !class
-                    && (row.names.contains_key(name)
+                    && (row.names.contains_key(key.as_ref())
+                        || private.is_some_and(|name| row.names.contains_key(name))
                         || (check_dormant_declarations || self.is_namespace_builtin(name))
-                            && suite_binds_name(row.body, name))
+                            && (suite_binds_name(row.body, &key)
+                                || private.is_some_and(|name| suite_binds_name(row.body, name))))
                 {
                     // A lexical declaration can shadow an outer binding even
                     // in a branch omitted from the runtime binding index.
                     return LexicalBinding::UnboundLocal;
                 }
+            }
+            if let Some(owner) = row.owner
+                && let Some(id) = self.find_type_parameter(owner, &key, name)
+            {
+                return LexicalBinding::Found(id);
             }
             let Some(parent) = row.parent else {
                 return LexicalBinding::Missing;
@@ -1449,6 +3013,31 @@ impl<'a> Graph<'a> {
         matches!(self.symbols[id].binding, Binding::Definition(def, _) if def.kind == DefinitionKind::Class)
     }
 
+    fn native_class_provider_available(&self, module: &str) -> bool {
+        self.discovery
+            .is_some_and(|project| project.top_level_module_absent(module))
+            || self.file_native_providers.contains(module)
+    }
+
+    fn report_class_global_reads(&mut self) {
+        for id in std::mem::take(&mut self.class_global_symbols) {
+            let symbol = &self.symbols[id];
+            if self.read.contains(&id)
+                || self.scopes[symbol.scope]
+                    .names
+                    .get(symbol.name.text.as_str())
+                    .is_some_and(|bindings| bindings.len() > 1)
+            {
+                self.issue(
+                    symbol.scope,
+                    symbol.name.at,
+                    "unresolved_global_write",
+                    "a global store in a class body can affect another binding",
+                );
+            }
+        }
+    }
+
     fn index_base_classes(&mut self) {
         for id in 0..self.symbols.len() {
             let scope = self.symbols[id].scope;
@@ -1476,8 +3065,11 @@ impl<'a> Graph<'a> {
             Binding::Definition(def, _) if def.kind == DefinitionKind::Class => "class",
             Binding::Definition(..) => "function",
             Binding::Import(_) => "import",
-            Binding::Variable(..) | Binding::UnpackItem { .. } => "variable",
+            Binding::Variable(..) | Binding::UnpackItem { .. } | Binding::TypeAlias(_) => {
+                "variable"
+            }
             Binding::Parameter => "parameter",
+            Binding::TypeParameter(..) => "type_parameter",
         };
         let file = &self.files[self.scopes[symbol.scope].file].path;
         let Location { line, column } = symbol.name.at;
@@ -1490,12 +3082,24 @@ impl<'a> Graph<'a> {
                 file: file.clone(),
                 line,
                 column,
+                declaration: if symbol.stub_declaration {
+                    Some("stub_declaration")
+                } else {
+                    self.declaration_contracts.get(&id).copied()
+                },
+                candidate_confidence: (kind == "function"
+                    && conventional_dunder(&symbol.name.text))
+                .then_some(0),
+                dispatch_callers: BTreeSet::new(),
             },
         ))
     }
 
     fn full_name(&self, id: SymbolId) -> String {
         let symbol = &self.symbols[id];
+        if let Binding::TypeParameter(_, owner) = symbol.binding {
+            return format!("{}.{}", self.full_name(owner), symbol.name.text);
+        }
         let mut names = vec![symbol.name.text.as_str()];
         let mut scope = symbol.scope;
         while let Some(owner) = self.scopes[scope].owner {
@@ -1516,17 +3120,37 @@ impl<'a> Graph<'a> {
     ) -> Cow<'b, str> {
         if import.exposes_top_level {
             let top = import.module.split('.').next().unwrap_or(&import.module);
-            self.nested_packages.resolve(file, top)
+            self.absolute_import_module(file, top)
         } else {
             Cow::Borrowed(module)
         }
     }
 
+    fn absolute_import_module<'b>(&self, file: ScopeId, module: &'b str) -> Cow<'b, str> {
+        let selected = |name: &str| {
+            self.modules.contains_key(name)
+                || self.files[file].is_stub() && self.stub_modules.contains_key(name)
+        };
+        let resolved = self.nested_packages.resolve(file, module);
+        if selected(resolved.as_ref()) {
+            return resolved;
+        }
+        if let Some(package) = self
+            .discovery
+            .and_then(|project| project.selected_package_prefix())
+        {
+            let qualified = format!("{package}.{module}");
+            if selected(&qualified) {
+                return Cow::Owned(qualified);
+            }
+        }
+        resolved
+    }
+
     fn import_module(&self, file: usize, import: &Import) -> Option<String> {
         if import.level == 0 {
             return Some(
-                self.nested_packages
-                    .resolve(file, &import.module)
+                self.absolute_import_module(file, &import.module)
                     .into_owned(),
             );
         }
@@ -1543,6 +3167,59 @@ impl<'a> Graph<'a> {
             parts.push(&import.module);
         }
         Some(parts.join("."))
+    }
+
+    fn static_import_graph(
+        &self,
+        scripts: Option<&package_entrypoints::Snapshot>,
+    ) -> super::module_graph::Summary {
+        let mut inputs = super::module_graph::Inputs::default();
+        for (&name, &index) in &self.modules {
+            let file = &self.files[index];
+            inputs.modules.insert(file.path.clone(), name.to_owned());
+            if file.is_package
+                && self.scopes[index]
+                    .names
+                    .get("__getattr__")
+                    .is_some_and(|ids| {
+                        ids.iter().any(|&id| {
+                            matches!(
+                                self.symbols[id].binding,
+                                Binding::Definition(def, _) if def.kind == DefinitionKind::Function
+                            )
+                        })
+                    })
+            {
+                inputs.getattr_initializers.insert(file.path.clone());
+            }
+        }
+        for symbol in &self.symbols {
+            let Binding::Import(import) = symbol.binding else {
+                continue;
+            };
+            let index = self.scopes[symbol.scope].file;
+            let file = &self.files[index];
+            if !inputs.modules.contains_key(&file.path) {
+                continue;
+            }
+            let Some(target) = self.import_module(index, import) else {
+                continue;
+            };
+            let imports = inputs.imports.entry(file.path.clone()).or_default();
+            if let Some(member) = &import.member {
+                let module = format!("{target}.{member}");
+                if self.modules.contains_key(module.as_str()) {
+                    imports.insert(module);
+                }
+            }
+            imports.insert(target);
+        }
+        if let Some(scripts) = scripts {
+            inputs
+                .script_targets
+                .extend(scripts.entries.iter().map(|entry| entry.module.clone()));
+        }
+        super::module_graph::analyze(&inputs).summary
     }
 
     fn import_member_position(
@@ -1565,6 +3242,7 @@ impl<'a> Graph<'a> {
         {
             return self
                 .initialized_peer_reexport_position(file, module, member, import)
+                .or_else(|| self.initialized_subclass_base_position(file, module, member, import))
                 .or_else(|| self.flask_blueprint_import_position(file, module, member));
         }
         None
@@ -1647,6 +3325,9 @@ impl<'a> Graph<'a> {
             let Some(module) = self.import_module(source, import) else {
                 continue;
             };
+            if self.stub_import_target(source, import, &module).is_some() {
+                continue;
+            }
             let unconditional = symbol.scope == source && !self.conditional.contains_key(&id);
             let module_file = self.modules.get(module.as_str()).copied();
             let fallback =
@@ -1657,6 +3338,38 @@ impl<'a> Graph<'a> {
                     });
             let loaded_child = fallback
                 .filter(|_| module_file.is_some_and(|package| self.files[package].is_package));
+            if self.phase03 {
+                if import.member.as_deref() == Some("__all__")
+                    && module_all_alias_is_mutated(
+                        self.scopes[source].body,
+                        symbol.name.text.as_str(),
+                    )
+                    && let Some(file) = module_file.filter(|&file| {
+                        file != source && self.scopes[file].names.contains_key("__all__")
+                    })
+                {
+                    self.exposed_export_lists.insert(file);
+                }
+                if import.member.is_none()
+                    && module_alias_export_list_is_mutated(
+                        self.scopes[source].body,
+                        symbol.name.text.as_str(),
+                    )
+                    && let Some(file) =
+                        module_file.filter(|&file| self.scopes[file].names.contains_key("__all__"))
+                {
+                    self.exposed_export_lists.insert(file);
+                }
+                let exposed_table = match import.member.as_deref() {
+                    None | Some("_LAZY") => module_file,
+                    _ => loaded_child,
+                };
+                if let Some(file) = exposed_table
+                    .filter(|&file| file != source && self.scopes[file].names.contains_key("_LAZY"))
+                {
+                    self.exposed_lazy_tables.insert(file);
+                }
+            }
             let loads_module = unconditional
                 && module_file.is_some_and(|file| {
                     loaded_child.is_some()
@@ -1679,6 +3392,22 @@ impl<'a> Graph<'a> {
                         .entry(target)
                         .or_default()
                         .push(id);
+                }
+                // An unaliased dotted import exposes each attached parent
+                // namespace as well as the explicitly requested module.
+                if self.phase03
+                    && import.exposes_top_level
+                    && target != source
+                    && self.scopes[target].names.contains_key("__all__")
+                {
+                    self.exposed_export_lists.insert(target);
+                }
+                if self.phase03
+                    && import.exposes_top_level
+                    && target != source
+                    && self.scopes[target].names.contains_key("_LAZY")
+                {
+                    self.exposed_lazy_tables.insert(target);
                 }
                 // A successful dotted import also runs its parent packages.
                 // The source and its own ancestors may still be initializing.
@@ -1750,11 +3479,22 @@ impl<'a> Graph<'a> {
             _ => None,
         };
         let (scope, before) = access;
+        let caller = self.scopes[scope].file;
+        let enclosing_definition = (self.phase03 && scope != caller)
+            .then(|| {
+                std::iter::successors(Some(scope), |&scope| self.scopes[scope].parent)
+                    .find(|&scope| self.scopes[scope].parent == Some(caller))
+                    .and_then(|scope| self.scopes[scope].owner)
+                    .map(|owner| position(self.symbols[owner].name.at))
+            })
+            .flatten();
         let mut attached: Option<SymbolId> = None;
         let mut possible_attachment = false;
         let mut possible_earlier_attachment = false;
         for &id in candidates.into_iter().flatten() {
-            if initialization_imports.is_some_and(|imports| !imports.contains(&id)) {
+            if self.lazy_type_imports.contains(&id)
+                || initialization_imports.is_some_and(|imports| !imports.contains(&id))
+            {
                 continue;
             }
             let symbol = &self.symbols[id];
@@ -1765,9 +3505,16 @@ impl<'a> Graph<'a> {
                     .get(&id)
                     .is_none_or(|guards| guards.iter().all(|span| span.contains(&position(before))))
             } else {
-                symbol.scope == package
-                    && self.scopes[scope].file != package
-                    && !self.conditional.contains_key(&id)
+                !self.conditional.contains_key(&id)
+                    && (symbol.scope == package && caller != package
+                        // The definition follows the import, but a cached
+                        // child need not replace an existing package binding.
+                        || binding.is_none()
+                            && symbol.scope == caller
+                            && matches!(symbol.binding, Binding::Import(import) if import.member.is_none())
+                            && enclosing_definition.is_some_and(|definition| {
+                                position(symbol.name.at) < definition
+                            }))
             };
             // Other scopes may already have executed. A later statement in
             // this module's own initializer has not yet attached the child.
@@ -1864,6 +3611,9 @@ impl<'a> Graph<'a> {
             .get(&(source_scope, import.local.at.line, import.local.at.column))
             .copied();
         if let Some(id) = binding {
+            if self.lazy_type_imports.contains(&id) || self.type_only_imports.contains(&id) {
+                return None;
+            }
             // A selected lazy branch evaluates its imports in the caller's
             // execution, even though their bindings belong to the hook.
             self.scopes[scope].evaluated_imports.push(id);
@@ -1880,6 +3630,18 @@ impl<'a> Graph<'a> {
             );
             return None;
         };
+        if let Some(target) = self.stub_import_target(source, import, module) {
+            if matches!(target, stubs::ImportTarget::Missing) {
+                let name = import.member.as_deref().unwrap_or(&import.local.text);
+                self.import_issue(
+                    scope,
+                    source,
+                    import,
+                    format!("stub import of {name:?} from {module:?} has no selected declaration"),
+                );
+            }
+            return None;
+        }
         let own_module = &self.files[source].module;
         let module_file = self.modules.get(module).copied();
         let before = self.import_member_position(source_scope, module, import);
@@ -1957,7 +3719,19 @@ impl<'a> Graph<'a> {
             if let Some(write) =
                 self.module_member_write(module, member, (source_scope, import.local.at))
             {
-                if matches!(write, mutations::MemberWriteValue::Ambiguous) {
+                if import.wildcard_member && matches!(write, mutations::MemberWriteValue::Deleted) {
+                    // Expansion used the initializer's namespace. A deletion
+                    // before the star import can leave the consumer's earlier
+                    // binding in place, or fail if __all__ still lists the name.
+                    self.scope_issue(
+                        scope,
+                        import.local.at,
+                        "unresolved_attribute_write",
+                        "a deleted provider member changes the wildcard export set",
+                    );
+                } else if matches!(write, mutations::MemberWriteValue::Ambiguous)
+                    && self.wildcard_scalar_writes(module, member).is_none()
+                {
                     self.scope_issue(
                         scope, import.local.at, "unresolved_attribute_write",
                         "import may depend on a module member write with unresolved ordering or value",
@@ -1967,6 +3741,23 @@ impl<'a> Graph<'a> {
             }
             if let ModuleMember::Binding(id, _) = &lookup {
                 self.record_django_global_read(scope, *id, import.local.at);
+                let target_scope = self.symbols[*id].scope;
+                if self.phase03
+                    && self.grep_verify
+                    && scope == source_scope
+                    && scope == source
+                    && target_scope != source
+                    && before.is_none()
+                    && let Some(alias) = binding
+                    && !self.conditional.contains_key(&alias)
+                    && !self.binding_depends_on_branch(*id, END)
+                    && !self.has_module_binding_write(target_scope, member)
+                    && !member.starts_with('_')
+                    && matches!(self.symbols[*id].binding, Binding::Definition(definition, _)
+                        if definition.kind == DefinitionKind::Function && definition.decorators.is_empty())
+                {
+                    self.grep_import_declarations.insert(alias, *id);
+                }
             }
             match lookup {
                 ModuleMember::Lazy(_, branch) => return Some(branch),
@@ -1977,7 +3768,8 @@ impl<'a> Graph<'a> {
                     format!("{module:?} has no selected binding for {member:?}"),
                 ),
                 ModuleMember::Binding(id, _)
-                    if self.binding_depends_on_branch(id, before.unwrap_or(END)) =>
+                    if self.binding_depends_on_branch(id, before.unwrap_or(END))
+                        && !(self.phase03 && self.bounded_conditional_import_member(id, before.unwrap_or(END))) =>
                 {
                     // A from-import reads the member even if the local alias
                     // is used only by an external collector such as pytest.
@@ -2014,15 +3806,21 @@ impl<'a> Graph<'a> {
                     )
                     .at(import.local.at),
                 )),
-                ModuleMember::OpaqueHook => self.scope_issues.push((
-                    scope,
-                    Issue::new(
-                        "unresolved_lazy_export",
-                        &self.files[source].path,
-                        format!("lazy import of {module}.{member} is outside the bounded __getattr__ model"),
-                    )
-                    .at(import.local.at),
-                )),
+                ModuleMember::OpaqueHook => {
+                    if let Some(file) = module_file {
+                        self.retain_opaque_lazy_return(
+                            scope, file, before.unwrap_or(END), (source_scope, import.local.at),
+                        );
+                    }
+                    self.scope_issues.push((
+                        scope,
+                        Issue::new(
+                            "unresolved_lazy_export",
+                            &self.files[source].path,
+                            format!("lazy import of {module}.{member} is outside the bounded __getattr__ model"),
+                        ).at(import.local.at),
+                    ));
+                }
                 _ => {}
             }
         }
@@ -2073,6 +3871,7 @@ impl<'a> Graph<'a> {
             if (matches!(
                 edge.kind,
                 "direct_call"
+                    | literal_mapping::CALL
                     | field_dispatch::DIRECT
                     | "constructor"
                     | "decorator"
@@ -2244,10 +4043,9 @@ impl<'a> Graph<'a> {
             );
             return Value::Unknown;
         }
-        self.read.insert(id);
         if self.binding_depends_on_branch(id, before) {
             if let Some(value) = self.finite_conditional_value(id, before, depth + 1) {
-                return value;
+                return self.narrow_nonnull_binding(id, value);
             }
             self.scope_issue(
                 scope,
@@ -2257,7 +4055,9 @@ impl<'a> Graph<'a> {
             );
             return Value::Unknown;
         }
-        self.binding_value(id, depth)
+        self.mark_binding_read(id);
+        let value = self.binding_value(id, depth);
+        self.narrow_nonnull_binding(id, value)
     }
 
     fn finite_conditional_value(
@@ -2266,7 +4066,91 @@ impl<'a> Graph<'a> {
         before: Location,
         depth: usize,
     ) -> Option<Value> {
+        let bindings = self.finite_conditional_bindings(id, before)?;
+        if bindings.has_unbound_path {
+            return None;
+        }
+        let mut values = Vec::new();
+        for candidate in bindings.selected {
+            self.mark_binding_read(candidate);
+            let value = self.binding_value(candidate, depth + 1);
+            if value.contains_unknown() {
+                return None;
+            }
+            values.push(value);
+        }
+        Some(Value::alternatives(values))
+    }
+
+    fn bounded_conditional_import_member(&mut self, id: SymbolId, before: Location) -> bool {
+        let Some(bindings) = self.finite_conditional_bindings(id, before) else {
+            return false;
+        };
+        if bindings.has_unbound_path {
+            return false;
+        }
+        if bindings.selected.iter().all(|&candidate| {
+            matches!(self.symbols[candidate].binding, Binding::Definition(definition, _)
+                if closures::passive_definition(definition))
+        }) {
+            return true;
+        }
+        let mut candidates = bindings.selected.into_iter();
+        let (Some(left), Some(right), None) =
+            (candidates.next(), candidates.next(), candidates.next())
+        else {
+            return false;
+        };
+        let (&Binding::Import(left_import), &Binding::Import(right_import)) =
+            (&self.symbols[left].binding, &self.symbols[right].binding)
+        else {
+            return false;
+        };
+        let scope = self.symbols[id].scope;
+        let matcher = self.conditional_groups.get(&left).and_then(|groups| {
+            groups.iter().find_map(|&(group, branch)| {
+                self.conditional_groups
+                    .get(&right)?
+                    .contains(&(group, !branch))
+                    .then(|| self.optional_import_groups.get(&group).copied())
+                    .flatten()
+            })
+        });
+        if matcher.is_none_or(|matcher| !self.builtin_optional_matcher(scope, matcher)) {
+            return false;
+        }
+        match (
+            self.optional_external_provider(scope, left_import),
+            self.optional_external_provider(scope, right_import),
+        ) {
+            (Some(left), Some(right)) => {
+                self.optional_import_reexports.extend([left, right]);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn finite_conditional_bindings(
+        &self,
+        id: SymbolId,
+        before: Location,
+    ) -> Option<ConditionalBindings> {
         let symbol = &self.symbols[id];
+        if self.scopes[symbol.scope]
+            .owner
+            .is_some_and(|owner| self.is_class(owner))
+        {
+            let key = self.lexical_binding_key(symbol.scope, &symbol.name.text);
+            if let Some(private) = self.private_binding_spelling(symbol.scope, &key)
+                && self.local_raw(symbol.scope, &key, before).is_some()
+                && self.local_raw(symbol.scope, private, before).is_some()
+            {
+                // This model tracks branches for one source spelling. A class
+                // read that can reach both spellings needs a shared branch set.
+                return None;
+            }
+        }
         let candidates = self.scopes[symbol.scope]
             .names
             .get(symbol.name.text.as_str())?;
@@ -2292,6 +4176,13 @@ impl<'a> Graph<'a> {
             .flatten()
             .map(|(group, _)| *group)
             .collect::<BTreeSet<_>>();
+        let fixed_outcomes = groups
+            .iter()
+            .filter_map(|group| {
+                let outcomes = self.conditional_outcomes.get(group)?;
+                (outcomes.len() == 1).then(|| (*group, *outcomes.iter().next().unwrap()))
+            })
+            .collect::<BTreeMap<_, _>>();
         let group_bits = groups
             .into_iter()
             .enumerate()
@@ -2302,7 +4193,14 @@ impl<'a> Graph<'a> {
             return None;
         }
         let mut selected = BTreeSet::new();
+        let mut has_unbound_path = false;
         for state in 0..states {
+            if fixed_outcomes.iter().any(|(group, branch)| {
+                let bit = group_bits[group];
+                ((state >> bit) & 1 == 1) != *branch
+            }) {
+                continue;
+            }
             let candidate = eligible.iter().rev().copied().find(|candidate| {
                 self.conditional_groups
                     .get(candidate)
@@ -2312,24 +4210,30 @@ impl<'a> Graph<'a> {
                             ((state >> bit) & 1 == 1) == *branch
                         })
                     })
-            })?;
-            selected.insert(candidate);
-        }
-        let mut values = Vec::new();
-        for candidate in selected {
-            self.read.insert(candidate);
-            let value = self.binding_value(candidate, depth + 1);
-            if value.contains_unknown() {
-                return None;
+            });
+            if let Some(candidate) = candidate {
+                selected.insert(candidate);
+            } else {
+                has_unbound_path = true;
             }
-            values.push(value);
         }
-        Some(Value::alternatives(values))
+        Some(ConditionalBindings {
+            selected,
+            has_unbound_path,
+        })
     }
 
     fn binding_value(&mut self, id: SymbolId, depth: usize) -> Value {
         if self.rejected_django_callbacks.contains(&id) {
             return Value::Unknown;
+        }
+        if let Some(replacement) = self.callback_registry_replacement(id) {
+            return replacement;
+        }
+        if self.future_decorated.contains(&id) {
+            // Future.add_done_callback returns None even when it runs the
+            // callback synchronously for an already-completed Future.
+            return Value::None;
         }
         let symbol = &self.symbols[id];
         let scope = symbol.scope;
@@ -2354,7 +4258,10 @@ impl<'a> Graph<'a> {
                             return Value::Callable(Invocation::ordinary(replacement));
                         }
                         metaclasses::ClassCreation::Unknown => return Value::Unknown,
-                        metaclasses::ClassCreation::Rewrite { .. } => {}
+                        metaclasses::ClassCreation::Rewrite { .. }
+                        | metaclasses::ClassCreation::ScalarRewrite { .. }
+                        | metaclasses::ClassCreation::PublishNamespace { .. }
+                        | metaclasses::ClassCreation::PassiveSubclassLookup { .. } => {}
                     }
                 }
                 if self.phase03
@@ -2404,27 +4311,82 @@ impl<'a> Graph<'a> {
                 Value::Callable(Invocation::ordinary(id))
             }
             Binding::Variable(Some(value), before) => {
-                self.identity(scope, value, before, depth + 1)
+                self.in_binding_scope(|graph| graph.identity(scope, value, before, depth + 1))
             }
             Binding::UnpackItem {
                 value,
                 arity,
                 index,
                 before,
-            } => self
-                .literal_split_items(scope, value, before, depth + 1)
-                .filter(|items| items.len() == arity)
-                .and_then(|items| items.into_iter().nth(index))
-                .unwrap_or(Value::Unknown),
+            } => self.in_binding_scope(|graph| {
+                graph
+                    .unpack_assignment_items(scope, value, before, depth + 1)
+                    .filter(|items| items.len() == arity)
+                    .and_then(|items| items.into_iter().nth(index))
+                    .unwrap_or(Value::Unknown)
+            }),
             Binding::Variable(None, _) => Value::Unknown,
+            Binding::TypeAlias(_) => Value::NativeTypeAlias(id),
+            Binding::TypeParameter(..) => Value::NativeTypeParameter(id),
             Binding::Deleted => Value::DeletedModuleBinding,
             Binding::Parameter => {
+                if self
+                    .default_executor
+                    .as_ref()
+                    .is_some_and(|plan| plan.default_parameter == id)
+                {
+                    return Value::None;
+                }
+                if let Some(&Some(future)) = self.future_callback_parameters.get(&id) {
+                    return Value::Future(future);
+                }
                 if let Some(&class) = self.instance_receivers.get(&id) {
-                    return if self.subclassed.contains(&class) {
+                    return if self.subclassed.contains(&class)
+                        || self.scopes[scope].owner.is_some_and(|owner| {
+                            self.fresh_explicit_receiver_methods.contains(&owner)
+                        }) {
                         Value::ReceiverParameter(id)
                     } else {
                         Value::Instance(class)
                     };
+                }
+                if let Some(value) = self
+                    .guarded_parameter_values
+                    .get(&(id, self.direct_argument_context))
+                {
+                    return value.clone();
+                }
+                if let Some(outer) = self.scopes[scope].parent
+                    && let Some(call) = self.final_direct_closure_call(scope, outer)
+                    && let Some(owner) = self.scopes[scope].owner
+                    && let Binding::Definition(closure, _) = self.symbols[owner].binding
+                    && let Some(index) = closure.parameters.iter().position(|parameter| {
+                        position(parameter.at) == position(self.symbols[id].name.at)
+                    })
+                    && let Some(argument) = call.arguments.get(index)
+                    && let Value::Instance(class) =
+                        self.identity(outer, argument, call.at, depth + 1)
+                    // A reference to the closure can re-enter it with a different argument.
+                    && !self.closure_reads_own_binding(scope, closure)
+                {
+                    return Value::Instance(class);
+                }
+                if self.phase03
+                    && self.direct_argument_context.is_some()
+                    && !self.ignore_bounded_direct_parameter_values
+                    && let Some(value) = self.bounded_direct_parameter_value(id)
+                {
+                    return value;
+                }
+                if self.phase03
+                    && self
+                        .nonnull_bindings
+                        .iter()
+                        .any(|bindings| bindings.contains(&id))
+                    && let Some(value) =
+                        self.bounded_direct_parameter_value_with_function_callables(id, true)
+                {
+                    return value;
                 }
                 Value::Unknown
             }
@@ -2435,18 +4397,30 @@ impl<'a> Graph<'a> {
                 let Some(module) = self.import_module(file, import) else {
                     return Value::Unknown;
                 };
+                if let Some(target) = self.stub_import_target(file, import, &module) {
+                    return self.stub_import_value(target, depth);
+                }
                 if let Some(member) = import.member.as_deref() {
                     let before = self
                         .import_member_position(scope, &module, import)
                         .unwrap_or(END);
-                    self.module_member_at(
+                    let wildcard =
+                        import.wildcard_member && self.modules.contains_key(module.as_str());
+                    if wildcard {
+                        self.wildcard_import_path.push(id);
+                    }
+                    let value = self.module_member_at(
                         &module,
                         member,
                         before,
                         (scope, import.local.at),
                         ModuleMemberAccess::FromImport,
                         depth + 1,
-                    )
+                    );
+                    if wildcard {
+                        self.wildcard_import_path.pop();
+                    }
+                    value
                 } else {
                     let visible_module = self.visible_import_module(file, import, &module);
                     if let Some(replacement) =
@@ -2463,6 +4437,71 @@ impl<'a> Graph<'a> {
         }
     }
 
+    fn mark_binding_read(&mut self, id: SymbolId) {
+        if self.wildcard_import_path.is_empty() {
+            self.read.insert(id);
+            return;
+        }
+        let symbol = &self.symbols[id];
+        if matches!(symbol.binding, Binding::Import(import) if import.wildcard_member) {
+            return;
+        }
+        if let Some(reader) = self.expression_reader
+            && !self.probing_identity
+        {
+            let earlier = self.independent_wildcard_import(id);
+            self.wildcard_reads
+                .insert((reader, earlier.unwrap_or(id), earlier.is_none()));
+        }
+    }
+
+    fn independent_wildcard_import(&self, target: SymbolId) -> Option<SymbolId> {
+        let symbol = &self.symbols[target];
+        let Binding::Import(import) = symbol.binding else {
+            return None;
+        };
+        if import.member.is_some() || import.exposes_top_level {
+            return None;
+        }
+        let module = self.import_module(self.scopes[symbol.scope].file, import)?;
+        // An earlier import of the same module can supply its identity at
+        // any hop. Prefer the first one along the reader's lookup path.
+        self.wildcard_import_path.iter().find_map(|&alias| {
+            let alias = &self.symbols[alias];
+            let previous = self.local(alias.scope, &alias.name.text, alias.name.at)?;
+            let Binding::Import(earlier) = self.symbols[previous].binding else {
+                return None;
+            };
+            let file = self.scopes[alias.scope].file;
+            let access = (alias.scope, alias.name.at);
+            (!earlier.wildcard_member
+                && earlier.member.is_none()
+                && !earlier.exposes_top_level
+                && !self.binding_depends_on_branch(previous, alias.name.at)
+                && self.import_module(file, earlier).as_deref() == Some(module.as_str())
+                && self
+                    .module_global_write(file, &alias.name.text, alias.name.at, access)
+                    .is_none()
+                && self
+                    .module_member_write(&self.files[file].module, &alias.name.text, access)
+                    .is_none())
+            .then_some(previous)
+        })
+    }
+
+    fn retain_wildcard_reads(&mut self, reach: &mut Reachability) {
+        for &(reader, id, provider) in &self.wildcard_reads {
+            if reach.scopes.contains(&reader) {
+                self.read.insert(id);
+                if provider && matches!(self.symbols[id].binding, Binding::Import(_)) {
+                    reach
+                        .evidence
+                        .insert((id, "wildcard_binding_read", "possible"));
+                }
+            }
+        }
+    }
+
     fn selected_module_member(
         &self,
         file: usize,
@@ -2473,7 +4512,9 @@ impl<'a> Graph<'a> {
     ) -> ModuleMember<'a> {
         let submodule = format!("{}.{member}", self.files[file].module);
         let child = self.modules.get(submodule.as_str()).copied();
-        if let Some(binding) = self.local(file, member, before) {
+        if let Some(binding) = self.local(file, member, before)
+            && !self.lazy_type_imports.contains(&binding)
+        {
             if let Some(child) = child {
                 return match self.submodule_attachment(file, child, Some(binding), access, mode) {
                     SubmoduleAttachment::Attached(import) => {
@@ -2491,10 +4532,30 @@ impl<'a> Graph<'a> {
         if has_implicit_module_member(member, self.files[file].is_package) {
             return ModuleMember::Unknown;
         }
+        if self
+            .module_member_write(&self.files[file].module, "__getattr__", access)
+            .is_some()
+        {
+            return ModuleMember::OpaqueHook;
+        }
         let hook = self.local(file, "__getattr__", before);
         let lazy = hook.map_or(LazyMember::Missing, |hook| {
             self.lazy_lookup(hook, member, before)
         });
+        if matches!(mode, ModuleMemberAccess::FromImport)
+            && let (Some(hook), LazyMember::Branch(branch)) = (hook, &lazy)
+            && branch.table_target.is_some()
+            && (self.has_module_binding_write(file, "__path__")
+                || (!self.files[file].is_package
+                    && !matches!(
+                        self.lazy_lookup(hook, "__path__", before),
+                        LazyMember::Missing
+                    )))
+        {
+            // From-import probes __path__ before asking a module hook for
+            // the named export. An unguarded table can raise KeyError here.
+            return ModuleMember::OpaqueHook;
+        }
         if let Some(child) = child {
             match self.submodule_attachment(file, child, None, access, mode) {
                 SubmoduleAttachment::Attached(import) => {
@@ -2548,6 +4609,11 @@ impl<'a> Graph<'a> {
             _ => access,
         };
         if let Some(&file) = self.modules.get(module)
+            && self.unresolved_loop_target(scope, file, member, at)
+        {
+            return Value::Unknown;
+        }
+        if let Some(&file) = self.modules.get(module)
             && let Some(write) = self.module_global_write(file, member, before, access)
         {
             return self.module_global_value(scope, at, write);
@@ -2557,21 +4623,23 @@ impl<'a> Graph<'a> {
         {
             return replacement;
         }
-        if let Some(write) = self.module_member_write(module, member, access) {
-            return match write {
-                mutations::MemberWriteValue::Replacement(value) => value,
-                mutations::MemberWriteValue::Deleted => Value::MissingFrameworkMember,
-                mutations::MemberWriteValue::Ambiguous => {
+        let possible_writes = match self.module_member_write(module, member, access) {
+            Some(mutations::MemberWriteValue::Replacement(value)) => return value,
+            Some(mutations::MemberWriteValue::Deleted) => return Value::MissingFrameworkMember,
+            Some(mutations::MemberWriteValue::Ambiguous) => {
+                let Some(writes) = self.wildcard_scalar_writes(module, member) else {
                     self.scope_issue(
                         scope,
                         at,
                         "unresolved_attribute_write",
                         "module lookup may depend on a write with unresolved ordering or value",
                     );
-                    Value::Unknown
-                }
-            };
-        }
+                    return Value::Unknown;
+                };
+                Some(writes)
+            }
+            None => None,
+        };
         if let Some(&file) = self.modules.get(module) {
             return match self.selected_module_member(file, member, before, access, mode) {
                 ModuleMember::Binding(id, import) => {
@@ -2594,7 +4662,22 @@ impl<'a> Graph<'a> {
                             format!("module {module:?} deleted {member:?}"),
                         );
                     }
-                    self.binding(id, before, depth + 1)
+                    let original = self.binding(id, before, depth + 1);
+                    if let Some(mut values) = possible_writes {
+                        if !mutations::is_wildcard_scalar(&original) {
+                            self.scope_issue(
+                                scope,
+                                at,
+                                "unresolved_attribute_write",
+                                "the original module binding is outside the bounded scalar writes",
+                            );
+                            return Value::Unknown;
+                        }
+                        values.push(original);
+                        Value::alternatives(values)
+                    } else {
+                        original
+                    }
                 }
                 ModuleMember::Submodule(file, import) => {
                     self.read.extend(import);
@@ -2619,6 +4702,7 @@ impl<'a> Graph<'a> {
                     Value::Unknown
                 }
                 ModuleMember::OpaqueHook => {
+                    self.retain_opaque_lazy_return(scope, file, before, access);
                     self.scope_issue(
                         scope,
                         at,
@@ -2655,6 +4739,57 @@ impl<'a> Graph<'a> {
             .map_or(Value::Provider(submodule), |file| Value::Module(*file))
     }
 
+    fn retain_opaque_lazy_return(
+        &mut self,
+        scope: ScopeId,
+        file: ScopeId,
+        before: Location,
+        access: (ScopeId, Location),
+    ) {
+        if !self.phase03 || self.probing_identity || self.scopes[file].open_wildcard {
+            return;
+        }
+        let Some(hook) = self.local(file, "__getattr__", before) else {
+            return;
+        };
+        let Binding::Definition(definition, _) = self.symbols[hook].binding else {
+            return;
+        };
+        let [
+            Statement {
+                kind:
+                    StatementKind::Return(Some(Expression {
+                        kind: ExpressionKind::Name(name),
+                        ..
+                    })),
+                ..
+            },
+        ] = body_without_docstring(definition)
+        else {
+            return;
+        };
+        if !field_dispatch::plain_method(definition, 1)
+            || definition.parameters[0].text == *name
+            || self.binding_depends_on_branch(hook, before)
+            || ["__getattr__", name.as_str()].into_iter().any(|member| {
+                self.has_module_binding_write(file, member)
+                    || self
+                        .module_member_write(&self.files[file].module, member, access)
+                        .is_some()
+            })
+        {
+            return;
+        }
+        if let Some(target) = self.local(file, name, before)
+            && !self.binding_depends_on_branch(target, before)
+            && matches!(self.symbols[target].binding, Binding::Definition(definition, _)
+                if matches!(definition.kind, DefinitionKind::Function | DefinitionKind::Coroutine)
+                    && closures::passive_definition(definition))
+        {
+            self.edge(scope, target, UNRESOLVED_CALLBACK, "possible");
+        }
+    }
+
     fn lazy_value(
         &mut self,
         caller: ScopeId,
@@ -2666,8 +4801,26 @@ impl<'a> Graph<'a> {
         let evaluation = ValueEvaluation::Lazy {
             execution_scope,
             argument: branch.argument,
+            temporary: branch.temporary,
         };
-        let value = self.expression_value(branch.scope, branch.value, branch.at, depth, evaluation);
+        let value = if depth >= MAX_BINDING_CHAIN {
+            Value::Unknown
+        } else if let Some(target) = branch.table_target {
+            self.read.insert(target.table);
+            self.read.extend(target.provider);
+            self.lazy_loaded_module(branch.scope, target.module, execution_scope)
+                .map_or(Value::Unknown, |file| {
+                    self.lazy_attribute(
+                        Value::Module(file),
+                        target.attribute,
+                        (branch.scope, branch.at),
+                        depth + 1,
+                        execution_scope,
+                    )
+                })
+        } else {
+            self.expression_value(branch.scope, branch.value, branch.at, depth, evaluation)
+        };
         if value.contains_unknown() && self.scope_issues.len() == first_issue {
             self.scope_issue(
                 branch.scope,
@@ -2701,7 +4854,9 @@ impl<'a> Graph<'a> {
             unreachable!()
         };
         let ValueEvaluation::Lazy {
-            execution_scope, ..
+            execution_scope,
+            argument,
+            ..
         } = evaluation
         else {
             unreachable!()
@@ -2709,52 +4864,138 @@ impl<'a> Graph<'a> {
         let recurse = |this: &mut Self, expression| {
             this.expression_value(scope, expression, before, depth + 1, evaluation)
         };
-        let plain_hook = self.scopes[scope].owner.is_some_and(|id| {
-            matches!(self.symbols[id].binding, Binding::Definition(definition, _) if definition.decorators.is_empty())
-        });
-        if plain_hook && keywords.is_empty() {
-            match (recurse(self, function), arguments.as_slice()) {
-                (Value::Provider(provider), [base, name]) if provider == "builtins.getattr" => {
-                    if let (base @ Value::Module(_), Value::Text(name)) =
-                        (recurse(self, base), recurse(self, name))
-                    {
-                        return self.lazy_attribute(
-                            base,
-                            &name,
-                            (scope, before),
-                            depth + 1,
-                            execution_scope,
-                        );
-                    }
-                }
-                (Value::Provider(provider), [name]) if provider == "importlib.import_module" => {
-                    if let Value::Text(name) = recurse(self, name)
-                        && let Some(&target) = self.modules.get(name.as_str())
-                        && !within_package(&self.files[self.scopes[scope].file].module, &name)
-                    {
-                        // An omitted initializer can change the imported module or
-                        // prevent it from loading. This path requires selected packages.
-                        let parents: Option<Vec<_>> = name
-                            .match_indices('.')
-                            .map(|(end, _)| self.lazy_import_parent(&name, end))
-                            .collect();
-                        if let Some(parents) = parents {
-                            if let Some(caller) = execution_scope {
-                                let caller_module = &self.files[self.scopes[caller].file].module;
-                                self.scopes[caller]
-                                    .imports
-                                    .extend(parents.into_iter().filter(|&file| {
-                                        !within_package(caller_module, &self.files[file].module)
-                                    }));
-                                self.scopes[caller].imports.push(target);
-                            }
-                            return Value::Module(target);
+        let Some(hook) = self.scopes[scope].owner else {
+            return self.unresolved_lazy_call(scope, expression);
+        };
+        let Binding::Definition(definition, _) = self.symbols[hook].binding else {
+            return self.unresolved_lazy_call(scope, expression);
+        };
+        if definition.name.text != "__getattr__"
+            || !definition.decorators.is_empty()
+            || definition.is_generator
+        {
+            return self.unresolved_lazy_call(scope, expression);
+        }
+
+        // A module-owned literal mapping is safe to read through its builtin
+        // .get method. Other calls or dynamic mapping providers stay unknown.
+        if keywords.is_empty()
+            && let ExpressionKind::Member(receiver, member) = &function.kind
+            && member == "get"
+            && let [key] = arguments.as_slice()
+            && self.lazy_mapping_is_stable(scope, receiver, before, definition)
+            && let Value::Text(key) = recurse(self, key)
+            && let Value::Mapping(items) = recurse(self, receiver)
+        {
+            return items
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .rev()
+                .find_map(|pair| match &pair[0] {
+                    Value::Text(name) if name == &key => Some(pair[1].clone()),
+                    _ => None,
+                })
+                .unwrap_or(Value::None);
+        }
+
+        if self.lazy_provider_member(scope, function, before, "importlib", "import_module") {
+            let (name, package) = match (arguments.as_slice(), keywords.as_slice()) {
+                ([name], []) => (name, None),
+                ([name, package], []) => (name, Some(package)),
+                ([name], [(keyword, package)]) if keyword == "package" => (name, Some(package)),
+                ([], keywords) if !keywords.is_empty() => {
+                    let mut name = None;
+                    let mut package = None;
+                    for (keyword, value) in keywords {
+                        match keyword.as_str() {
+                            "name" if name.is_none() => name = Some(value),
+                            "package" if package.is_none() => package = Some(value),
+                            _ => return self.unresolved_lazy_call(scope, expression),
                         }
                     }
+                    let Some(name) = name else {
+                        return self.unresolved_lazy_call(scope, expression);
+                    };
+                    (name, package)
                 }
-                _ => {}
+                _ => return self.unresolved_lazy_call(scope, expression),
+            };
+            if let Value::Text(name) = recurse(self, name) {
+                let package = package.map(|package| recurse(self, package));
+                let package = match package {
+                    None => None,
+                    Some(Value::Text(package)) => Some(package),
+                    Some(_) => return self.unresolved_lazy_call(scope, expression),
+                };
+                if let Some(name) = resolve_lazy_import_name(&name, package.as_deref())
+                    && let Some(target) = self.lazy_loaded_module(scope, &name, execution_scope)
+                {
+                    return Value::Module(target);
+                }
+            }
+            return self.unresolved_lazy_call(scope, expression);
+        }
+
+        if keywords.is_empty()
+            && let (Value::Provider(provider), [base, name]) =
+                (recurse(self, function), arguments.as_slice())
+            && provider == "builtins.getattr"
+            && self
+                .module_member_write("builtins", "getattr", (scope, before))
+                .is_none()
+        {
+            if let (base @ Value::Module(_), Value::Text(name)) =
+                (recurse(self, base), recurse(self, name))
+            {
+                return self.lazy_attribute(
+                    base,
+                    &name,
+                    (scope, before),
+                    depth + 1,
+                    execution_scope,
+                );
+            }
+            return self.unresolved_lazy_call(scope, expression);
+        }
+
+        // The three-argument builtin form returns the selected module when a
+        // fromlist names the active __getattr__ argument. It does not infer
+        // the result of arbitrary imports or arbitrary fromlists.
+        if matches!(&function.kind, ExpressionKind::Name(name) if name == "__import__")
+            && self.unshadowed_lazy_builtin(scope, "__import__", before)
+            && let ([name], [(keyword, fromlist)]) = (arguments.as_slice(), keywords.as_slice())
+            && keyword == "fromlist"
+        {
+            let selected_fromlist = match &fromlist.kind {
+                ExpressionKind::Sequence { items, .. } => match items.as_slice() {
+                    [item] => match &item.kind {
+                        ExpressionKind::Name(parameter_name) => {
+                            argument.is_some_and(|(id, expected)| {
+                                !expected.is_empty()
+                                    && self.lexical(scope, parameter_name, before) == Some(id)
+                            })
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !selected_fromlist {
+                return self.unresolved_lazy_call(scope, expression);
+            }
+            if let Value::Text(name) = recurse(self, name)
+                && !name.starts_with('.')
+                && let Some(target) = self.lazy_loaded_module(scope, &name, execution_scope)
+            {
+                return Value::Module(target);
             }
         }
+        self.unresolved_lazy_call(scope, expression)
+    }
+
+    fn unresolved_lazy_call(&mut self, scope: ScopeId, expression: &Expression) -> Value {
         self.scope_issue(
             scope,
             expression.at,
@@ -2764,7 +5005,87 @@ impl<'a> Graph<'a> {
         Value::Unknown
     }
 
+    fn lazy_mapping_is_stable(
+        &self,
+        scope: ScopeId,
+        expression: &Expression,
+        before: Location,
+        hook: &Definition,
+    ) -> bool {
+        match &expression.kind {
+            ExpressionKind::Dictionary(_) => true,
+            ExpressionKind::Name(name) => {
+                let Some(id) = self.lexical(scope, name, before) else {
+                    return false;
+                };
+                let Binding::Variable(
+                    Some(Expression {
+                        kind: ExpressionKind::Dictionary(_),
+                        ..
+                    }),
+                    assignment,
+                ) = self.symbols[id].binding
+                else {
+                    return false;
+                };
+                let file = self.scopes[scope].file;
+                self.symbols[id].scope == file
+                    && self.scopes[file]
+                        .names
+                        .get(name.as_str())
+                        .is_some_and(|bindings| bindings.as_slice() == [id])
+                    && self.stable_lazy_table_owner(file, hook, name, assignment)
+            }
+            _ => false,
+        }
+    }
+
+    fn lazy_loaded_module(
+        &mut self,
+        scope: ScopeId,
+        name: &str,
+        execution_scope: Option<ScopeId>,
+    ) -> Option<ScopeId> {
+        let &target = self.modules.get(name)?;
+        let file = self.scopes[scope].file;
+        let source_module = &self.files[file].module;
+        let source_package = if self.files[file].is_package {
+            Some(source_module.as_str())
+        } else {
+            source_module.rsplit_once('.').map(|(package, _)| package)
+        };
+        if name == source_module || source_package == Some(name) {
+            return None;
+        }
+        // An omitted initializer can change the imported module or prevent it
+        // from loading. This path requires selected parent packages.
+        let parents: Option<Vec<_>> = name
+            .match_indices('.')
+            .map(|(end, _)| self.lazy_import_parent_for_hook(name, end, self.scopes[scope].owner))
+            .collect();
+        let parents = parents?;
+        if let Some(caller) = execution_scope {
+            let caller_module = &self.files[self.scopes[caller].file].module;
+            self.scopes[caller].imports.extend(
+                parents
+                    .into_iter()
+                    .filter(|&file| !within_package(caller_module, &self.files[file].module)),
+            );
+            self.scopes[caller].imports.push(target);
+        }
+        Some(target)
+    }
+
     fn lazy_import_parent(&self, name: &str, end: usize) -> Option<usize> {
+        self.lazy_import_parent_for_hook(name, end, None)
+    }
+
+    fn lazy_import_parent_for_hook(
+        &self,
+        name: &str,
+        end: usize,
+        active_hook: Option<SymbolId>,
+    ) -> Option<usize> {
         let &parent = self.modules.get(&name[..end])?;
         let child = name[end + 1..].split('.').next()?;
         // Loading a child can replace an existing attribute on its package.
@@ -2783,7 +5104,8 @@ impl<'a> Graph<'a> {
             || has_implicit_module_member(child, true)
             || self.local(parent, child, END).is_some()
             || self.local(parent, "__getattr__", END).is_some_and(|hook| {
-                !matches!(self.lazy_lookup(hook, child, END), LazyMember::Missing)
+                Some(hook) != active_hook
+                    && !matches!(self.lazy_lookup(hook, child, END), LazyMember::Missing)
             })
         {
             return None;
@@ -2817,8 +5139,8 @@ impl<'a> Graph<'a> {
     }
 
     fn lazy_lookup(&self, id: SymbolId, member: &str, before: Location) -> LazyMember<'a> {
-        self.lazy_dispatch(id, before, |name, scope, body, argument| {
-            (name == member).then(|| Self::lazy_branch(scope, body, argument))
+        self.lazy_dispatch(id, before, |name, branch| {
+            (name == member).then_some(branch)
         })
     }
 
@@ -2826,12 +5148,7 @@ impl<'a> Graph<'a> {
         &self,
         id: SymbolId,
         before: Location,
-        mut visit: impl FnMut(
-            &'a str,
-            ScopeId,
-            &'a [Statement],
-            Option<(SymbolId, &'a str)>,
-        ) -> Option<LazyMember<'a>>,
+        mut visit: impl FnMut(&'a str, LazyMember<'a>) -> Option<LazyMember<'a>>,
     ) -> LazyMember<'a> {
         if self.binding_depends_on_branch(id, before) {
             return LazyMember::Conditional;
@@ -2853,6 +5170,16 @@ impl<'a> Graph<'a> {
             .by_location
             .get(&(scope, parameter.at.line, parameter.at.column))
             .copied();
+        if self.phase03
+            && let Some(table) = self.proven_lazy_table(scope, definition, parameter)
+        {
+            for (name, branch) in table.branches {
+                if let Some(result) = visit(name, LazyMember::Branch(branch)) {
+                    return result;
+                }
+            }
+            return table.fallback;
+        }
         // Prove literal dispatch only, after ordinary module lookup failed.
         for statement in &definition.body {
             if let StatementKind::Raise(Some(exception)) = &statement.kind {
@@ -2901,6 +5228,29 @@ impl<'a> Graph<'a> {
             if !otherwise.is_empty() {
                 break;
             }
+            if self.phase03
+                && let ExpressionKind::Membership {
+                    element,
+                    container,
+                    contains: true,
+                } = &test.kind
+                && matches!(&element.kind, ExpressionKind::Name(name) if name == &parameter.text)
+                && matches!(&container.kind, ExpressionKind::Name(name) if name == "__all__")
+                && let Some(names) = self.lazy_all_guard_names(scope, statement.at, definition)
+            {
+                for name in names {
+                    let ExpressionKind::Text(name) = &name.kind else {
+                        return LazyMember::Unknown;
+                    };
+                    if let Some(result) = visit(
+                        name,
+                        self.lazy_branch(scope, body, parameter_id.map(|id| (id, name.as_str()))),
+                    ) {
+                        return result;
+                    }
+                }
+                continue;
+            }
             if let ExpressionKind::Membership {
                 element,
                 container,
@@ -2915,8 +5265,19 @@ impl<'a> Graph<'a> {
                         kind: ExpressionKind::Dictionary(items),
                         ..
                     }),
-                    _,
+                    assignment,
                 ) = self.symbols[table].binding
+                && self.symbols[table].scope == self.scopes[scope].file
+                && self.scopes[self.scopes[scope].file]
+                    .names
+                    .get(mapping.as_str())
+                    .is_some_and(|bindings| bindings.len() == 1 && bindings[0] == table)
+                && self.stable_lazy_table_owner(
+                    self.scopes[scope].file,
+                    definition,
+                    mapping,
+                    assignment,
+                )
             {
                 for pair in items.as_chunks::<2>().0 {
                     let ExpressionKind::Text(text) = &pair[0].kind else {
@@ -2924,9 +5285,45 @@ impl<'a> Graph<'a> {
                     };
                     if let Some(result) = visit(
                         text,
-                        scope,
-                        body,
-                        parameter_id.map(|id| (id, text.as_str())),
+                        self.lazy_branch(scope, body, parameter_id.map(|id| (id, text.as_str()))),
+                    ) {
+                        return result;
+                    }
+                }
+                continue;
+            }
+            if let ExpressionKind::Membership {
+                element,
+                container,
+                contains: true,
+            } = &test.kind
+                && matches!(&element.kind, ExpressionKind::Name(name) if name == &parameter.text)
+                && let ExpressionKind::Name(table_name) = &container.kind
+                && let Some(table) = self.lexical(scope, table_name, statement.at)
+                && !self.binding_depends_on_branch(table, statement.at)
+                && let Binding::Variable(
+                    Some(Expression {
+                        kind: ExpressionKind::LiteralTextSet(names),
+                        ..
+                    }),
+                    assignment,
+                ) = self.symbols[table].binding
+                && self.symbols[table].scope == self.scopes[scope].file
+                && self.scopes[self.scopes[scope].file]
+                    .names
+                    .get(table_name.as_str())
+                    .is_some_and(|bindings| bindings.len() == 1 && bindings[0] == table)
+                && self.stable_lazy_table_owner(
+                    self.scopes[scope].file,
+                    definition,
+                    table_name,
+                    assignment,
+                )
+            {
+                for name in names {
+                    if let Some(result) = visit(
+                        name,
+                        self.lazy_branch(scope, body, parameter_id.map(|id| (id, name.as_str()))),
                     ) {
                         return result;
                     }
@@ -2952,9 +5349,7 @@ impl<'a> Graph<'a> {
             }
             if let Some(result) = visit(
                 text,
-                scope,
-                body,
-                parameter_id.map(|id| (id, text.as_str())),
+                self.lazy_branch(scope, body, parameter_id.map(|id| (id, text.as_str()))),
             ) {
                 return result;
             }
@@ -2962,31 +5357,250 @@ impl<'a> Graph<'a> {
         LazyMember::Unknown
     }
 
+    fn lazy_all_guard_names(
+        &self,
+        scope: ScopeId,
+        before: Location,
+        hook: &Definition,
+    ) -> Option<&'a [Expression]> {
+        let file = self.scopes[scope].file;
+        let [guard, fallback] = hook.body.as_slice() else {
+            return None;
+        };
+        let [all] = self.scopes[file].names.get("__all__")?.as_slice() else {
+            return None;
+        };
+        let Binding::Variable(
+            Some(Expression {
+                kind: ExpressionKind::Sequence { items, .. },
+                ..
+            }),
+            at,
+        ) = self.symbols[*all].binding
+        else {
+            return None;
+        };
+        let module = &self.files[file].module;
+        if !hook.decorators.is_empty()
+            || position(guard.at) != position(before)
+            || !matches!(fallback.kind, StatementKind::Raise(_))
+            || position(at) >= position(hook.name.at)
+            || self.exposed_export_lists.contains(&file)
+            || self.lexical(scope, "__all__", before) != Some(*all)
+            || self.binding_depends_on_branch(*all, END)
+            || self
+                .module_member_write(module, "__all__", (file, END))
+                .is_some()
+            || !items
+                .iter()
+                .all(|item| matches!(item.kind, ExpressionKind::Text(_)))
+        {
+            return None;
+        }
+
+        // This guard must read the original list. A second module-level use
+        // could alias it, mutate it, or hand it to code that mutates it.
+        let stable = self.scopes[file]
+            .body
+            .iter()
+            .all(|statement| match &statement.kind {
+                StatementKind::Import(_) => true,
+                StatementKind::Assign { names, .. } => {
+                    position(statement.at) == position(at) && names.len() == 1
+                }
+                StatementKind::Define(definition) => std::ptr::eq(definition, hook),
+                StatementKind::If {
+                    test,
+                    body,
+                    otherwise,
+                } if otherwise.is_empty()
+                    && !self.modules.contains_key("typing")
+                    && self
+                        .imported_module_write("typing", (file, test.at))
+                        .is_none()
+                    && self
+                        .module_member_write("typing", "TYPE_CHECKING", (file, test.at))
+                        .is_none()
+                    && body
+                        .iter()
+                        .all(|statement| matches!(statement.kind, StatementKind::Import(_))) =>
+                {
+                    matches!(&test.kind, ExpressionKind::Name(name)
+                    if self.local(file, name, test.at).is_some_and(|binding| {
+                        matches!(self.symbols[binding].binding, Binding::Import(import)
+                            if import.level == 0 && import.module == "typing"
+                                && import.member.as_deref() == Some("TYPE_CHECKING"))
+                    }))
+                }
+                StatementKind::Evaluate(Expression {
+                    kind: ExpressionKind::Text(_),
+                    ..
+                }) => true,
+                _ => false,
+            });
+        stable.then_some(items)
+    }
+
     fn lazy_branch(
+        &self,
         scope: ScopeId,
         body: &'a [Statement],
         argument: Option<(SymbolId, &'a str)>,
     ) -> LazyMember<'a> {
-        if let Some((
+        let Some((
             Statement {
                 kind: StatementKind::Return(Some(value)),
                 at,
             },
-            imports,
+            prefix,
         )) = body.split_last()
-            && imports
-                .iter()
-                .all(|stmt| matches!(stmt.kind, StatementKind::Import(_)))
+        else {
+            return LazyMember::Unknown;
+        };
+        let (imports, temporary) = if prefix
+            .iter()
+            .all(|stmt| matches!(stmt.kind, StatementKind::Import(_)))
         {
-            return LazyMember::Branch(LazyBranch {
-                scope,
-                imports,
-                value,
-                at: *at,
-                argument,
-            });
+            (prefix, None)
+        } else if self.phase03
+            && let Some(temporary) = self.bounded_lazy_temporary(scope, prefix, value)
+        {
+            (&[][..], Some(temporary))
+        } else if self.phase03
+            && lazy_type_imports::literal_import_temporary(prefix, value).is_some()
+            && let [
+                Statement {
+                    kind:
+                        StatementKind::Assign {
+                            names,
+                            value: Some(initializer),
+                            annotation: None,
+                        },
+                    at,
+                },
+            ] = prefix
+        {
+            (
+                &[][..],
+                Some(LazyTemporary {
+                    names,
+                    value: initializer,
+                    at: *at,
+                }),
+            )
+        } else {
+            return LazyMember::Unknown;
+        };
+        LazyMember::Branch(LazyBranch {
+            scope,
+            imports,
+            temporary,
+            value,
+            at: *at,
+            argument,
+            table_target: None,
+        })
+    }
+
+    fn bounded_lazy_temporary(
+        &self,
+        scope: ScopeId,
+        prefix: &'a [Statement],
+        returned: &Expression,
+    ) -> Option<LazyTemporary<'a>> {
+        let [statement] = prefix else {
+            return None;
+        };
+        let hook = self.scopes[scope].owner?;
+        let Binding::Definition(definition, _) = self.symbols[hook].binding else {
+            return None;
+        };
+        if definition.name.text != "__getattr__"
+            || !definition.decorators.is_empty()
+            || definition.is_generator
+        {
+            return None;
         }
-        LazyMember::Unknown
+        let (names, value) = match &statement.kind {
+            StatementKind::Assign {
+                names,
+                value: Some(value),
+                annotation: None,
+            } if names.len() == 1
+                && matches!(value.kind, ExpressionKind::Call { .. })
+                && (match &value.kind {
+                    ExpressionKind::Call { function, .. } => {
+                        self.lazy_provider_member(
+                            scope,
+                            function,
+                            statement.at,
+                            "importlib",
+                            "import_module",
+                        ) || matches!(&function.kind, ExpressionKind::Name(name)
+                            if name == "__import__"
+                                && self.unshadowed_lazy_builtin(scope, "__import__", statement.at))
+                    }
+                    _ => false,
+                }) =>
+            {
+                (names, value)
+            }
+            StatementKind::AssignUnpack { names, value }
+                if names.len() == 2
+                    && matches!(&value.kind, ExpressionKind::Subscript { value: table, index }
+                        if matches!(&table.kind, ExpressionKind::Name(_))
+                            && matches!(&index.kind, ExpressionKind::Name(name)
+                                if definition.parameters.first().is_some_and(|parameter| parameter.text == *name))) =>
+            {
+                let ExpressionKind::Subscript { value: table, .. } = &value.kind else {
+                    unreachable!()
+                };
+                let ExpressionKind::Name(table_name) = &table.kind else {
+                    unreachable!()
+                };
+                let table_id = self.lexical(scope, table_name, statement.at)?;
+                let Binding::Variable(
+                    Some(Expression {
+                        kind: ExpressionKind::Dictionary(items),
+                        ..
+                    }),
+                    assignment,
+                ) = self.symbols[table_id].binding
+                else {
+                    return None;
+                };
+                let file = self.scopes[scope].file;
+                let (rows, remainder) = items.as_chunks::<2>();
+                if self.symbols[table_id].scope != file
+                    || self.scopes[file]
+                        .names
+                        .get(table_name.as_str())
+                        .is_none_or(|bindings| bindings.as_slice() != [table_id])
+                    || !self.stable_lazy_table_owner(file, definition, table_name, assignment)
+                    || !remainder.is_empty()
+                    || rows.iter().any(|[key, target]| {
+                        !matches!(key.kind, ExpressionKind::Text(_))
+                            || !matches!(&target.kind, ExpressionKind::Sequence { list: false, items }
+                                if items.len() == names.len()
+                                    && items.iter().all(|item| matches!(item.kind, ExpressionKind::Text(_))))
+                    })
+                {
+                    return None;
+                }
+                (names, value)
+            }
+            _ => return None,
+        };
+        if names.iter().any(|name| {
+            name.text == "__all__" || !public_api::expression_mentions_name(returned, &name.text)
+        }) {
+            return None;
+        }
+        Some(LazyTemporary {
+            names,
+            value,
+            at: statement.at,
+        })
     }
 
     fn member(
@@ -2996,17 +5610,92 @@ impl<'a> Graph<'a> {
         access: (ScopeId, Location),
         depth: usize,
     ) -> Value {
+        self.member_with_receiver(base, name, access, depth, None)
+    }
+
+    fn member_with_receiver(
+        &mut self,
+        base: Value,
+        name: &str,
+        access: (ScopeId, Location),
+        depth: usize,
+        receiver: Option<&Expression>,
+    ) -> Value {
+        let base = if self.phase03
+            && matches!(base, Value::Unknown)
+            && let Some(receiver) = receiver
+            && let Some(parameter) = self.parameter_binding(access.0, receiver, access.1)
+        {
+            match self.protocol_argument(parameter) {
+                Some(argument @ class_protocols::Argument::Future(future))
+                    if name == "add_done_callback" =>
+                {
+                    self.depend_on_protocol_argument(parameter, argument);
+                    Value::Future(future)
+                }
+                Some(argument @ class_protocols::Argument::Instance(class, _))
+                    if !name.starts_with('_')
+                        && self.list_initialized_class(class, access).is_some() =>
+                {
+                    self.depend_on_protocol_argument(parameter, argument);
+                    Value::Instance(class)
+                }
+                _ => base,
+            }
+        } else {
+            base
+        };
         match base {
+            Value::Callable(invocation)
+                if name == "__type_params__"
+                    && !invocation.verified
+                    && self.type_parameters.contains_key(&invocation.target)
+                    && (!self.is_class(invocation.target)
+                        || !self.has_unmodeled_class_write(invocation.target)
+                            && self
+                                .class_discovery_writes(invocation.target, access.0)
+                                .is_empty()
+                            && self
+                                .class_member_at(invocation.target, name, depth + 1, Some(access))
+                                .is_none()) =>
+            {
+                Value::NativeTypeParameters(invocation.target)
+            }
+            Value::NativeTypeParameter(id) if name == "__name__" => {
+                Value::Text(self.symbols[id].name.text.clone())
+            }
+            Value::NativeTypeParameter(id)
+                if matches!(name, "__bound__" | "__constraints__" | "__default__") =>
+            {
+                self.native_type_metadata(id, name, access, false)
+            }
+            Value::NativeTypeAlias(id) if name == "__value__" => {
+                self.native_type_alias_value(id, access, false)
+            }
+            Value::NativeTypeAlias(id) if name == "__type_params__" => {
+                Value::NativeTypeParameters(id)
+            }
+            Value::StubModule { visible, loaded } => {
+                self.stub_module_member(visible, loaded, name, access, depth)
+            }
+            Value::Module(file) if name == "__dict__" && self.is_wildcard_module(file) => {
+                Value::ModuleNamespace(file)
+            }
             Value::Alternatives(values) => Value::alternatives(
                 values
                     .into_iter()
-                    .map(|value| self.member(value, name, access, depth + 1))
+                    .map(|value| {
+                        self.member_with_receiver(value, name, access, depth + 1, receiver)
+                    })
                     .collect(),
             ),
             Value::ReceiverParameter(parameter) => {
                 Value::ReceiverMethod(parameter, name.to_owned())
             }
             Value::CommandNamespace(file) if name == "get" => Value::CommandNamespaceGet(file),
+            Value::LocalNamespace(..) | Value::NamespaceCopy(_) if name == "get" => {
+                Value::Provider("skarmory.local_namespace.get".into())
+            }
             Value::FrameworkCode(target) if name == "co_name" => {
                 Value::Text(self.symbols[target].name.text.clone())
             }
@@ -3041,6 +5730,13 @@ impl<'a> Graph<'a> {
                 ModuleMemberAccess::Attribute,
                 depth,
             ),
+            Value::Provider(provider) if provider == "builtins.open.result" && name == "read" => {
+                Value::Provider("builtins.open.result.read".into())
+            }
+            Value::UnknownText if name == "splitlines" => {
+                Value::Provider("builtins.text.splitlines".into())
+            }
+            Value::UnknownText if name == "strip" => Value::Provider("builtins.text.strip".into()),
             Value::InitializedStdlibOs if name == "PathLike" => {
                 Value::Provider("os.PathLike".into())
             }
@@ -3052,6 +5748,7 @@ impl<'a> Graph<'a> {
                 ModuleMemberAccess::Attribute,
                 depth,
             ),
+            Value::StdlibLogger if name == "info" => Value::StdlibLoggerInfo,
             Value::ProjectPath(path) => self.project_path_member(path, name, access),
             Value::Instance(class) | Value::Callable(Invocation { target: class, .. })
                 if self.is_class(class) =>
@@ -3068,9 +5765,63 @@ impl<'a> Graph<'a> {
                 {
                     return value;
                 }
+                if self.phase03
+                    && matches!(base, Value::Instance(_))
+                    && let Some(value) =
+                        self.aliased_constructor_member(class, name, receiver, access)
+                {
+                    return value;
+                }
                 let member = self
                     .class_member_at(class, name, depth, Some(access))
-                    .unwrap_or(Value::Unknown);
+                    .unwrap_or_else(|| {
+                        if name == "__subclasses__" && matches!(base, Value::Callable(_)) {
+                            self.metaclass_subclass_lookup(class, access, depth)
+                        } else {
+                            Value::Unknown
+                        }
+                    });
+                if let Value::AssignedProperty(attribute, _) = member {
+                    return Value::AssignedProperty(
+                        attribute,
+                        matches!(base, Value::Instance(_)).then_some(class),
+                    );
+                }
+                if matches!(member, Value::UnittestDescription(_)) {
+                    return Value::UnittestDescription(if matches!(base, Value::Instance(_)) {
+                        receiver.and_then(|receiver| {
+                            let method =
+                                self.unittest_method_name(access.0, receiver, access.1, 0)?;
+                            if let Some(parameter) =
+                                self.parameter_binding(access.0, receiver, access.1)
+                                && let Some(argument) = self.protocol_argument(parameter)
+                            {
+                                self.depend_on_protocol_argument(parameter, argument);
+                            }
+                            Some((class, method))
+                        })
+                    } else {
+                        None
+                    });
+                }
+                if matches!(base, Value::Instance(_)) && matches!(member, Value::EmptyListFunction)
+                {
+                    return Value::Unknown;
+                }
+                if self.phase03
+                    && matches!(base, Value::Instance(_))
+                    && matches!(&member, Value::Callable(invocation)
+                        if self.is_bound_source_provider_wrapper(invocation.target))
+                    && self.source_instance_member_may_change(class, name, access)
+                {
+                    self.scope_issue(
+                        access.0,
+                        access.1,
+                        "unresolved_descriptor",
+                        "a possible receiver attribute write can replace the bound source wrapper",
+                    );
+                    return Value::Unknown;
+                }
                 if matches!(&member, Value::Provider(provider) if provider == "django.views.View.as_view")
                     && matches!(base, Value::Callable(_))
                 {
@@ -3112,6 +5863,41 @@ impl<'a> Graph<'a> {
                             "explicit property access is outside the unittest model",
                         );
                     }
+                    return Value::Unknown;
+                }
+                let may_be_property = match &member {
+                    Value::Alternatives(values) => values
+                        .iter()
+                        .any(|value| matches!(value, Value::SourceProperty(_))),
+                    value => matches!(value, Value::SourceProperty(_)),
+                };
+                if may_be_property {
+                    // Access through a class can transfer the descriptor to another class.
+                    self.scope_issue(
+                        access.0,
+                        access.1,
+                        "unresolved_descriptor",
+                        "property access requires a bounded fresh receiver and immediate call",
+                    );
+                    return Value::Unknown;
+                }
+                if matches!(base, Value::Instance(_))
+                    && matches!(member, Value::IdentityDefaultFunction(_))
+                {
+                    // A fresh instance fills the lambda's single parameter.
+                    // An existing instance may shadow the class descriptor.
+                    if receiver.is_some_and(|receiver| {
+                        self.plain_provider_constructor(access.0, receiver, access.1) == Some(class)
+                    }) && self.plain_default_provider(class, access, &BTreeSet::new())
+                    {
+                        return Value::BoundIdentityFunction(class);
+                    }
+                    self.scope_issue(
+                        access.0,
+                        access.1,
+                        "unresolved_descriptor",
+                        "identity lambda binding requires a fresh instance with ordinary attribute lookup",
+                    );
                     return Value::Unknown;
                 }
                 if let Value::Callable(invocation) = member
@@ -3178,6 +5964,9 @@ impl<'a> Graph<'a> {
             Value::CeleryConfig(object) if name == "update" => {
                 Value::Method(object, ObjectKind::CeleryApp, "conf.update".into())
             }
+            Value::CeleryConfig(object) if name == "broker_url" => {
+                self.celery_broker_option(object, access)
+            }
             Value::Object(
                 site,
                 kind @ (ObjectKind::App
@@ -3206,7 +5995,29 @@ impl<'a> Graph<'a> {
                 }
             },
             Value::Object(object, kind) => Value::Method(object, kind, name.into()),
-            Value::Executor if name == "submit" => Value::Submit,
+            Value::Executor(true) if name == "submit" => {
+                if self
+                    .module_member_write(futures::THREAD_POOL, "submit", access)
+                    .is_none()
+                {
+                    Value::Submit(true)
+                } else {
+                    Value::Unknown
+                }
+            }
+            Value::Executor(false) if name == "submit" => Value::Submit(false),
+            Value::Future(future) => self.future_member(future, name, access),
+            Value::EventLoop(site) => self.event_loop_method(site, name, access),
+            Value::TwistedResource(site)
+                if name == "putChild"
+                    && self.unchanged_class_provider(
+                        class_protocols::RESOURCE,
+                        "putChild",
+                        access,
+                    ) =>
+            {
+                Value::TwistedPutChild(site)
+            }
             Value::Process(target) if name == "start" => Value::Start(target),
             _ => Value::Unknown,
         }
@@ -3342,6 +6153,14 @@ impl<'a> Graph<'a> {
     }
 
     fn dependency_class(&self, provider: &str) -> Option<external_classes::Class> {
+        self.external_class_index(provider)?
+            .class_with_bounded_initializers(provider)
+    }
+
+    fn external_class_index(
+        &self,
+        provider: &str,
+    ) -> Option<&external_classes::ExternalClassIndex> {
         let index = self.external_classes?;
         let top = provider.split('.').next()?;
         // Selected, ambiguous, and namespace project modules retain priority.
@@ -3355,7 +6174,20 @@ impl<'a> Graph<'a> {
         {
             return None;
         }
-        index.class_with_bounded_initializers(provider)
+        Some(index)
+    }
+
+    fn dependency_class_with_initializer_status(
+        &self,
+        provider: &str,
+    ) -> Option<(external_classes::Class, bool)> {
+        self.external_class_index(provider)?
+            .class_with_initializer_status(provider)
+    }
+
+    fn dependency_class_metadata(&self, provider: &str) -> Option<external_classes::Class> {
+        self.dependency_class_with_initializer_status(provider)
+            .map(|(class, _)| class)
     }
 
     fn dependency_ancestor(
@@ -3383,7 +6215,7 @@ impl<'a> Graph<'a> {
             Value::Callable(Invocation { target, .. }) if self.is_class(target) => {
                 self.dependency_ancestor(target, depth + 1)
             }
-            Value::Provider(provider) => self.dependency_class(&provider),
+            Value::Provider(provider) => self.dependency_class_metadata(&provider),
             _ => None,
         }
     }
@@ -3424,7 +6256,205 @@ impl<'a> Graph<'a> {
         self.class_member_at(id, name, depth, None)
     }
 
+    fn declared_class_member(
+        &mut self,
+        class: SymbolId,
+        class_scope: ScopeId,
+        name: &str,
+        depth: usize,
+        access: Option<(ScopeId, Location)>,
+    ) -> Option<Value> {
+        if self.phase03 && self.ctypes_field_masks_member(class, class_scope, name) {
+            // The source member is hidden by a ctypes field descriptor.
+            return Some(Value::Unknown);
+        }
+        let class_name = self.symbols[class].name.text.trim_start_matches('_');
+        if !self.phase03 || class_name.is_empty() {
+            let attribute = self.local(class_scope, name, END)?;
+            return Some(self.binding(attribute, END, depth + 1));
+        }
+        // The class stores private declarations under their mangled keys.
+        // Keep each declaration's source spelling and location for reports.
+        if is_private_name(name) {
+            return None;
+        }
+        let explicit = self.local_raw(class_scope, name, END);
+        let private = private_source_spelling(class_name, name)
+            .and_then(|spelling| self.local_raw(class_scope, spelling, END));
+        let attribute = explicit
+            .into_iter()
+            .chain(private)
+            .max_by_key(|&id| position(self.symbols[id].name.at))?;
+        if explicit.is_some() && private.is_some() && self.binding_depends_on_branch(attribute, END)
+        {
+            // The conditional binding model follows one source spelling.
+            // It cannot establish the active declaration across both spellings.
+            if let Some((scope, at)) = access {
+                self.scope_issue(
+                    scope,
+                    at,
+                    "ambiguous_binding",
+                    "a private attribute has conditional declarations under different spellings",
+                );
+            }
+            return Some(Value::Unknown);
+        }
+        if self.assigned_property_getters.contains_key(&attribute) {
+            return Some(Value::AssignedProperty(attribute, None));
+        }
+        Some(self.binding(attribute, END, depth + 1))
+    }
+
+    fn plain_protocol_metadata(
+        &self,
+        definition: &Definition,
+        scope: ScopeId,
+        access: Option<(ScopeId, Location)>,
+    ) -> bool {
+        let site = access.unwrap_or((scope, definition.name.at));
+        let Some(&class) =
+            self.by_location
+                .get(&(scope, definition.name.at.line, definition.name.at.column))
+        else {
+            return false;
+        };
+        let Binding::Definition(_, class_scope) = self.symbols[class].binding else {
+            return false;
+        };
+        // A simple protocol's subclass hook only installs typing metadata.
+        // Calls or ordinary members inherited from Protocol remain unresolved.
+        !definition.has_class_keywords()
+            && definition.decorators.is_empty()
+            && self.imported_module_write("typing", site).is_none()
+            && [
+                "Protocol",
+                "_ProtocolMeta",
+                "_get_protocol_attrs",
+                "_no_init_or_replace_init",
+            ]
+            .iter()
+            .all(|member| self.module_member_write("typing", member, site).is_none())
+            && self
+                .module_member_write("typing.Protocol", "__init_subclass__", site)
+                .is_none()
+            && self
+                .module_member_write("typing.Generic", "__init_subclass__", site)
+                .is_none()
+            && body_without_docstring(definition).iter().all(|statement| {
+                if matches!(statement.kind, StatementKind::SetClassGlobal { .. }) {
+                    return self.declaration_contracts.get(&class) == Some(&"typing_protocol");
+                }
+                if let StatementKind::Assign {
+                    names,
+                    value,
+                    annotation,
+                } = &statement.kind
+                {
+                    return self.declaration_contracts.get(&class) == Some(&"typing_protocol")
+                        && names.iter().all(|name| !name.text.starts_with('_'))
+                        && annotation.as_ref().is_none_or(|expr| {
+                            self.bound_protocol_annotation(class_scope, statement.at, expr)
+                        })
+                        && value.as_ref().is_none_or(|expr| {
+                            matches!(
+                                expr.kind,
+                                ExpressionKind::None
+                                    | ExpressionKind::Scalar(_)
+                                    | ExpressionKind::Text(_)
+                                    | ExpressionKind::Bool(_)
+                                    | ExpressionKind::ConstantLambda
+                                    | ExpressionKind::NullaryConstantLambda
+                            )
+                        });
+                }
+                matches!(&statement.kind, StatementKind::Define(method)
+                if method.kind == DefinitionKind::Function
+                    && !method.name.text.starts_with('_')
+                    && method.decorators.is_empty()
+                    && method.defaults.is_empty()
+                    && method.annotations.iter().all(|annotation| {
+                        self.bound_protocol_annotation(class_scope, statement.at, annotation)
+                    })
+                    && !method.is_generator
+                    && body_without_docstring(method).iter().all(|entry| {
+                        matches!(&entry.kind, StatementKind::Evaluate(Expression {
+                            kind: ExpressionKind::Scalar(_), ..
+                        }))
+                    }))
+            })
+    }
+
+    fn bound_protocol_annotation(
+        &self,
+        scope: ScopeId,
+        before: Location,
+        annotation: &Expression,
+    ) -> bool {
+        let file = self.scopes[scope].file;
+        let ExpressionKind::Name(name) = &annotation.kind else {
+            return matches!(
+                annotation.kind,
+                ExpressionKind::Text(_) | ExpressionKind::None
+            );
+        };
+        if self.files[file].facts.postponed_annotations {
+            return true;
+        }
+        if self.scopes[file].open_wildcard
+            || self.has_module_binding_write(file, name)
+            || self
+                .module_member_write(&self.files[file].module, name, (scope, before))
+                .is_some()
+        {
+            return false;
+        }
+        match self.lexical_binding(scope, name, before, true) {
+            LexicalBinding::Found(id) => {
+                !self.binding_depends_on_branch(id, before)
+                    && matches!(
+                        self.symbols[id].binding,
+                        Binding::Definition(..)
+                            | Binding::Import(_)
+                            | Binding::Variable(Some(_), _)
+                    )
+            }
+            LexicalBinding::Missing => {
+                matches!(
+                    name.as_str(),
+                    "str"
+                        | "int"
+                        | "bool"
+                        | "float"
+                        | "bytes"
+                        | "list"
+                        | "tuple"
+                        | "dict"
+                        | "set"
+                        | "object"
+                ) && self
+                    .module_member_write("builtins", name, (scope, before))
+                    .is_none()
+            }
+            LexicalBinding::UnboundLocal => false,
+        }
+    }
+
     fn class_member_at(
+        &mut self,
+        id: SymbolId,
+        name: &str,
+        depth: usize,
+        access: Option<(ScopeId, Location)>,
+    ) -> Option<Value> {
+        let value = self.class_member_lookup(id, name, depth, access)?;
+        Some(if self.phase03 {
+            self.source_property_value(value)
+        } else {
+            value
+        })
+    }
+
+    fn class_member_lookup(
         &mut self,
         id: SymbolId,
         name: &str,
@@ -3435,7 +6465,7 @@ impl<'a> Graph<'a> {
             return Some(Value::Unknown);
         }
         let symbol = &self.symbols[id];
-        let class_declaration_scope = symbol.scope;
+        let decl_scope = symbol.scope;
         let Binding::Definition(definition, class_scope) = symbol.binding else {
             unreachable!()
         };
@@ -3448,6 +6478,12 @@ impl<'a> Graph<'a> {
         match access.and_then(|site| self.class_member_write(id, name, site)) {
             Some(mutations::MemberWriteValue::Replacement(value)) => return Some(value),
             Some(mutations::MemberWriteValue::Ambiguous) => {
+                if let Some(method) = self.wildcard_static_method(id, name)
+                    && let Some(mut alternatives) = self.wildcard_static_replacements(id, name)
+                {
+                    alternatives.push(Value::Callable(Invocation::ordinary(method)));
+                    return Some(Value::alternatives(alternatives));
+                }
                 if let Some((scope, at)) = access {
                     self.scope_issue(
                         scope,
@@ -3460,17 +6496,25 @@ impl<'a> Graph<'a> {
             }
             Some(mutations::MemberWriteValue::Deleted) => {}
             None => {
-                if let Some(attribute) = self
-                    .metaclass_member(id, name)
-                    .or_else(|| self.local(class_scope, name, END))
-                {
+                if let Some(value) = self.subclass_stores.member(id, name) {
+                    return Some(value);
+                }
+                if let Some(value) = self.metaclass_scalar_member(id, name) {
+                    return Some(value);
+                }
+                if let Some(attribute) = self.metaclass_member(id, name) {
                     return Some(self.binding(attribute, END, depth + 1));
+                }
+                if let Some(value) =
+                    self.declared_class_member(id, class_scope, name, depth, access)
+                {
+                    return Some(value);
                 }
             }
         }
         let inherited = match definition.bases.as_slice() {
             [] => None,
-            [base] => match self.class_base(symbol.scope, base, definition.name.at, depth + 1) {
+            [base] => match self.class_base(decl_scope, base, definition.name.at, depth + 1) {
                 Value::Callable(Invocation { target: parent, .. }) if self.is_class(parent) => {
                     self.class_member_at(parent, name, depth + 1, access)
                 }
@@ -3498,6 +6542,22 @@ impl<'a> Graph<'a> {
                     }
                 }
                 Value::Provider(base)
+                    if self.phase03
+                        && name == "__init_subclass__"
+                        && base == "typing.Protocol"
+                        && self.plain_protocol_metadata(definition, decl_scope, access) =>
+                {
+                    None
+                }
+                Value::Provider(base)
+                    if self.phase03
+                        && matches!(base.as_str(), "ctypes.Structure" | "ctypes.Union")
+                        && matches!(name, "__new__" | "__init__" | "__init_subclass__")
+                        && self.bounded_ctypes_layout(decl_scope, definition) =>
+                {
+                    None
+                }
+                Value::Provider(base)
                     if name == "__init_subclass__" && builtin_noop_subclass_hook(&base) =>
                 {
                     None
@@ -3506,6 +6566,24 @@ impl<'a> Graph<'a> {
                     match (framework_class_provider(&base), name) {
                         (Some(role), "assertEqual" | "assertNotEqual") if role.is_unittest() => {
                             Some(Value::UnittestComparison)
+                        }
+                        (Some(FrameworkClassRole::Unittest), "shortDescription")
+                            if self.unchanged_class_provider(
+                                &base,
+                                name,
+                                access.unwrap_or((decl_scope, definition.name.at)),
+                            ) =>
+                        {
+                            Some(Value::UnittestDescription(None))
+                        }
+                        (Some(FrameworkClassRole::Unittest), "__new__" | "__init__")
+                            if self.unchanged_class_provider(
+                                &base,
+                                name,
+                                access.unwrap_or((decl_scope, definition.name.at)),
+                            ) =>
+                        {
+                            None
                         }
                         (
                             Some(
@@ -3524,6 +6602,8 @@ impl<'a> Graph<'a> {
                         | (
                             Some(
                                 FrameworkClassRole::PydanticModel
+                                | FrameworkClassRole::TwistedResource
+                                | FrameworkClassRole::PackagingCommand
                                 | FrameworkClassRole::CeleryTask
                                 | FrameworkClassRole::DjangoSignal
                                 | FrameworkClassRole::DjangoForm
@@ -3558,19 +6638,18 @@ impl<'a> Graph<'a> {
                 Value::Provider(provider)
                     if self.phase03
                         && matches!(name, "__new__" | "__init__" | "__init_subclass__")
-                        && self.dependency_class(&provider).is_some_and(|class| {
-                            !class.members.contains_key(name)
-                                && self
-                                    .module_member_write(
-                                        &provider,
-                                        name,
-                                        access.unwrap_or((
-                                            class_declaration_scope,
-                                            definition.name.at,
-                                        )),
-                                    )
-                                    .is_none()
-                        }) =>
+                        && self
+                            .dependency_class_metadata(&provider)
+                            .is_some_and(|class| {
+                                !class.members.contains_key(name)
+                                    && self
+                                        .module_member_write(
+                                            &provider,
+                                            name,
+                                            access.unwrap_or((decl_scope, definition.name.at)),
+                                        )
+                                        .is_none()
+                            }) =>
                 {
                     None
                 }
@@ -3606,6 +6685,21 @@ impl<'a> Graph<'a> {
         before: Location,
         depth: usize,
     ) -> Value {
+        if let Some(&owner) = self.generic_base_owners.get(&(scope, position(base.at)))
+            && self.annotation_scope != Some((scope, owner))
+        {
+            return self.with_annotation_scope(scope, owner, |graph| {
+                graph.class_base(scope, base, before, depth)
+            });
+        }
+        if let ExpressionKind::Subscript { value, index } = &base.kind
+            && self
+                .annotation_scope
+                .is_some_and(|(header, _)| header == scope)
+            && let Some(base) = self.native_generic_base(scope, value, index, before)
+        {
+            return base;
+        }
         if self.phase03
             && matches!(&base.kind, ExpressionKind::Name(name) if name == "type"
                 && matches!(self.lexical_binding(scope, name, before, true), LexicalBinding::Missing))
@@ -3617,6 +6711,16 @@ impl<'a> Graph<'a> {
             return Value::Provider("builtins.type".into());
         }
         let value = self.identity(scope, base, before, depth);
+        if self.phase03
+            && let Value::Provider(provider) = &value
+            && matches!(
+                framework_class_provider(provider),
+                Some(FrameworkClassRole::PackagingCommand | FrameworkClassRole::TwistedResource)
+            )
+            && !self.unchanged_class_provider(provider, "__init_subclass__", (scope, before))
+        {
+            return Value::Unknown;
+        }
         if !self.phase03 || !matches!(value, Value::Unknown) || depth >= MAX_BINDING_CHAIN {
             return value;
         }
@@ -3654,6 +6758,21 @@ impl<'a> Graph<'a> {
     fn subclass_hook(&mut self, scope: ScopeId, base: Value, at: Location, subclass: &Definition) {
         let single_base = subclass.bases.len() == 1;
         if self.phase03
+            && single_base
+            && let Value::Provider(provider) = &base
+            && let Some((_, false)) = self.dependency_class_with_initializer_status(provider)
+        {
+            self.non_crediting_external_class_files
+                .insert(self.scopes[scope].file);
+            self.scope_issue(
+                scope,
+                at,
+                "unresolved_subclass_hook",
+                "external package initializer is outside the bounded class model",
+            );
+            return;
+        }
+        if self.phase03
             && self.is_ctypes_structure_base(&base)
             && (!single_base || !self.bounded_ctypes_layout(scope, subclass))
         {
@@ -3665,15 +6784,47 @@ impl<'a> Graph<'a> {
             );
             return;
         }
+        if self.phase03
+            && single_base
+            && matches!(&base, Value::Provider(provider) if provider == "ctypes.Array")
+            && self.bounded_ctypes_array(scope, subclass)
+        {
+            return;
+        }
+        if self.phase03
+            && matches!(&base, Value::Provider(provider) if provider == "abc.ABC")
+            && self.bounded_abc_class(scope, subclass)
+        {
+            return;
+        }
+        if self.phase03
+            && single_base
+            && matches!(&base, Value::Provider(provider) if provider == "typing.TypedDict")
+            && self.declare_typed_dictionary(scope, subclass)
+        {
+            return;
+        }
         let hook = match base {
             Value::Callable(Invocation { target: id, .. }) if self.is_class(id) => {
                 self.class_member_at(id, "__init_subclass__", 0, Some((scope, at)))
+            }
+            Value::TypingGenericAlias
+                if single_base && typing_generics::passive_generic_declaration(subclass) =>
+            {
+                None
             }
             Value::MissingFrameworkMember => None,
             Value::Provider(name)
                 if builtin_noop_subclass_hook(&name)
                     || self.phase03
                         && (name == "builtins.type"
+                            || single_base
+                                && name == "typing.Protocol"
+                                && self.plain_protocol_metadata(
+                                    subclass,
+                                    scope,
+                                    Some((scope, at)),
+                                )
                             || framework_managed_base(&name)
                             || self.wagtail_declaration_base(&name)
                             || self.wagtail_plain_snippet_base(&name, subclass)
@@ -3702,6 +6853,9 @@ impl<'a> Graph<'a> {
                     && matches!(self.symbols[id].binding, Binding::Definition(definition, _)
                         if definition.kind == DefinitionKind::Function) =>
             {
+                if self.phase03 {
+                    self.record_subclass_store(scope, subclass, id, at);
+                }
                 self.edge(scope, id, "subclass_hook", "certain");
             }
             _ => self.scope_issue(
@@ -3756,10 +6910,33 @@ impl<'a> Graph<'a> {
         depth: usize,
     ) -> Value {
         let value = self.identity(scope, expression, before, depth);
+        if let Value::Callable(call) = &value
+            && let Some(replacement) =
+                self.property_factory_call_target(call.target, (scope, before))
+        {
+            return replacement;
+        }
         if let Value::Method(site, ObjectKind::FlaskLoginManager, method) = &value
             && let Some(code) = self.flask_login_code_at_call(*site, method, (scope, before))
         {
             return code;
+        }
+        if matches!(value, Value::WarningPrintReplacement)
+            && let ExpressionKind::Member(receiver, member) = &expression.kind
+            && member == "warn"
+            && matches!(self.identity(scope, receiver, before, depth + 1),
+                Value::Provider(module) if module == "warnings")
+        {
+            // The slot may have changed in an earlier operand of this
+            // statement. A captured alias still holds the earlier value.
+            return self.module_member_at(
+                "warnings",
+                member,
+                before,
+                (scope, expression.at),
+                ModuleMemberAccess::Attribute,
+                depth,
+            );
         }
         if self.phase03
             && !self.check_dormant_declarations
@@ -3773,6 +6950,81 @@ impl<'a> Graph<'a> {
         }
     }
 
+    fn bounded_tqdm_iterator(
+        &mut self,
+        scope: ScopeId,
+        function: &Expression,
+        arguments: &[Expression],
+        keywords: &[(String, Expression)],
+        before: Location,
+        depth: usize,
+    ) -> Option<Value> {
+        let [iterable] = arguments else {
+            return None;
+        };
+        if !keywords.is_empty()
+            || !matches!(
+                self.probe_identity(scope, function, before),
+                Value::Provider(provider)
+                    if matches!(provider.as_str(), "tqdm.tqdm" | "tqdm.auto.tqdm")
+            )
+        {
+            return None;
+        }
+        Some(self.identity(scope, iterable, before, depth + 1))
+    }
+
+    fn walk_proven_project_iterator(
+        &mut self,
+        scope: ScopeId,
+        sequence: &Expression,
+        at: Location,
+    ) -> bool {
+        let ExpressionKind::Call {
+            function,
+            arguments,
+            keywords,
+        } = &sequence.kind
+        else {
+            return false;
+        };
+        if let [
+            Expression {
+                kind: ExpressionKind::Text(pattern),
+                ..
+            },
+        ] = arguments.as_slice()
+            && keywords.is_empty()
+            && pattern == "*.py"
+            && let ExpressionKind::Member(directory, member) = &function.kind
+            && member == "glob"
+            && matches!(
+                self.identity(scope, directory, at, 1),
+                Value::ProjectPath(_)
+            )
+        {
+            // The enclosing loop proof enumerated the selected files in this
+            // exact pathlib glob. Walk its path producer and pattern, while
+            // leaving the external glob method to the bounded model.
+            self.walk(scope, directory, at);
+            self.walk(scope, &arguments[0], at);
+            return true;
+        }
+        if let [iterable] = arguments.as_slice()
+            && keywords.is_empty()
+            && matches!(self.probe_identity(scope, function, at),
+                Value::Provider(provider) if matches!(provider.as_str(), "tqdm.tqdm" | "tqdm.auto.tqdm"))
+        {
+            // The exact provider is an identity iterator for this closed
+            // source pipeline. Retain the import and iterable reads without
+            // treating the provider call as an unknown project call.
+            self.walk_expression(scope, function, at, true);
+            self.walk(scope, iterable, at);
+            return true;
+        }
+        false
+    }
+
     fn expression_value(
         &mut self,
         scope: ScopeId,
@@ -3781,6 +7033,17 @@ impl<'a> Graph<'a> {
         depth: usize,
         evaluation: ValueEvaluation<'a>,
     ) -> Value {
+        // Several class models probe bases outside the statement walk. The
+        // expression still belongs to the declaring class's annotation scope.
+        if let Some(&owner) = self
+            .generic_base_owners
+            .get(&(scope, position(expression.at)))
+            && self.annotation_scope != Some((scope, owner))
+        {
+            return self.with_annotation_scope(scope, owner, |graph| {
+                graph.expression_value(scope, expression, before, depth, evaluation)
+            });
+        }
         if depth >= MAX_BINDING_CHAIN {
             self.issue(
                 self.scopes[scope].file,
@@ -3801,12 +7064,24 @@ impl<'a> Graph<'a> {
                 expression.kind,
                 ExpressionKind::Await(_)
                     | ExpressionKind::FormattedString(_)
+                    | ExpressionKind::StringConversion { .. }
+                    | ExpressionKind::StaticStringFormat { .. }
+                    | ExpressionKind::IntegerHexFormat { .. }
+                    | ExpressionKind::SingleArgumentExpansion { .. }
                     | ExpressionKind::KeywordMappingCall { .. }
                     | ExpressionKind::RepeatedKeywordCall { .. }
                     | ExpressionKind::Comprehension { .. }
                     | ExpressionKind::OrderingComparison { .. }
                     | ExpressionKind::Addition(_)
+                    | ExpressionKind::AugmentedAssignment { .. }
                     | ExpressionKind::Divide(_)
+                    | ExpressionKind::RegistryProduct(_)
+                    | ExpressionKind::BitwiseUnion(_)
+                    | ExpressionKind::PercentFormat(_)
+                    | ExpressionKind::SuffixSlice(_)
+                    | ExpressionKind::PrefixSlice(_)
+                    | ExpressionKind::SliceRead { .. }
+                    | ExpressionKind::ExpandedDictionary(_)
                     | ExpressionKind::Operands(_)
             )
         {
@@ -3821,6 +7096,19 @@ impl<'a> Graph<'a> {
         let recurse = |this: &mut Self, expression| {
             this.expression_value(scope, expression, before, depth + 1, evaluation)
         };
+        if let Some((value, binding)) = self.proved_dictionary_read(scope, expression) {
+            self.read.extend(binding);
+            return match value {
+                finite_dictionary::Datum::Leaf(owner, stored, at) => {
+                    self.expression_value(owner, stored, at, depth + 1, evaluation)
+                }
+                finite_dictionary::Datum::Closure(child) => {
+                    Value::Callable(Invocation::ordinary(self.scopes[child].owner.unwrap()))
+                }
+                finite_dictionary::Datum::None => Value::None,
+                _ => Value::Unknown,
+            };
+        }
         match &expression.kind {
             ExpressionKind::IterationVariable(binding) => {
                 let binding = position(*binding);
@@ -3845,8 +7133,55 @@ impl<'a> Graph<'a> {
                 form: ComprehensionForm::Generator,
                 ..
             } => Value::DeferredComprehension,
+            ExpressionKind::Comprehension {
+                form: ComprehensionForm::List,
+                ..
+            } if self.phase03
+                && let Some(items) =
+                    self.fresh_instance_comprehension(scope, expression, before) =>
+            {
+                Value::Sequence(items)
+            }
+            ExpressionKind::Comprehension {
+                form: ComprehensionForm::List,
+                ..
+            } if self.phase03
+                && let Some(items) = self.fresh_scalar_comprehension(scope, expression, before) =>
+            {
+                Value::Sequence(items)
+            }
+            ExpressionKind::Comprehension {
+                form: ComprehensionForm::List,
+                ..
+            } if self.phase03
+                && let Some(items) =
+                    self.fresh_text_strip_comprehension(scope, expression, before) =>
+            {
+                Value::Sequence(items)
+            }
+            ExpressionKind::Comprehension {
+                form: ComprehensionForm::List,
+                ..
+            } if self.phase03
+                && self
+                    .scalar_callback_comprehension(scope, expression, before, depth)
+                    .is_some() =>
+            {
+                Value::BuiltinIterable
+            }
             ExpressionKind::Comprehension { .. } => Value::ComprehensionResult,
-            ExpressionKind::FormattedString(_) => Value::Scalar,
+            ExpressionKind::FormattedString(_)
+            | ExpressionKind::StringConversion { .. }
+            | ExpressionKind::StaticStringFormat { .. } => Value::Scalar,
+            ExpressionKind::IntegerHexFormat { .. } => Value::Unknown,
+            ExpressionKind::Name(_)
+                if matches!(evaluation, ValueEvaluation::Identity)
+                    && self
+                        .conditional_frame_calls
+                        .contains(&(scope, position(expression.at))) =>
+            {
+                Value::Provider("inspect.currentframe".into())
+            }
             ExpressionKind::Name(name) => {
                 let lazy = matches!(evaluation, ValueEvaluation::Lazy { .. });
                 let binding = self.lexical_binding(
@@ -3855,6 +7190,29 @@ impl<'a> Graph<'a> {
                     before,
                     lazy || self.check_dormant_declarations,
                 );
+                if name == "property"
+                    && match binding {
+                        LexicalBinding::Found(id) => {
+                            self.symbols[id].scope == self.scopes[scope].file
+                        }
+                        LexicalBinding::Missing => true,
+                        LexicalBinding::UnboundLocal => false,
+                    }
+                    && let Some(value) = self.property_global_read(
+                        scope,
+                        before,
+                        matches!(binding, LexicalBinding::Missing),
+                    )
+                {
+                    return value;
+                }
+                if self.phase03
+                    && name == "property"
+                    && matches!(binding, LexicalBinding::Missing)
+                    && let Some(value) = self.property_builtins_read(scope)
+                {
+                    return value;
+                }
                 if (lazy || self.check_dormant_declarations)
                     && matches!(binding, LexicalBinding::UnboundLocal)
                 {
@@ -3870,6 +7228,7 @@ impl<'a> Graph<'a> {
                 }
                 if let LexicalBinding::Found(id) = binding {
                     self.record_django_global_read(scope, id, expression.at);
+                    self.record_closure_registry_read(scope, id, expression.at);
                     if let ValueEvaluation::Lazy {
                         argument: Some((parameter, text)),
                         ..
@@ -3879,7 +7238,67 @@ impl<'a> Graph<'a> {
                         self.read.insert(id);
                         return Value::Text(text.to_owned());
                     }
+                    if let ValueEvaluation::Lazy {
+                        temporary: Some(temporary),
+                        ..
+                    } = evaluation
+                        && self.symbols[id].scope == scope
+                        && let Some(index) = temporary.names.iter().position(|target| {
+                            target.text == *name
+                                && position(self.symbols[id].name.at) == position(target.at)
+                        })
+                    {
+                        self.read.insert(id);
+                        let value = self.expression_value(
+                            scope,
+                            temporary.value,
+                            temporary.at,
+                            depth + 1,
+                            evaluation,
+                        );
+                        return if temporary.names.len() == 1 {
+                            value
+                        } else if let Value::Sequence(values) = value {
+                            values.get(index).cloned().unwrap_or(Value::Unknown)
+                        } else {
+                            Value::Unknown
+                        };
+                    }
                     let binding_scope = self.symbols[id].scope;
+                    if self.unresolved_loop_target(scope, binding_scope, name, expression.at) {
+                        return Value::Unknown;
+                    }
+                    if self.phase03
+                        && !lazy
+                        && binding_scope == scope
+                        && self.nonlocal_none_overwrite(scope, name, before)
+                    {
+                        return Value::None;
+                    }
+                    if self.phase03
+                        && !lazy
+                        && binding_scope == scope
+                        && let Some(value) =
+                            self.scalar_comprehension_assignment_value(scope, name, id, before)
+                    {
+                        self.mark_binding_read(id);
+                        return value;
+                    }
+                    if !lazy && let Some(write) = self.closure_cell_read(scope, expression) {
+                        self.read.insert(id);
+                        let replacement = self.identity(
+                            write.value_scope,
+                            write.value,
+                            write.value_before,
+                            depth + 1,
+                        );
+                        return if write.possible {
+                            let initial = self.binding(id, END, depth + 1);
+                            Value::alternatives(vec![initial, replacement])
+                        } else {
+                            replacement
+                        };
+                    }
                     let binding_before = if binding_scope == scope
                         || self.immediately_encloses_class_body(scope, binding_scope)
                     {
@@ -3887,8 +7306,53 @@ impl<'a> Graph<'a> {
                         // deferred function body, it can select the binding
                         // currently installed by each enclosing suite.
                         before
+                    } else if let Some(call) = self.final_direct_closure_call(scope, binding_scope)
+                    {
+                        call.at
                     } else {
-                        if self.scopes[binding_scope].names[name.as_str()].len() > 1 {
+                        let names = &self.scopes[binding_scope].names;
+                        let key = self.lexical_binding_key(scope, name);
+                        let runtime_count = |candidates: Option<&Vec<SymbolId>>| {
+                            candidates.map_or(0, |candidates| {
+                                candidates
+                                    .iter()
+                                    .filter(|&&candidate| {
+                                        !self.type_only_imports.contains(&candidate)
+                                    })
+                                    .count()
+                            })
+                        };
+                        let primary = runtime_count(names.get(key.as_ref()));
+                        let private = self
+                            .private_binding_spelling(binding_scope, &key)
+                            .and_then(|name| names.get(name))
+                            .map_or(0, |candidates| {
+                                candidates
+                                    .iter()
+                                    .filter(|&&candidate| {
+                                        !self.type_only_imports.contains(&candidate)
+                                    })
+                                    .count()
+                            });
+                        if primary + private > 1 {
+                            if self.phase03
+                                && !lazy
+                                && private == 0
+                                && binding_scope == self.scopes[scope].file
+                                && let Some(value) = self
+                                    .settled_module_import_read(scope, expression, name, id, depth)
+                            {
+                                return self.narrow_nonnull_binding(id, value);
+                            }
+                            if self.phase03
+                                && !lazy
+                                && private == 0
+                                && binding_scope == self.scopes[scope].file
+                                && let Some(value) =
+                                    self.finite_conditional_value(id, before, depth + 1)
+                            {
+                                return self.narrow_nonnull_binding(id, value);
+                            }
                             self.scope_issue(scope, expression.at, "ambiguous_binding",
                                 "an enclosing name has multiple bindings and the active version is unresolved");
                             return Value::Unknown;
@@ -3956,10 +7420,16 @@ impl<'a> Graph<'a> {
                     };
                 }
                 if name == "__name__" {
-                    return Value::Unknown;
+                    return if lazy && matches!(binding, LexicalBinding::Missing) {
+                        Value::Text(self.files[self.scopes[scope].file].module.clone())
+                    } else {
+                        Value::Unknown
+                    };
                 }
-                if ((self.grep_verify || lazy) && name == "getattr"
+                if ((self.resolve_dynamic_calls || self.phase03 || lazy) && name == "getattr"
+                    || self.read_only_registries && matches!(name.as_str(), "getattr" | "hasattr")
                     || self.phase03 && matches!(name.as_str(), "setattr" | "delattr")
+                    || name == "input" && self.lexical(scope, "__builtins__", before).is_none()
                     || matches!(
                         name.as_str(),
                         "print"
@@ -3981,9 +7451,11 @@ impl<'a> Graph<'a> {
                             | "AttributeError"
                             | "TypeError"
                             | "Exception"
+                            | "ImportError"
                             | "staticmethod"
                             | "classmethod"
                             | "property"
+                            | "__import__"
                     ))
                     && !self.scopes[scope].names.contains_key(name.as_str())
                 {
@@ -4002,8 +7474,21 @@ impl<'a> Graph<'a> {
                 }
                 Value::Unknown
             }
-            ExpressionKind::Member(base, name) => {
-                let base = recurse(self, base);
+            ExpressionKind::Member(receiver, name)
+                if name == "f_locals"
+                    && self.current_frame_local_namespace(scope, receiver, before) =>
+            {
+                if self.iteration_locals.is_empty() {
+                    Value::LocalNamespace(scope, position(receiver.at))
+                } else {
+                    Value::OpaqueNamespace
+                }
+            }
+            ExpressionKind::Member(receiver, name) => {
+                if self.default_executor_field(scope, receiver, name, before) {
+                    return Value::Executor(true);
+                }
+                let base = recurse(self, receiver);
                 if let ValueEvaluation::Lazy {
                     execution_scope, ..
                 } = evaluation
@@ -4016,7 +7501,7 @@ impl<'a> Graph<'a> {
                         execution_scope,
                     );
                 }
-                self.member(base, name, (scope, before), depth + 1)
+                self.member_with_receiver(base, name, (scope, before), depth + 1, Some(receiver))
             }
             ExpressionKind::Call {
                 function,
@@ -4042,7 +7527,115 @@ impl<'a> Graph<'a> {
                 function,
                 arguments,
                 keywords,
+            } if let Some((value, _)) = self
+                .registry_module_lookup(scope, function, arguments, keywords, before, depth) =>
+            {
+                value
+            }
+            ExpressionKind::Call {
+                function,
+                arguments,
+                keywords,
+            } if let Some(value) = self
+                .read_only_dictionary_get(scope, function, arguments, keywords, before, depth) =>
+            {
+                value
+            }
+            ExpressionKind::Call {
+                function,
+                arguments,
+                keywords,
+            } if let Some((_, value)) = self.wildcard_dictionary_get(
+                function,
+                CallArguments {
+                    scope,
+                    before,
+                    at: expression.at,
+                    positional: arguments,
+                    keywords,
+                },
+                depth,
+            ) =>
+            {
+                value
+            }
+            ExpressionKind::Call {
+                function,
+                arguments,
+                keywords,
+            } if self.phase03
+                && let Some(value) = self
+                    .bounded_tqdm_iterator(scope, function, arguments, keywords, before, depth) =>
+            {
+                value
+            }
+            ExpressionKind::Call {
+                function,
+                arguments,
+                keywords,
             } => match self.call_target_identity(scope, function, before, depth + 1) {
+                Value::Provider(name)
+                    if self.phase03
+                        && name == "builtins.open"
+                        && bounded_text_file_open(arguments, keywords) =>
+                {
+                    Value::Provider("builtins.open.result".into())
+                }
+                Value::Provider(name)
+                    if self.phase03
+                        && arguments.is_empty()
+                        && keywords.is_empty()
+                        && name == "builtins.open.result.read" =>
+                {
+                    Value::UnknownText
+                }
+                Value::Provider(name)
+                    if self.phase03
+                        && arguments.is_empty()
+                        && keywords.is_empty()
+                        && name == "builtins.text.splitlines" =>
+                {
+                    Value::TextLines
+                }
+                Value::Provider(name)
+                    if self.phase03
+                        && arguments.is_empty()
+                        && keywords.is_empty()
+                        && name == "builtins.text.strip" =>
+                {
+                    Value::UnknownText
+                }
+                Value::Provider(name)
+                    if self.bounded_time_read(
+                        &name,
+                        CallArguments {
+                            scope,
+                            before,
+                            at: expression.at,
+                            positional: arguments,
+                            keywords,
+                        },
+                    ) =>
+                {
+                    Value::Scalar
+                }
+                Value::Provider(name)
+                    if self.phase03 && isolated_static_eval_exec(&name, arguments, keywords) =>
+                {
+                    Value::Scalar
+                }
+                Value::Provider(name)
+                    if name == typing_generics::TYPE_VAR
+                        && self.bounded_type_variable(CallArguments {
+                            scope,
+                            before,
+                            at: expression.at,
+                            positional: arguments,
+                            keywords,
+                        }) =>
+                {
+                    Value::TypingTypeVariable
+                }
                 Value::Provider(provider)
                     if self.phase03 && mcp_tools::is_server_provider(&provider) =>
                 {
@@ -4075,6 +7668,22 @@ impl<'a> Graph<'a> {
                     Value::DjangoInvalidRegistration
                 }
                 Value::Callable(invocation) if self.is_class(invocation.target) => {
+                    if self.phase03
+                        && self
+                            .string_enum_value_constructor(
+                                invocation.target,
+                                CallArguments {
+                                    scope,
+                                    before,
+                                    at: expression.at,
+                                    positional: arguments,
+                                    keywords,
+                                },
+                            )
+                            .is_some()
+                    {
+                        return Value::Instance(invocation.target);
+                    }
                     if self.phase03
                         && let Some((field, _)) = self.django_model_field_converter(
                             invocation.target,
@@ -4128,7 +7737,84 @@ impl<'a> Graph<'a> {
                         self.with_explicit_receiver(invocation, arguments, keywords, recurse),
                     )
                 }
+                Value::Callable(invocation)
+                    if self.is_bound_metaclass_subclass_lookup(invocation) =>
+                {
+                    if arguments.is_empty() && keywords.is_empty() {
+                        Value::Sequence(Vec::new())
+                    } else {
+                        Value::Unknown
+                    }
+                }
                 Value::Callable(invocation) if self.phase03 => {
+                    if let Some(value) =
+                        self.loaded_file_module(invocation, scope, before, arguments, keywords)
+                    {
+                        return value;
+                    }
+                    if let Some(value) = self.passive_importlib_wrapper_return(
+                        invocation,
+                        arguments,
+                        keywords,
+                        depth + 1,
+                    ) {
+                        return value;
+                    }
+                    if let Receiver::Bound(class) = invocation.receiver
+                        && !invocation.verified
+                        && keywords.is_empty()
+                        && let Binding::Definition(method, _) =
+                            self.symbols[invocation.target].binding
+                        && method.decorators.is_empty()
+                        && method.defaults.is_empty()
+                        && !method.is_generator
+                        && method.has_variadic_positional_parameter
+                        && !method.has_variadic_keyword_parameter
+                        && let [receiver, _varargs] = method.parameters.as_slice()
+                        && method.positional_parameter_count == 1
+                        && returns_parameter(method, receiver)
+                    {
+                        return Value::Instance(class);
+                    }
+                    if let Some(result) = self
+                        .dotted_registry
+                        .as_ref()
+                        .and_then(|factory| factory.result(invocation, scope, expression.at))
+                    {
+                        return result;
+                    }
+                    if arguments.is_empty() && keywords.is_empty() {
+                        if let Some(callback) = self.returned_local_callable(invocation) {
+                            return callback;
+                        }
+                        if let Some(result) = self.wildcard_factory_result(
+                            invocation,
+                            CallArguments {
+                                scope,
+                                before,
+                                at: expression.at,
+                                positional: arguments,
+                                keywords,
+                            },
+                            depth + 1,
+                        ) {
+                            return result;
+                        }
+                        if !invocation.verified
+                            && !invocation.implicit_descriptor_receiver
+                            && matches!(invocation.receiver, Receiver::Ordinary)
+                            && let Some(class) =
+                                self.returned_literal_class(invocation.target, scope)
+                        {
+                            return Value::Callable(Invocation::ordinary(class));
+                        }
+                    }
+                    if arguments.is_empty()
+                        && keywords.is_empty()
+                        && let Some(calls) = self.callback_generator_return(invocation, depth)
+                    {
+                        return Value::CallbackGenerator(calls);
+                    }
                     if let Some(app) = self.fastapi_subclass_app(
                         invocation,
                         CallArguments {
@@ -4155,16 +7841,131 @@ impl<'a> Graph<'a> {
                 Value::NullaryConstantFunction if arguments.is_empty() && keywords.is_empty() => {
                     Value::Scalar
                 }
+                Value::EmptyListFunction if arguments.is_empty() && keywords.is_empty() => {
+                    Value::Sequence(Vec::new())
+                }
                 Value::IdentityFunction if arguments.len() == 1 && keywords.is_empty() => {
                     recurse(self, &arguments[0])
                 }
-                Value::Provider(name) if self.grep_verify && name == "builtins.getattr" => self
-                    .verification_member(scope, arguments, keywords, before, depth)
-                    .map_or(Value::Unknown, |(value, _)| value),
+                Value::Provider(name) if self.phase03 && name == "typing.cast" => {
+                    if let [_, value] = arguments.as_slice()
+                        && keywords.is_empty()
+                        && self
+                            .module_member_write("typing", "cast", (scope, before))
+                            .is_none()
+                    {
+                        recurse(self, value)
+                    } else {
+                        Value::Unknown
+                    }
+                }
+                Value::Provider(name)
+                    if self.phase03
+                        && name == "warnings.catch_warnings"
+                        && arguments.is_empty()
+                        && keywords.is_empty()
+                        && self
+                            .module_member_write("warnings", "catch_warnings", (scope, before))
+                            .is_none()
+                        && self
+                            .imported_module_write("warnings", (scope, before))
+                            .is_none() =>
+                {
+                    Value::WarningsContext
+                }
+                Value::Provider(name)
+                    if name == "logging.getLogger"
+                        && self.bounded_logger_name(scope, before, arguments, keywords) =>
+                {
+                    Value::StdlibLogger
+                }
+                Value::BoundIdentityFunction(class)
+                    if arguments.is_empty() && keywords.is_empty() =>
+                {
+                    Value::Instance(class)
+                }
+                Value::IdentityDefaultFunction(default) if keywords.is_empty() => {
+                    match arguments.as_slice() {
+                        [] => *default,
+                        [argument] => recurse(self, argument),
+                        _ => Value::Unknown,
+                    }
+                }
+                Value::Provider(name)
+                    if (self.phase03 || self.resolve_dynamic_calls)
+                        && name == "builtins.getattr" =>
+                {
+                    self.passive_importlib_member(
+                        function,
+                        CallArguments {
+                            scope,
+                            at: expression.at,
+                            before,
+                            positional: arguments,
+                            keywords,
+                        },
+                        depth,
+                    )
+                    .unwrap_or_else(|| {
+                        if self.resolve_dynamic_calls {
+                            self.verification_member(scope, arguments, keywords, before, depth)
+                                .map_or(Value::Unknown, |(value, _)| value)
+                        } else {
+                            Value::Unknown
+                        }
+                    })
+                }
+                Value::Provider(name) if self.phase03 && name == "importlib.import_module" => self
+                    .passive_importlib_lookup(
+                        function,
+                        CallArguments {
+                            scope,
+                            at: expression.at,
+                            before,
+                            positional: arguments,
+                            keywords,
+                        },
+                        depth,
+                    )
+                    .map_or(Value::Unknown, Value::Module),
                 Value::Provider(name) if name == "builtins.open" => {
                     Value::Provider("builtins.open.result".into())
                 }
                 Value::Provider(name) if name == "asyncio.create_task" => Value::ScheduledTask,
+                Value::Provider(name)
+                    if name == "asyncio.new_event_loop"
+                        && arguments.is_empty()
+                        && keywords.is_empty() =>
+                {
+                    self.new_event_loop(scope, before, expression.at)
+                        .unwrap_or(Value::Unknown)
+                }
+                Value::EventLoopMethod(owner, name) if name == "create_task" => self
+                    .event_loop_task(
+                        owner,
+                        CallArguments {
+                            scope,
+                            before,
+                            at: expression.at,
+                            positional: arguments,
+                            keywords,
+                        },
+                    )
+                    .map_or(Value::Unknown, Value::Future),
+                Value::FutureMethod(_, name)
+                    if name == "cancelled" && arguments.is_empty() && keywords.is_empty() =>
+                {
+                    Value::Scalar
+                }
+                Value::Provider(name)
+                    if name == class_protocols::RESOURCE
+                        && arguments.is_empty()
+                        && keywords.is_empty()
+                        && self.unchanged_class_provider(&name, "__init__", (scope, before))
+                        && self.unchanged_class_provider(&name, "__new__", (scope, before)) =>
+                {
+                    Value::TwistedResource((scope, expression.at.line, expression.at.column))
+                }
                 Value::Provider(name) if self.phase03 && name == "atexit.register" => {
                     // register returns the same callable it receives.
                     arguments.first().map_or(Value::Unknown, |argument| {
@@ -4185,6 +7986,14 @@ impl<'a> Graph<'a> {
                     Value::CommandNamespace(scope)
                 }
                 Value::Provider(name)
+                    if name == "builtins.globals"
+                        && arguments.is_empty()
+                        && keywords.is_empty()
+                        && self.is_wildcard_module(self.scopes[scope].file) =>
+                {
+                    Value::ModuleNamespace(self.scopes[scope].file)
+                }
+                Value::Provider(name)
                     if name == "builtins.vars"
                         && self.has_command_namespace(scope)
                         && matches!(arguments.as_slice(), [module] if matches!(recurse(self, module), Value::Module(file) if file == scope))
@@ -4202,6 +8011,13 @@ impl<'a> Graph<'a> {
                         })
                 }
                 Value::Provider(name)
+                    if name == "skarmory.local_namespace.get"
+                        && matches!(arguments.len(), 1 | 2)
+                        && keywords.is_empty() =>
+                {
+                    Value::Unknown
+                }
+                Value::Provider(name)
                     if matches!(name.as_str(), "builtins.locals" | "builtins.vars")
                         && arguments.is_empty()
                         && keywords.is_empty()
@@ -4215,28 +8031,11 @@ impl<'a> Graph<'a> {
                     // The call walker handles __len__ dispatch independently of its integer result.
                     Value::Scalar
                 }
-                Value::Provider(name) if name == "builtins.bool" && keywords.is_empty() => {
-                    match arguments.as_slice() {
-                        [] => Value::Scalar,
-                        [argument] => {
-                            let value = recurse(self, argument);
-                            // A scalar result alone cannot account for a custom truth test.
-                            if value.is_builtin_scalar_or_iterable()
-                                || matches!(
-                                    value,
-                                    Value::Sequence(_)
-                                        | Value::Mapping(_)
-                                        | Value::LocalNamespace(..)
-                                        | Value::NamespaceCopy(_)
-                                )
-                            {
-                                Value::Scalar
-                            } else {
-                                Value::Unknown
-                            }
-                        }
-                        _ => Value::Unknown,
-                    }
+                Value::Provider(name)
+                    if name == "builtins.bool" && arguments.len() <= 1 && keywords.is_empty() =>
+                {
+                    // The call walker accounts for truth hooks before a bool is returned.
+                    Value::Scalar
                 }
                 Value::Provider(name) if name == "builtins.dict" => {
                     let named: BTreeMap<_, _> = keywords
@@ -4300,7 +8099,9 @@ impl<'a> Graph<'a> {
                         [] => Value::Sequence(Vec::new()),
                         [argument] => match recurse(self, argument) {
                             value @ (Value::Sequence(_) | Value::BuiltinIterable) => value,
-                            Value::Range | Value::Text(_) => Value::BuiltinIterable,
+                            Value::Range | Value::Text(_) | Value::CallbackGenerator(_) => {
+                                Value::BuiltinIterable
+                            }
                             _ => Value::Unknown,
                         },
                         _ => Value::Unknown,
@@ -4340,6 +8141,17 @@ impl<'a> Graph<'a> {
                 {
                     Value::Range
                 }
+                Value::WarningPrintReplacement
+                    if self.bounded_warning_print(CallArguments {
+                        scope,
+                        before,
+                        at: expression.at,
+                        positional: arguments,
+                        keywords,
+                    }) =>
+                {
+                    Value::None
+                }
                 Value::Provider(name)
                     if keywords.is_empty()
                         && matches!(
@@ -4355,6 +8167,27 @@ impl<'a> Graph<'a> {
                         }) =>
                 {
                     Value::Scalar
+                }
+                Value::Submit(true)
+                    if (scope == self.scopes[scope].file
+                        || self.default_executor_consumer(scope))
+                        && !arguments.is_empty()
+                        && self.unchanged_future_provider((scope, before), "Future") =>
+                {
+                    self.native_future(scope, expression.at, true)
+                }
+                Value::Provider(name)
+                    if name == futures::FUTURE_CLASS
+                        && scope == self.scopes[scope].file
+                        && arguments.is_empty()
+                        && keywords.is_empty()
+                        && self.unchanged_future_provider((scope, before), "Future")
+                        && ["__init__", "__new__"].iter().all(|method| {
+                            self.module_member_write(futures::FUTURE_CLASS, method, (scope, before))
+                                .is_none()
+                        }) =>
+                {
+                    self.native_future(scope, expression.at, false)
                 }
                 Value::Provider(name)
                     if matches!(
@@ -4578,7 +8411,21 @@ impl<'a> Graph<'a> {
                             | "concurrent.futures.ProcessPoolExecutor"
                     ) =>
                 {
-                    Value::Executor
+                    Value::Executor(
+                        name == futures::THREAD_POOL
+                            && arguments.is_empty()
+                            && keywords.is_empty()
+                            && self
+                                .unchanged_future_provider((scope, before), "ThreadPoolExecutor")
+                            && ["__new__", "__init__"].into_iter().all(|name| {
+                                self.module_member_write(
+                                    futures::THREAD_POOL,
+                                    name,
+                                    (scope, before),
+                                )
+                                .is_none()
+                            }),
+                    )
                 }
                 Value::Provider(name) if name == "multiprocessing.Process" => {
                     let target = keywords
@@ -4590,16 +8437,25 @@ impl<'a> Graph<'a> {
                 _ => Value::Unknown,
             },
             ExpressionKind::Text(text) => Value::Text(text.clone()),
+            ExpressionKind::NamedAssignment { value, .. } => {
+                self.identity(scope, value, before, depth + 1)
+            }
             ExpressionKind::Bool(value) => Value::Bool(*value),
             ExpressionKind::None if self.phase03 => Value::None,
             ExpressionKind::Scalar(_) | ExpressionKind::None => Value::Scalar,
             ExpressionKind::ConstantLambda => Value::ConstantFunction,
             ExpressionKind::NullaryConstantLambda => Value::NullaryConstantFunction,
-            ExpressionKind::IdentityLambda => Value::Unknown,
+            ExpressionKind::IdentityLambda => Value::IdentityFunction,
+            ExpressionKind::SecondArgumentIdentityLambda
+            | ExpressionKind::VariadicIdentityFactoryLambda => Value::Unknown,
+            ExpressionKind::IdentityDefaultLambda(default) => Value::IdentityDefaultFunction(
+                Box::new(self.identity(scope, default, default.at, depth + 1)),
+            ),
             ExpressionKind::IdentityDecoratorLambda => Value::IdentityDecoratorFactory,
-            ExpressionKind::DeferredLambda(_) | ExpressionKind::DeferredBoolLambda => {
-                Value::DeferredLambda
-            }
+            ExpressionKind::DeferredLambda(_)
+            | ExpressionKind::DeferredBoolLambda
+            | ExpressionKind::RegistryDeferredLambda
+            | ExpressionKind::DeferredCallbackLambda => Value::DeferredLambda,
             ExpressionKind::EmptyListComprehension => Value::Sequence(Vec::new()),
             ExpressionKind::Divide(operands) if self.phase03 => {
                 let [left, right] = operands.as_slice() else {
@@ -4620,6 +8476,9 @@ impl<'a> Graph<'a> {
             }
             ExpressionKind::Addition(operands)
             | ExpressionKind::Divide(operands)
+            | ExpressionKind::RegistryProduct(operands)
+            | ExpressionKind::BitwiseUnion(operands)
+            | ExpressionKind::PercentFormat(operands)
             | ExpressionKind::Operands(operands) => {
                 if self.has_namespace_reads(scope)
                     && operands
@@ -4634,11 +8493,61 @@ impl<'a> Graph<'a> {
             ExpressionKind::Sequence { items, .. } => {
                 Value::Sequence(items.iter().map(|expr| recurse(self, expr)).collect())
             }
+            ExpressionKind::ExpandedSequence(items) => self
+                .expanded_sequence(scope, before, items, recurse)
+                .map_or(Value::Unknown, Value::Sequence),
+            ExpressionKind::SliceRead { receiver, bounds } => self
+                .slice_read(scope, receiver, bounds.parts(), before, recurse)
+                .unwrap_or(Value::Unknown),
+            ExpressionKind::SuffixSlice(values) | ExpressionKind::PrefixSlice(values) => {
+                let [receiver, bound] = values.as_slice() else {
+                    return Value::Unknown;
+                };
+                let bounds = single_slice_bound(&expression.kind, bound);
+                self.slice_read(scope, receiver, bounds, before, recurse)
+                    .unwrap_or_else(|| {
+                        if self.has_namespace_reads(scope)
+                            && values
+                                .iter()
+                                .any(|value| recurse(self, value).may_contain_namespace())
+                        {
+                            Value::OpaqueNamespace
+                        } else {
+                            Value::OperatorResult
+                        }
+                    })
+            }
+            ExpressionKind::LiteralTextSet(_) => Value::BuiltinIterable,
+            ExpressionKind::SetLiteral(items) => {
+                if items
+                    .iter()
+                    .all(|item| recurse(self, item).has_builtin_set_hash(item))
+                {
+                    Value::BuiltinIterable
+                } else {
+                    Value::Unknown
+                }
+            }
             ExpressionKind::Dictionary(items) => {
                 Value::Mapping(items.iter().map(|expr| recurse(self, expr)).collect())
             }
+            ExpressionKind::ExpandedDictionary(items) => self
+                .expanded_dictionary(items, recurse)
+                .unwrap_or(Value::Unknown),
             ExpressionKind::Subscript { value, index } => {
+                if self.phase03
+                    && let Some(stored) = self.local_dictionary_result(scope, expression)
+                {
+                    return recurse(self, stored);
+                }
                 let value = recurse(self, value);
+                if let Value::NativeTypeParameters(owner) = value
+                    && let ExpressionKind::Scalar(Some(index)) = index.kind
+                {
+                    return self
+                        .native_type_parameter_at(owner, index)
+                        .map_or(Value::Unknown, Value::NativeTypeParameter);
+                }
                 if self.is_current_command_module(scope, &value, index, before) {
                     return Value::Module(scope);
                 }
@@ -4658,6 +8567,9 @@ impl<'a> Graph<'a> {
                     );
                 }
                 let index = recurse(self, index);
+                if self.bounded_generic_alias(&value, &index, (scope, before)) {
+                    return Value::TypingGenericAlias;
+                }
                 match (value, index) {
                     (Value::Mapping(items), Value::Text(index)) => items
                         .as_chunks::<2>()
@@ -4693,9 +8605,26 @@ impl<'a> Graph<'a> {
                 container,
                 contains,
             } => {
-                let element = recurse(self, element);
+                let value = recurse(self, element);
+                if let (Value::Text(text), ExpressionKind::LiteralTextSet(items)) =
+                    (&value, &container.kind)
+                {
+                    return Value::Bool(items.contains(text) == *contains);
+                }
+                if let ExpressionKind::SetLiteral(items) = &container.kind {
+                    let entries: Option<Vec<_>> = items
+                        .iter()
+                        .map(|item| recurse(self, item).set_key(item))
+                        .collect();
+                    return match (value.set_key(element), entries) {
+                        (Some(key), Some(entries)) => {
+                            Value::Bool(entries.contains(&key) == *contains)
+                        }
+                        _ => Value::Unknown,
+                    };
+                }
                 let container = recurse(self, container);
-                match (element, container) {
+                match (value, container) {
                     (Value::Text(element), Value::Mapping(items)) => {
                         let found =
                             items.as_chunks::<2>().0.iter().any(
@@ -4764,7 +8693,7 @@ impl<'a> Graph<'a> {
                 }
                 result
             }
-            ExpressionKind::OrderingComparison { left, right } => {
+            ExpressionKind::OrderingComparison { left, right, .. } => {
                 let left = recurse(self, left);
                 let right = recurse(self, right);
                 if self.ordering_may_call_method(&left, &right) {
@@ -4773,15 +8702,23 @@ impl<'a> Graph<'a> {
                     Value::Scalar
                 }
             }
+            ExpressionKind::ComparisonChain { first, rest } => {
+                literal_comparison_chain(first, rest).map_or(Value::Unknown, Value::Bool)
+            }
             ExpressionKind::RepeatedKeywordCall { function, .. }
                 if self.phase03 && django_urls::is_django_url_factory(&recurse(self, function)) =>
             {
                 Value::DjangoInvalidRegistration
             }
             ExpressionKind::Await(_)
+            | ExpressionKind::SingleArgumentExpansion { .. }
             | ExpressionKind::KeywordMappingCall { .. }
             | ExpressionKind::RepeatedKeywordCall { .. }
-            | ExpressionKind::ForwardingCall { .. } => Value::Unknown,
+            | ExpressionKind::ForwardingCall { .. }
+            | ExpressionKind::TryOutcome
+            | ExpressionKind::AugmentedAssignment { .. }
+            | ExpressionKind::OpaquePublicExportUpdate(_)
+            | ExpressionKind::ExceptionMatcher(_) => Value::Unknown,
         }
     }
 
@@ -4810,6 +8747,9 @@ impl<'a> Graph<'a> {
         if self.skip_changed_command_body(scope, invocation.target, at, kind) {
             return;
         }
+        if self.phase03 {
+            self.check_metadata_initializer(invocation, scope, at);
+        }
         let atexit = is_atexit_edge(kind);
         let (kind, certainty) = match (invocation.verified, kind) {
             (true, "direct_call") => ("grep_dynamic_call", "possible"),
@@ -4817,11 +8757,29 @@ impl<'a> Graph<'a> {
             (false, _) => (kind, certainty),
         };
         let owner = self.scopes[self.symbols[invocation.target].scope].owner;
+        let specialized = self
+            .fresh_explicit_receiver_methods
+            .contains(&invocation.target);
         let mut deferred_atexit_receiver = None;
         if let Some(class) = invocation.receiver.supplied()
             && self.receiver_parameter(invocation.target).is_some()
+            && !(specialized
+                && matches!(invocation.receiver, Receiver::Explicit(Some(_)))
+                && owner != Some(class))
         {
-            if atexit {
+            if specialized
+                && (scope != self.scopes[scope].file
+                    || !matches!(kind, "direct_call" | literal_mapping::CALL))
+            {
+                // The initializer proof is scoped to module calls. A dormant
+                // nested call must not change the receiver of an active call.
+                self.scope_issue(
+                    scope,
+                    at,
+                    "unresolved_call",
+                    "a method with explicit receiver dispatch also has a call outside module initialization",
+                );
+            } else if atexit {
                 // A shutdown receiver only affects dispatch when its registration runs.
                 deferred_atexit_receiver = Some(class);
             } else {
@@ -4861,7 +8819,7 @@ impl<'a> Graph<'a> {
         if !self.django_command_has_code_write(target) {
             return false;
         }
-        if kind == "direct_call" {
+        if matches!(kind, "direct_call" | literal_mapping::CALL) {
             match self.django_command_code_write(target, (scope, at)) {
                 Some(mutations::MemberWriteValue::Replacement(_)) => return true,
                 None => return false,
@@ -4878,7 +8836,10 @@ impl<'a> Graph<'a> {
     }
 
     fn receiver_conflicts(&self, invocation: Invocation) -> bool {
-        if matches!(invocation.receiver, Receiver::Ordinary) {
+        if matches!(
+            invocation.receiver,
+            Receiver::Ordinary | Receiver::ExplicitFresh(_)
+        ) {
             return false;
         }
         let inferred_class = self
@@ -4903,6 +8864,7 @@ impl<'a> Graph<'a> {
                 receiver: call.receiver,
                 implicit_descriptor_receiver: false,
                 verified: false,
+                reflected: false,
             }) {
                 self.scope_issue(
                     call.scope,
@@ -4940,6 +8902,7 @@ impl<'a> Graph<'a> {
                 } else {
                     "possible"
                 };
+                let specialized = self.fresh_explicit_receiver_methods.contains(&owner);
                 for class in receivers {
                     if !self.resolved_receiver_calls.insert((index, class)) {
                         continue;
@@ -4951,13 +8914,22 @@ impl<'a> Graph<'a> {
                     {
                         Some(Value::ConstantFunction) => {}
                         Some(Value::UnittestComparison) if call.bounded_comparison => {}
-                        Some(Value::Callable(invocation)) => self.invoke(
-                            call.scope,
-                            invocation.bind_receiver(Receiver::Bound(class)),
-                            "direct_call",
-                            certainty,
-                            call.at,
-                        ),
+                        Some(Value::Callable(invocation))
+                            if !specialized
+                                || self.source_provider_returns_scalar(
+                                    invocation.target,
+                                    &BTreeSet::new(),
+                                    0,
+                                ) =>
+                        {
+                            self.invoke(
+                                call.scope,
+                                invocation.bind_receiver(Receiver::Bound(class)),
+                                "direct_call",
+                                certainty,
+                                call.at,
+                            )
+                        }
                         _ => {
                             if self.receiver_call_issues.insert(index) {
                                 self.scope_issue(
@@ -4977,7 +8949,7 @@ impl<'a> Graph<'a> {
         }
     }
 
-    fn report_unbound_receiver_calls(&mut self, reach: &Reachability) {
+    fn report_unbound_receiver_calls(&mut self, reach: &Reachability) -> bool {
         let resolved: BTreeSet<_> = self
             .resolved_receiver_calls
             .iter()
@@ -4985,8 +8957,13 @@ impl<'a> Graph<'a> {
             .map(|&(index, _)| index)
             .chain(reach.resolved_django_reloader_parameters.iter().copied())
             .collect();
+        let mut unresolved = false;
         for (index, call) in self.receiver_calls.iter().enumerate() {
-            if reach.scopes.contains(&call.scope) && !resolved.contains(&index) {
+            if resolved.contains(&index) {
+                continue;
+            }
+            unresolved = true;
+            if reach.scopes.contains(&call.scope) {
                 self.issues.push(
                     Issue::new(
                         "unresolved_call",
@@ -4997,11 +8974,176 @@ impl<'a> Graph<'a> {
                 );
             }
         }
+        unresolved
+    }
+
+    fn record_factory_return(
+        &mut self,
+        scope: ScopeId,
+        expression: &Expression,
+        before: Location,
+        result: &Value,
+    ) {
+        let Some(factory) = self.scopes[scope].owner else {
+            return;
+        };
+        let symbol = &self.symbols[factory];
+        if self.scopes[symbol.scope].parent.is_some()
+            || !matches!(symbol.binding, Binding::Definition(definition, _)
+                if definition.kind == DefinitionKind::Function && !definition.is_generator)
+        {
+            return;
+        }
+        let expressions = self.factory_return_expressions.entry(factory).or_default();
+        if !expressions.iter().any(|(existing_scope, existing_at)| {
+            *existing_scope == scope && *existing_at == position(before)
+        }) {
+            expressions.push((scope, position(before)));
+        }
+        let mut returns = FactoryReturns::default();
+        if matches!(result, Value::Unknown)
+            && matches!(expression.kind, ExpressionKind::Conditional { .. })
+        {
+            // The ordinary identity merge deliberately drops partial
+            // alternatives. An exported result can still expose a class from
+            // a branch whose identity is known.
+            self.collect_factory_return_arms(scope, expression, before, 0, &mut returns);
+        } else {
+            returns.record(result, self.phase03);
+        }
+        if !returns.classes.is_empty() {
+            let recorded = self.factory_returns.entry(factory).or_default();
+            recorded.classes.extend(returns.classes);
+            recorded.unresolved_alternative |= returns.unresolved_alternative;
+        }
+        if self.phase03 && matches!(result, Value::ComprehensionResult) {
+            self.scope_issue(
+                scope,
+                expression.at,
+                "unsupported_construct",
+                "the returned comprehension contains values outside the bounded result model",
+            );
+        }
+    }
+
+    fn collect_factory_return_arms(
+        &mut self,
+        scope: ScopeId,
+        expression: &Expression,
+        before: Location,
+        depth: usize,
+        returns: &mut FactoryReturns,
+    ) {
+        self.collect_factory_return_arms_with_parameter_mode(
+            scope, expression, before, depth, returns, false,
+        );
+    }
+
+    fn collect_factory_return_arms_with_parameter_mode(
+        &mut self,
+        scope: ScopeId,
+        expression: &Expression,
+        before: Location,
+        depth: usize,
+        returns: &mut FactoryReturns,
+        external_call: bool,
+    ) {
+        if depth >= MAX_BINDING_CHAIN {
+            returns.unresolved_alternative = true;
+            return;
+        }
+        let ExpressionKind::Conditional {
+            test,
+            body,
+            otherwise,
+        } = &expression.kind
+        else {
+            let value = if external_call {
+                self.probe_exported_factory_identity(scope, expression, before)
+            } else {
+                self.probe_identity(scope, expression, before)
+            };
+            returns.record(&value, self.phase03);
+            return;
+        };
+        let condition = if external_call {
+            self.probe_exported_factory_identity(scope, test, before)
+        } else {
+            self.probe_identity(scope, test, before)
+        };
+        if !matches!(condition, Value::Bool(false)) {
+            self.collect_factory_return_arms_with_parameter_mode(
+                scope,
+                body,
+                before,
+                depth + 1,
+                returns,
+                external_call,
+            );
+        }
+        if !matches!(condition, Value::Bool(true)) {
+            self.collect_factory_return_arms_with_parameter_mode(
+                scope,
+                otherwise,
+                before,
+                depth + 1,
+                returns,
+                external_call,
+            );
+        }
+    }
+
+    fn probe_exported_factory_identity(
+        &mut self,
+        scope: ScopeId,
+        expression: &Expression,
+        before: Location,
+    ) -> Value {
+        let previous = std::mem::replace(&mut self.ignore_bounded_direct_parameter_values, true);
+        let value = self.probe_identity(scope, expression, before);
+        self.ignore_bounded_direct_parameter_values = previous;
+        value
+    }
+
+    fn retain_exported_factory_returns(&mut self, factory: SymbolId) {
+        let Some(expressions) = self.factory_return_expressions.get(&factory).cloned() else {
+            return;
+        };
+        let mut returns = FactoryReturns::default();
+        for (scope, before) in expressions {
+            let body: &'a [Statement] = self.scopes[scope].body;
+            let Some(expression) = find_return_expression(body, before) else {
+                continue;
+            };
+            let before = Location {
+                line: before[0],
+                column: before[1],
+            };
+            self.collect_factory_return_arms_with_parameter_mode(
+                scope,
+                expression,
+                before,
+                0,
+                &mut returns,
+                true,
+            );
+        }
+        if !returns.classes.is_empty() {
+            let recorded = self.factory_returns.entry(factory).or_default();
+            recorded.classes.extend(returns.classes);
+            recorded.unresolved_alternative |= returns.unresolved_alternative;
+        }
     }
 
     fn expose(&mut self, scope: ScopeId, value: Value, kind: &'static str, at: Location) {
         let invocation = match value {
-            Value::Callable(invocation) | Value::Coroutine(invocation) => invocation,
+            Value::Callable(invocation) => {
+                if self.phase03 && self.callback_generator_return(invocation, 0).is_some() {
+                    self.report_unmodeled_deferred_value(scope, at, &Value::DeferredComprehension);
+                }
+                invocation
+            }
+            Value::Coroutine(invocation) => invocation,
             Value::Provider(provider)
                 if self.phase03 && is_bounded_declaration_provider(&provider) =>
             {
@@ -5019,6 +9161,10 @@ impl<'a> Graph<'a> {
                 }
                 return;
             }
+            Value::IdentityDefaultFunction(default) => {
+                self.expose(scope, *default, kind, at);
+                return;
+            }
             Value::OpaqueNamespace => {
                 self.scope_issue(
                     scope,
@@ -5028,10 +9174,14 @@ impl<'a> Graph<'a> {
                 );
                 return;
             }
-            Value::DeferredComprehension | Value::ComprehensionResult | Value::DeferredLambda => {
+            Value::DeferredComprehension | Value::CallbackGenerator(_) | Value::DeferredLambda => {
                 self.report_unmodeled_deferred_value(scope, at, &value);
                 return;
             }
+            // List, set and dictionary comprehensions execute synchronously;
+            // their bodies were already walked in their own scope. Returning
+            // the resulting data container does not defer analyzer work.
+            Value::ComprehensionResult => return,
             Value::LocalNamespace(..) | Value::NamespaceCopy(_) => {
                 let row = &mut self.scopes[scope];
                 row.namespace_escape_exclusions
@@ -5174,6 +9324,380 @@ impl<'a> Graph<'a> {
         self.walk_expression(scope, expr, before, false);
     }
 
+    fn builtin_exception_matcher(
+        &mut self,
+        scope: ScopeId,
+        matcher: &Expression,
+        before: Location,
+    ) -> bool {
+        match &matcher.kind {
+            ExpressionKind::Sequence { items, list: false } => items
+                .iter()
+                .all(|item| self.builtin_exception_matcher(scope, item, before)),
+            ExpressionKind::Name(name)
+                if matches!(
+                    self.lexical_binding(scope, name, before, false),
+                    LexicalBinding::Missing
+                ) && matches!(
+                    self.lexical_binding(scope, "__builtins__", before, false),
+                    LexicalBinding::Missing
+                ) && !self.scopes[self.scopes[scope].file].open_wildcard =>
+            {
+                is_builtin_exception(name)
+                    && self
+                        .module_member_write("builtins", name, (scope, before))
+                        .is_none()
+            }
+            _ => matches!(
+                self.identity(scope, matcher, before, 0),
+                Value::Provider(provider) if provider.strip_prefix("builtins.").is_some_and(|name|
+                    is_builtin_exception(name)
+                        && self.module_member_write("builtins", name, (scope, before)).is_none())
+            ),
+        }
+    }
+
+    fn walk_literal_exception_raise(
+        &mut self,
+        scope: ScopeId,
+        exception: &Expression,
+        before: Location,
+    ) -> bool {
+        let ExpressionKind::Call {
+            function,
+            arguments,
+            keywords,
+        } = &exception.kind
+        else {
+            return false;
+        };
+        if !self.phase03
+            || !keywords.is_empty()
+            || !matches!(
+                arguments.as_slice(),
+                [] | [Expression {
+                    kind: ExpressionKind::Text(_),
+                    ..
+                }]
+            )
+        {
+            return false;
+        }
+        let Value::Callable(invocation) = self.probe_identity(scope, function, before) else {
+            return false;
+        };
+        let class = invocation.target;
+        let Binding::Definition(definition, _) = self.symbols[class].binding else {
+            return false;
+        };
+        let [base] = definition.bases.as_slice() else {
+            return false;
+        };
+        if !self.is_class(class)
+            || !definition.body.is_empty()
+            || !definition.decorators.is_empty()
+            || definition.metaclass.is_some()
+            || !definition.type_parameters.is_empty()
+            || !matches!(&base.kind, ExpressionKind::Name(name) if matches!(name.as_str(), "Exception" | "BaseException"))
+            || !self.builtin_exception_matcher(self.symbols[class].scope, base, definition.name.at)
+            || self.has_unmodeled_class_write(class)
+            || ["__new__", "__init__", "__bases__", "__class__"]
+                .iter()
+                .any(|member| {
+                    self.class_member_write(class, member, (scope, before))
+                        .is_some()
+                })
+        {
+            return false;
+        }
+        // The selected class inherits the builtin allocator and initializer.
+        self.walk(scope, function, before);
+        true
+    }
+
+    fn record_optional_import(
+        &mut self,
+        scope: ScopeId,
+        body: &[Statement],
+        handler: &[Statement],
+        matcher: &Expression,
+    ) {
+        self.walk(scope, matcher, matcher.at);
+        if !self.builtin_optional_matcher(scope, matcher) {
+            self.scope_issue(
+                scope,
+                matcher.at,
+                "unresolved_optional_import",
+                "optional import requires an unmodified builtin import and exception matcher",
+            );
+            return;
+        }
+        let providers = |statement: &Statement| {
+            let StatementKind::Import(import) = &statement.kind else {
+                return None;
+            };
+            self.optional_external_provider(scope, import)
+        };
+        let Some(primary) = body.iter().map(providers).collect::<Option<Vec<_>>>() else {
+            self.scope_issue(
+                scope,
+                body.first().map_or(matcher.at, |statement| statement.at),
+                "unresolved_optional_import",
+                "cannot bound both outcomes of the guarded project import",
+            );
+            return;
+        };
+        if let [
+            Statement {
+                kind: StatementKind::Define(definition),
+                ..
+            },
+        ] = handler
+        {
+            if let Some(&id) =
+                self.by_location
+                    .get(&(scope, definition.name.at.line, definition.name.at.column))
+                && let [provider] = primary.as_slice()
+            {
+                self.optional_import_fallbacks.insert(id, provider.clone());
+            }
+        } else if let Some(fallback) = handler.iter().map(providers).collect::<Option<Vec<_>>>() {
+            self.optional_import_reexports.extend(primary);
+            self.optional_import_reexports.extend(fallback);
+        }
+    }
+
+    fn builtin_optional_matcher(&mut self, scope: ScopeId, matcher: &Expression) -> bool {
+        matches!(
+            self.lexical_binding(scope, "__builtins__", matcher.at, false),
+            LexicalBinding::Missing
+        ) && self
+            .module_member_write("builtins", "__import__", (scope, matcher.at))
+            .is_none()
+            && self.builtin_exception_matcher(scope, matcher, matcher.at)
+    }
+
+    fn optional_external_provider(&self, scope: ScopeId, import: &Import) -> Option<String> {
+        let module = self.import_module(self.scopes[scope].file, import)?;
+        let member = import.member.as_deref()?;
+        let top = module.split('.').next()?;
+        let access = (scope, import.local.at);
+        (!self.modules.contains_key(top)
+            && !self.modules.contains_key(module.as_str())
+            && self
+                .discovery
+                .is_none_or(|project| project.top_level_module_absent(top))
+            && self.imported_module_write(&module, access).is_none()
+            && self.module_member_write(&module, member, access).is_none())
+        .then(|| format!("{module}.{member}"))
+    }
+
+    fn expanded_sequence<'expression>(
+        &mut self,
+        scope: ScopeId,
+        before: Location,
+        items: &'expression [SequenceElement],
+        mut evaluate: impl FnMut(&mut Self, &'expression Expression) -> Value,
+    ) -> Result<Vec<Value>, (Location, &'static str)> {
+        const MAX_ITEMS: usize = 256;
+        let mut result = Vec::new();
+        for item in items {
+            let value = evaluate(self, &item.value);
+            let Some(at) = item.spread_at else {
+                if result.len() == MAX_ITEMS {
+                    return Err((item.value.at, "expanded sequence exceeds the item limit"));
+                }
+                result.push(value);
+                continue;
+            };
+            let available = MAX_ITEMS - result.len();
+            match value {
+                Value::Sequence(values)
+                    if self.stable_sequence_operand(scope, &item.value, before, 0) =>
+                {
+                    if values.len() > available {
+                        return Err((at, "expanded sequence exceeds the item limit"));
+                    }
+                    result.extend(values);
+                }
+                Value::Text(text) if text.chars().take(available + 1).count() <= available => {
+                    result.extend(text.chars().map(|value| Value::Text(value.to_string())));
+                }
+                Value::Text(_) => {
+                    return Err((at, "expanded sequence exceeds the item limit"));
+                }
+                _ => return Err((at, "sequence expansion requires a bounded builtin iterable")),
+            }
+        }
+        Ok(result)
+    }
+
+    fn expanded_dictionary<'expression>(
+        &mut self,
+        entries: &'expression [DictionaryElement],
+        mut evaluate: impl FnMut(&mut Self, &'expression Expression) -> Value,
+    ) -> Result<Value, (Location, &'static str)> {
+        const MAX_ITEMS: usize = 256;
+        let mut offsets = BTreeMap::new();
+        let mut items = Vec::new();
+        let mut visited = 0;
+        let mut insert = |key: Value, value: Value, at: Location| {
+            if visited == MAX_ITEMS {
+                return Err((at, "expanded dictionary exceeds the item limit"));
+            }
+            visited += 1;
+            let Value::Text(key) = key else {
+                return Err((at, "dictionary expansion requires exact string keys"));
+            };
+            match offsets.entry(key.clone()) {
+                Entry::Occupied(offset) => items[*offset.get()] = value,
+                Entry::Vacant(offset) => {
+                    offset.insert(items.len() + 1);
+                    items.extend([Value::Text(key), value]);
+                }
+            }
+            Ok(())
+        };
+        for (index, entry) in entries.iter().enumerate() {
+            if index == MAX_ITEMS {
+                return Err((
+                    entry.value.at,
+                    "expanded dictionary exceeds the operand limit",
+                ));
+            }
+            if let Some(key) = &entry.key {
+                let identity = evaluate(self, key);
+                let value = evaluate(self, &entry.value);
+                insert(identity, value, key.at)?;
+            } else {
+                let value = evaluate(self, &entry.value);
+                let Value::Mapping(mapping) = value else {
+                    return Err((
+                        entry.value.at,
+                        "dictionary expansion requires a fresh builtin dictionary",
+                    ));
+                };
+                if !matches!(
+                    entry.value.kind,
+                    ExpressionKind::Dictionary(_) | ExpressionKind::ExpandedDictionary(_)
+                ) {
+                    return Err((
+                        entry.value.at,
+                        "dictionary expansion requires a fresh builtin dictionary",
+                    ));
+                }
+                let mut items = mapping.into_iter();
+                while let Some(key) = items.next() {
+                    let value = items.next().expect("dictionary facts pair keys and values");
+                    insert(key, value, entry.value.at)?;
+                }
+            }
+        }
+        Ok(Value::Mapping(items))
+    }
+
+    fn stable_sequence_operand(
+        &self,
+        scope: ScopeId,
+        expression: &Expression,
+        before: Location,
+        depth: usize,
+    ) -> bool {
+        if depth >= MAX_BINDING_CHAIN {
+            return false;
+        }
+        match &expression.kind {
+            ExpressionKind::Sequence { list, .. } => !list || depth == 0,
+            ExpressionKind::ExpandedSequence(_)
+            | ExpressionKind::SliceRead { .. }
+            | ExpressionKind::PrefixSlice(_)
+            | ExpressionKind::SuffixSlice(_) => depth == 0,
+            ExpressionKind::Name(name)
+                if let LexicalBinding::Found(id) =
+                    self.lexical_binding(scope, name, before, true)
+                    && let Binding::Variable(Some(value), at) = self.symbols[id].binding
+                    && !self.binding_depends_on_branch(id, before) =>
+            {
+                self.stable_sequence_operand(self.symbols[id].scope, value, at, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    fn slice_read<'expression>(
+        &mut self,
+        scope: ScopeId,
+        receiver: &'expression Expression,
+        bounds: [Option<&'expression Expression>; 3],
+        before: Location,
+        mut evaluate: impl FnMut(&mut Self, &'expression Expression) -> Value,
+    ) -> Option<Value> {
+        const MAX_TEXT_CHARACTERS: usize = 4096;
+        const MAX_SEQUENCE_ITEMS: usize = 256;
+        let value = evaluate(self, receiver);
+        let mut bound = |expression: Option<&'expression Expression>| match expression {
+            None => Some(None),
+            Some(expression) => match (evaluate(self, expression), &expression.kind) {
+                (Value::None, _) => Some(None),
+                (Value::Integer(value), _) => Some(Some(value)),
+                (_, ExpressionKind::Scalar(Some(value))) => Some(Some(*value)),
+                (Value::Bool(value), _) => Some(Some(i64::from(value))),
+                _ => None,
+            },
+        };
+        let [start, stop, step] = bounds;
+        let start = bound(start)?;
+        let stop = bound(stop)?;
+        let step = bound(step)?.unwrap_or(1);
+        match value {
+            Value::Text(text) => {
+                let characters: Vec<_> = text.chars().take(MAX_TEXT_CHARACTERS + 1).collect();
+                if characters.len() > MAX_TEXT_CHARACTERS {
+                    return None;
+                }
+                Some(Value::Text(
+                    slice_indices(characters.len(), start, stop, step)?
+                        .map(|index| characters[index])
+                        .collect(),
+                ))
+            }
+            Value::Sequence(items)
+                if items.len() <= MAX_SEQUENCE_ITEMS
+                    && self.stable_sequence_operand(scope, receiver, before, 0) =>
+            {
+                Some(Value::Sequence(
+                    slice_indices(items.len(), start, stop, step)?
+                        .map(|index| items[index].clone())
+                        .collect(),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn unpack_assignment_items(
+        &mut self,
+        scope: ScopeId,
+        value: &Expression,
+        before: Location,
+        depth: usize,
+    ) -> Option<Vec<Value>> {
+        if matches!(
+            value.kind,
+            ExpressionKind::ExpandedSequence(_)
+                | ExpressionKind::SliceRead { .. }
+                | ExpressionKind::PrefixSlice(_)
+                | ExpressionKind::SuffixSlice(_)
+        ) {
+            match self.identity(scope, value, before, depth) {
+                Value::Sequence(values) => Some(values),
+                _ => None,
+            }
+        } else {
+            self.literal_split_items(scope, value, before, depth)
+        }
+    }
+
     fn is_module_getattr_parameter(
         &self,
         scope: ScopeId,
@@ -5212,6 +9736,23 @@ impl<'a> Graph<'a> {
         test: &Expression,
         before: Location,
     ) -> Option<bool> {
+        if self.in_stub_declaration_scope(scope) {
+            // Stub suites describe conditional declarations. Visit references
+            // and analyze both branches when the guard cannot be resolved.
+            self.read_stub_references(scope, test, before);
+            return match self.probe_identity(scope, test, before) {
+                Value::Bool(value) => Some(value),
+                _ => None,
+            };
+        }
+        if let Some((parameter, value, result)) =
+            self.bounded_none_parameter_test(scope, test, before)
+        {
+            self.guarded_parameter_values
+                .insert((parameter, self.direct_argument_context), value);
+            self.walk(scope, test, before);
+            return Some(result);
+        }
         if self.logging_guard_uses_initialized_os(scope, test)
             && let ExpressionKind::Call { arguments, .. } = &test.kind
         {
@@ -5219,6 +9760,63 @@ impl<'a> Graph<'a> {
                 self.walk(scope, argument, before);
             }
             return Some(false);
+        }
+        if self.phase03
+            && scope == self.scopes[scope].file
+            && let ExpressionKind::Call {
+                function,
+                arguments,
+                keywords,
+            } = &test.kind
+            && let [namespace, member] = arguments.as_slice()
+            && keywords.is_empty()
+            && let ExpressionKind::Name(name) = &function.kind
+            && name == "hasattr"
+            && matches!(
+                self.lexical_binding(scope, name, before, true),
+                LexicalBinding::Missing
+            )
+            && matches!(
+                self.lexical_binding(scope, "__builtins__", before, true),
+                LexicalBinding::Missing
+            )
+            && !self.scopes[self.scopes[scope].file].open_wildcard
+            && self
+                .module_member_write("builtins", "hasattr", (scope, before))
+                .is_none()
+            && self
+                .module_member_write("builtins", "globals", (scope, before))
+                .is_none()
+            && let ExpressionKind::Call {
+                function: accessor,
+                arguments: args,
+                keywords: kwargs,
+            } = &namespace.kind
+            && args.is_empty()
+            && kwargs.is_empty()
+            && matches!(self.probe_identity(scope, accessor, before),
+                Value::Provider(provider) if provider == "builtins.globals")
+            && let Value::Text(member_name) = self.probe_identity(scope, member, before)
+            && !member_name.starts_with('_')
+        {
+            // globals() returns a builtin dict. Its public attributes are
+            // independent of its keys, including keys that name callables.
+            self.walk(scope, namespace, before);
+            self.walk(scope, member, before);
+            return Some(matches!(
+                member_name.as_str(),
+                "clear"
+                    | "copy"
+                    | "fromkeys"
+                    | "get"
+                    | "items"
+                    | "keys"
+                    | "pop"
+                    | "popitem"
+                    | "setdefault"
+                    | "update"
+                    | "values"
+            ));
         }
         match &test.kind {
             ExpressionKind::Not(operand) => self
@@ -5247,6 +9845,32 @@ impl<'a> Graph<'a> {
         }
     }
 
+    fn bounded_none_parameter_test(
+        &mut self,
+        scope: ScopeId,
+        test: &Expression,
+        before: Location,
+    ) -> Option<(SymbolId, Value, bool)> {
+        let ExpressionKind::Compare {
+            left,
+            right,
+            equal,
+            identity: true,
+        } = &test.kind
+        else {
+            return None;
+        };
+        let parameter_expression = match (&left.kind, &right.kind) {
+            (ExpressionKind::Name(_), ExpressionKind::None) => left,
+            (ExpressionKind::None, ExpressionKind::Name(_)) => right,
+            _ => return None,
+        };
+        let parameter = self.parameter_binding(scope, parameter_expression, before)?;
+        let value = self.bounded_direct_parameter_value_with_function_callables(parameter, true)?;
+        let is_none = known_none_value(&value)?;
+        Some((parameter, value, is_none == *equal))
+    }
+
     fn record_truth_test(&mut self, scope: ScopeId, test: &Expression, value: &Value) {
         match value {
             Value::Alternatives(values) => {
@@ -5257,9 +9881,10 @@ impl<'a> Graph<'a> {
             }
             Value::Instance(class) => {
                 // Fall back to length only after proving that __bool__ is absent.
+                let access = Some((scope, test.at));
                 let Some(hook) = self
-                    .class_member(*class, "__bool__", 0)
-                    .or_else(|| self.class_member(*class, "__len__", 0))
+                    .class_member_at(*class, "__bool__", 0, access)
+                    .or_else(|| self.class_member_at(*class, "__len__", 0, access))
                 else {
                     return;
                 };
@@ -5272,7 +9897,9 @@ impl<'a> Graph<'a> {
                 if (self.has_bool_hooks || self.has_length_hooks)
                     && !matches!(
                         test.kind,
-                        ExpressionKind::Compare { .. } | ExpressionKind::OrderingComparison { .. }
+                        ExpressionKind::Compare { .. }
+                            | ExpressionKind::OrderingComparison { .. }
+                            | ExpressionKind::ComparisonChain { .. }
                     ) => {}
             _ => return,
         }
@@ -5343,53 +9970,91 @@ impl<'a> Graph<'a> {
             .is_some_and(|owner| !self.is_class(owner))
     }
 
-    fn record_formatting(&mut self, scope: ScopeId, value: Value, at: Location, use_format: bool) {
+    fn in_stub_declaration_scope(&self, mut scope: ScopeId) -> bool {
+        if !self.files[self.scopes[scope].file].is_stub() {
+            return false;
+        }
+        while let Some(parent) = self.scopes[scope].parent {
+            if self.in_function(scope) {
+                return false;
+            }
+            scope = parent;
+        }
+        true
+    }
+
+    fn record_formatting(
+        &mut self,
+        scope: ScopeId,
+        value: Value,
+        at: Location,
+        format: Formatting,
+    ) {
         if value.is_builtin_scalar() {
             return;
         }
         match value {
             Value::Alternatives(values) => {
                 for value in values {
-                    self.record_formatting(scope, value, at, use_format);
+                    self.record_formatting(scope, value, at, format);
                 }
                 return;
             }
             Value::Instance(class) => {
                 // Object's default formatter uses str(value), which can fall back to repr.
                 let hooks = [("__format__", 2), ("__str__", 1), ("__repr__", 1)];
-                let hook =
-                    hooks[usize::from(!use_format)..]
-                        .iter()
-                        .copied()
-                        .find_map(|(name, arity)| {
-                            self.class_member_at(class, name, 0, Some((scope, at)))
-                                .map(|value| (value, arity))
-                        });
+                let first = match format {
+                    Formatting::Default => 0,
+                    Formatting::StrCall | Formatting::Conversion(StringConversion::Str) => 1,
+                    Formatting::Conversion(StringConversion::Repr) => 2,
+                };
+                let hook = hooks[first..].iter().copied().find_map(|(name, arity)| {
+                    self.class_member_at(class, name, 0, Some((scope, at)))
+                        .map(|value| (value, arity))
+                });
                 match hook {
                     None => return,
-                    Some((Value::Callable(invocation), arity))
-                        if matches!(self.symbols[invocation.target].binding, Binding::Definition(definition, _)
-                            if definition.simple_positional_parameters && definition.parameters.len() == arity)
+                    Some((Value::Callable(invocation), arity)) => {
+                        if let Binding::Definition(definition, _) =
+                            self.symbols[invocation.target].binding
+                            && definition.simple_positional_parameters
+                            && definition.parameters.len() == arity
                             && self.invoke_instance_hook(
                                 scope,
                                 class,
                                 Value::Callable(invocation),
                                 "formatting_hook",
                                 at,
-                            ) =>
-                    {
-                        return;
+                            )
+                            && (!matches!(format, Formatting::Conversion(_))
+                                || matches!(
+                                    body_without_docstring(definition),
+                                    [Statement {
+                                        kind: StatementKind::Return(Some(Expression {
+                                            kind: ExpressionKind::Text(_),
+                                            ..
+                                        })),
+                                        ..
+                                    }]
+                                ))
+                        {
+                            return;
+                        }
                     }
                     _ => {}
                 }
             }
-            _ if !use_format || !self.has_format_hooks => return,
+            _ if matches!(format, Formatting::StrCall)
+                || matches!(format, Formatting::Default) && !self.has_format_hooks =>
+            {
+                return;
+            }
             _ => {}
         }
-        let message = if use_format {
-            "formatted string dispatch is outside the bounded model"
-        } else {
-            "str() dispatch is outside the bounded model"
+        let message = match format {
+            Formatting::Default => "formatted string dispatch is outside the bounded model",
+            Formatting::StrCall => "str() dispatch is outside the bounded model",
+            Formatting::Conversion(_) => "formatted string conversion is outside the bounded model",
         };
         self.scope_issue(scope, at, "unresolved_formatting", message);
     }
@@ -5513,7 +10178,64 @@ impl<'a> Graph<'a> {
         before: Location,
         as_callee: bool,
     ) {
+        let previous = self.expression_reader.replace(scope);
+        self.walk_expression_with_reader(scope, expr, before, as_callee);
+        self.expression_reader = previous;
+    }
+
+    fn walk_expression_with_reader(
+        &mut self,
+        scope: ScopeId,
+        expr: &Expression,
+        before: Location,
+        as_callee: bool,
+    ) {
         match &expr.kind {
+            ExpressionKind::SingleArgumentExpansion {
+                function,
+                arguments,
+                keywords,
+            } => {
+                self.walk_expression(scope, function, before, true);
+                for value in arguments
+                    .iter()
+                    .chain(keywords.iter().map(|(_, value)| value))
+                {
+                    self.walk(scope, value, before);
+                }
+                let callee = self.call_target_identity(scope, function, before, 0);
+                if self.phase03
+                    && let [(key, value)] = keywords.as_slice()
+                    && let Value::Method(object, ObjectKind::CeleryApp, method) = &callee
+                    && method == "conf.update"
+                {
+                    let value = self.identity(scope, value, before, 0);
+                    self.record_celery_config_value(
+                        *object,
+                        scope,
+                        expr.at,
+                        Value::Mapping(vec![Value::Text(key.clone()), value]),
+                    );
+                } else if !self.phase03
+                    || !self.invoke_unpacked_source_provider(
+                        callee,
+                        CallArguments {
+                            scope,
+                            before,
+                            at: expr.at,
+                            positional: arguments,
+                            keywords,
+                        },
+                    )
+                {
+                    self.scope_issue(
+                        scope,
+                        expr.at,
+                        "unsupported_construct",
+                        "argument expansion is outside the bounded source receiver model",
+                    );
+                }
+            }
             ExpressionKind::ForwardingCall {
                 function,
                 positional,
@@ -5558,6 +10280,12 @@ impl<'a> Graph<'a> {
                 arguments,
                 mapping,
             } => {
+                if self.phase03
+                    && arguments.is_empty()
+                    && self.walk_literal_local_format(scope, function, mapping, before)
+                {
+                    return;
+                }
                 self.walk_expression(scope, function, before, true);
                 for argument in arguments {
                     self.walk(scope, argument, before);
@@ -5585,7 +10313,146 @@ impl<'a> Graph<'a> {
                 keywords,
             } => {
                 if self.phase03
+                    && arguments.is_empty()
+                    && keywords.is_empty()
+                    && self.bounded_object_super_init(scope, function, before)
+                {
+                    return;
+                }
+                if self.phase03 && self.walk_bounded_generator_consumer(scope, expr, before) {
+                    return;
+                }
+                if let Some((_, target)) =
+                    self.registry_module_lookup(scope, function, arguments, keywords, before, 0)
+                {
+                    self.walk(scope, function, before);
+                    for argument in arguments {
+                        self.walk(scope, argument, before);
+                    }
+                    if let Some((target, registry)) = target {
+                        let kind = if registry {
+                            read_only_registry::MEMBER_READ
+                        } else {
+                            "type_reference"
+                        };
+                        self.edge(scope, target, kind, "certain");
+                    }
+                    return;
+                }
+                if (self.proved_dictionary_read(scope, expr).is_some()
+                    || self
+                        .read_only_dictionary_get(scope, function, arguments, keywords, before, 0)
+                        .is_some())
+                    && let ExpressionKind::Member(receiver, _) = &function.kind
+                {
+                    self.walk(scope, receiver, before);
+                    for argument in arguments {
+                        self.walk(scope, argument, before);
+                    }
+                    return;
+                }
+                if self.modeled_framework_write(scope, before)
+                    && keywords.is_empty()
+                    && let [
+                        receiver,
+                        Expression {
+                            kind: ExpressionKind::Text(member),
+                            ..
+                        },
+                        _,
+                    ] = arguments.as_slice()
+                    && matches!(self.probe_identity(scope, function, before), Value::Provider(name) if name == "builtins.setattr")
+                    && let Value::Callable(class) = self.probe_identity(scope, receiver, before)
+                    && self.wildcard_static_method(class.target, member).is_some()
+                {
+                    for value in arguments {
+                        self.walk(scope, value, before);
+                    }
+                    return;
+                }
+                if let Some((binding, _)) = self.wildcard_dictionary_get(
+                    function,
+                    CallArguments {
+                        scope,
+                        before,
+                        at: expr.at,
+                        positional: arguments,
+                        keywords,
+                    },
+                    0,
+                ) && let ExpressionKind::Member(receiver, _) = &function.kind
+                {
+                    self.walk(scope, receiver, before);
+                    self.read.insert(binding);
+                    for argument in arguments {
+                        self.walk(scope, argument, before);
+                    }
+                    return;
+                }
+                if self.phase03 && self.walk_weakref_proxy_call(scope, expr, before) {
+                    return;
+                }
+                if self.phase03
+                    && self.walk_protocol_append(
+                        function,
+                        CallArguments {
+                            scope,
+                            before,
+                            at: expr.at,
+                            positional: arguments,
+                            keywords,
+                        },
+                    )
+                {
+                    return;
+                }
+                if self.phase03
+                    && let Some(replacement) =
+                        self.builtin_property_snapshot(scope, function, arguments, keywords, before)
+                {
+                    self.walk_expression(scope, function, before, true);
+                    if let ExpressionKind::Call {
+                        function,
+                        arguments,
+                        ..
+                    } = &arguments[0].kind
+                    {
+                        self.walk_expression(scope, function, before, true);
+                        self.walk(scope, &arguments[0], before);
+                    }
+                    self.walk(scope, replacement, before);
+                    return;
+                }
+                if self.phase03
+                    && arguments.is_empty()
+                    && keywords.is_empty()
+                    && (self.walk_source_property_call(scope, function, before, expr.at)
+                        || self.walk_source_descriptor_call(scope, function, before, expr.at))
+                {
+                    return;
+                }
+                if self.phase03
                     && self.walk_literal_text_call(
+                        function,
+                        CallArguments {
+                            scope,
+                            before,
+                            at: expr.at,
+                            positional: arguments,
+                            keywords,
+                        },
+                    )
+                {
+                    return;
+                }
+                if self.phase03
+                    && (self.walk_module_proxy_getter(scope, expr, before)
+                        || self.walk_module_proxy_field_call(scope, expr, before))
+                {
+                    return;
+                }
+                if self.phase03
+                    && self.walk_source_registry_call(
                         function,
                         CallArguments {
                             scope,
@@ -5603,6 +10470,20 @@ impl<'a> Graph<'a> {
                     && keywords.is_empty()
                     && let ExpressionKind::DeferredLambda(body) = &function.kind
                     && self.fastapi_immediate_route_lambda(scope, body, before)
+                {
+                    return;
+                }
+                if self.phase03
+                    && self.walk_direct_lambda_call(
+                        function,
+                        CallArguments {
+                            scope,
+                            before,
+                            at: expr.at,
+                            positional: arguments,
+                            keywords,
+                        },
+                    )
                 {
                     return;
                 }
@@ -5626,11 +10507,23 @@ impl<'a> Graph<'a> {
                         } else {
                             Value::ComprehensionResult
                         };
-                        self.report_unmodeled_deferred_value(scope, expr.at, &value);
+                        if !self.phase03
+                            || !matches!(
+                                self.identity(scope, expr, before, 0),
+                                Value::BuiltinIterable
+                            )
+                        {
+                            self.report_unmodeled_deferred_value(scope, expr.at, &value);
+                        }
                     } else if matches!(
                         expr.kind,
-                        ExpressionKind::DeferredLambda(_) | ExpressionKind::DeferredBoolLambda
-                    ) {
+                        ExpressionKind::DeferredLambda(_)
+                            | ExpressionKind::DeferredBoolLambda
+                            | ExpressionKind::DeferredCallbackLambda
+                    ) && !(self.phase03
+                        && self.modeled_framework_write(scope, before)
+                        && subclass_discovery::empty_list_lambda(expr))
+                    {
                         self.report_unmodeled_deferred_value(
                             scope,
                             expr.at,
@@ -5643,7 +10536,50 @@ impl<'a> Graph<'a> {
                     self.invoke(scope, invocation, "direct_call", "certain", expr.at);
                     return;
                 }
+                if self.record_subclass_lookup(
+                    function,
+                    CallArguments {
+                        scope,
+                        before,
+                        at: expr.at,
+                        positional: arguments,
+                        keywords,
+                    },
+                ) || self.phase03 && self.deprecation_warning(scope, expr, before)
+                {
+                    return;
+                }
+                self.record_direct_import_call(scope, function, before);
                 let callee = self.call_target_identity(scope, function, before, 0);
+                if matches!(callee, Value::WarningPrintReplacement) {
+                    if !self.bounded_warning_print(CallArguments {
+                        scope,
+                        before,
+                        at: expr.at,
+                        positional: arguments,
+                        keywords,
+                    }) {
+                        self.scope_issue(
+                            scope,
+                            expr.at,
+                            "unresolved_call",
+                            "replacing warnings.warn with print can invoke custom formatting or output",
+                        );
+                    }
+                    return;
+                }
+                if self.record_logging_call(
+                    &callee,
+                    CallArguments {
+                        scope,
+                        before,
+                        at: expr.at,
+                        positional: arguments,
+                        keywords,
+                    },
+                ) {
+                    return;
+                }
                 if self.phase03
                     && arguments.is_empty()
                     && keywords.is_empty()
@@ -5653,14 +10589,58 @@ impl<'a> Graph<'a> {
                 }
                 match callee {
                     Value::Provider(name)
+                        if self.phase03
+                            && name == "warnings.catch_warnings"
+                            && arguments.is_empty()
+                            && keywords.is_empty()
+                            && self
+                                .module_member_write("warnings", "catch_warnings", (scope, before))
+                                .is_none() => {}
+                    Value::Provider(name)
+                        if self.phase03
+                            && name == "builtins.input"
+                            && arguments.len() <= 1
+                            && keywords.is_empty()
+                            && self
+                                .module_member_write("builtins", "input", (scope, before))
+                                .is_none() => self.retain_readline_import_for_input(scope, before),
+                    Value::Provider(name)
                         if self.empty_flask_context_pop(&name, arguments, keywords) => {}
+                    Value::Provider(name)
+                        if self.phase03
+                            && (name == "builtins.open"
+                                && bounded_text_file_open(arguments, keywords)
+                                || matches!(name.as_str(),
+                                    "builtins.open.result.read"
+                                        | "builtins.text.splitlines"
+                                        | "builtins.text.strip")
+                                    && arguments.is_empty()
+                                    && keywords.is_empty()) => {}
+                    Value::Provider(name)
+                        if self.phase03
+                            && isolated_static_eval_exec(&name, arguments, keywords) => {}
+                    Value::Provider(name)
+                        if self.bounded_time_read(&name, CallArguments {
+                            scope, before, at: expr.at, positional: arguments, keywords,
+                        }) => {}
+                    Value::Provider(name)
+                        if self.phase03 && name == "m3u8.load"
+                            && self.record_m3u8_client(function, CallArguments {
+                                scope, before, at: expr.at, positional: arguments, keywords,
+                            }) => {}
                     Value::ConstantFunction => {}
-                    Value::NullaryConstantFunction
+                    Value::UnittestDescription(Some((class, method))) if arguments.is_empty() && keywords.is_empty()
+                        && self.retain_unittest_description(class, &method, scope, expr.at) => {}
+                    Value::NullaryConstantFunction | Value::EmptyListFunction
                         if arguments.is_empty() && keywords.is_empty() => {}
                     Value::DeferredLambda => {
                         self.report_unmodeled_deferred_value(scope, expr.at, &callee)
                     }
                     Value::IdentityFunction if arguments.len() == 1 && keywords.is_empty() => {}
+                    Value::BoundIdentityFunction(_)
+                        if arguments.is_empty() && keywords.is_empty() => {}
+                    Value::IdentityDefaultFunction(_)
+                        if arguments.len() <= 1 && keywords.is_empty() => {}
                     Value::DjangoFormValidation(Some(class)) => self.record_django_form_validation(
                         class,
                         function,
@@ -5720,6 +10700,17 @@ impl<'a> Graph<'a> {
                         let call = CallArguments {
                             scope, before, at: expr.at, positional: arguments, keywords,
                         };
+                        if self.phase03
+                            && self.defer_static_parameter_call(function, expr, call)
+                        {
+                            self.scope_issue(
+                                scope,
+                                expr.at,
+                                "unresolved_call",
+                                "call target is outside the bounded model",
+                            );
+                            return;
+                        }
                         if self.phase03 && let Some(Value::FastapiSubclassApp(object, _)) =
                             self.fastapi_subclass_app(invocation, call, 0)
                         {
@@ -5732,6 +10723,13 @@ impl<'a> Graph<'a> {
                                 self.flask_factory_result(invocation, scope, expr.at, 0)
                         {
                             self.scopes[scope].activated_apps.push(object);
+                        }
+                        if self.phase03
+                            && arguments.is_empty()
+                            && keywords.is_empty()
+                            && let ExpressionKind::Member(receiver, _) = &function.kind
+                        {
+                            self.record_fresh_receiver_field(scope, receiver, before, invocation);
                         }
                         if !self.phase03
                             || !self.invoke_fresh_field_method(invocation, function, call)
@@ -5755,6 +10753,18 @@ impl<'a> Graph<'a> {
                         }, true);
                     }
                     Value::Alternatives(values) => {
+                        let optional_primary: BTreeSet<_> = if arguments.is_empty() && keywords.is_empty() {
+                            values.iter().filter_map(|value| {
+                                let Value::Callable(invocation) = value else { return None };
+                                self.optional_import_fallbacks.get(&invocation.target).cloned()
+                            }).collect()
+                        } else {
+                            BTreeSet::new()
+                        };
+                        let json_fallback = arguments.len() == 1 && keywords.is_empty()
+                            && values.iter().all(|value| matches!(value, Value::Provider(name)
+                                if self.optional_import_reexports.contains(name) && matches!(name.as_str(),
+                                    "json.dumps" | "json.loads" | "simplejson.dumps" | "simplejson.loads")));
                         let mut resolved = false;
                         let mut unresolved = false;
                         for value in values {
@@ -5771,6 +10781,16 @@ impl<'a> Graph<'a> {
                                     },
                                     "possible",
                                 );
+                            } else if matches!(value, Value::ConstantFunction)
+                                || matches!(value, Value::NullaryConstantFunction)
+                                    && arguments.is_empty() && keywords.is_empty()
+                                || matches!(value, Value::Provider(ref name)
+                                    if matches!(name.as_str(), "inspect.currentframe" | "sys._getframe"))
+                                || keywords.is_empty() && matches!(value, Value::Provider(ref name) if name == "builtins.property")
+                                    && self.passive_property_arguments(scope, before, arguments)
+                                || matches!(value, Value::Provider(ref name) if optional_primary.contains(name) || json_fallback)
+                            {
+                                resolved = true;
                             } else {
                                 unresolved = true;
                             }
@@ -5785,6 +10805,27 @@ impl<'a> Graph<'a> {
                         }
                     }
                     Value::ReceiverMethod(parameter, member) => {
+                        if self.phase03
+                            && self.defer_static_parameter_call(
+                                function,
+                                expr,
+                                CallArguments {
+                                    scope,
+                                    before,
+                                    at: expr.at,
+                                    positional: arguments,
+                                    keywords,
+                                },
+                            )
+                        {
+                            self.scope_issue(
+                                scope,
+                                expr.at,
+                                "unresolved_call",
+                                "call target is outside the bounded model",
+                            );
+                            return;
+                        }
                         let bounded_comparison =
                             matches!(member.as_str(), "assertEqual" | "assertNotEqual")
                                 && self.bounded_unittest_comparison(
@@ -5800,9 +10841,21 @@ impl<'a> Graph<'a> {
                     }
                     Value::Provider(name)
                         if matches!(name.as_str(), "builtins.globals" | "builtins.vars")
-                            && matches!(self.identity(scope, expr, before, 0), Value::CommandNamespace(_)) => {}
+                            && matches!(self.identity(scope, expr, before, 0), Value::CommandNamespace(_) | Value::ModuleNamespace(_)) => {}
                     Value::CommandNamespaceGet(_)
                         if !matches!(self.identity(scope, expr, before, 0), Value::Unknown) => {}
+                    Value::Provider(name) if self.phase03 && name == "builtins.vars"
+                        && let [receiver] = arguments.as_slice() && keywords.is_empty()
+                        && let Value::Module(module) = self.probe_identity(scope, receiver, before) =>
+                    {
+                        self.record_opaque_module_members(scope, module, before);
+                        self.scope_issue(scope, expr.at, "unresolved_call",
+                            "module namespace consumer is outside the bounded model");
+                    }
+                    Value::Provider(name)
+                        if name == "skarmory.local_namespace.get"
+                            && matches!(arguments.len(), 1 | 2)
+                            && keywords.is_empty() => {}
                     Value::Provider(name)
                         if matches!(name.as_str(), "builtins.locals" | "builtins.vars") =>
                     {
@@ -5842,7 +10895,20 @@ impl<'a> Graph<'a> {
                             && keywords.is_empty()
                         {
                             let value = self.identity(scope, argument, before, 0);
-                            self.record_formatting(scope, value, expr.at, false);
+                            if matches!(value, Value::Unknown) && let Some(parameter) =
+                                self.parameter_binding(scope, argument, before)
+                            {
+                                self.deferred_text_formatting.push(ParameterCall { scope, parameter, at: expr.at });
+                            }
+                            self.record_formatting(scope, value, expr.at, Formatting::StrCall);
+                        }
+                    }
+                    Value::Provider(name)
+                        if name == "builtins.bool" && arguments.len() <= 1 && keywords.is_empty() =>
+                    {
+                        if let [argument] = arguments.as_slice() {
+                            let value = self.identity(scope, argument, before, 0);
+                            self.record_truth_test(scope, argument, &value);
                         }
                     }
                     Value::Provider(name) if name == "builtins.len" => {
@@ -5861,6 +10927,24 @@ impl<'a> Graph<'a> {
                             "scheduled_coroutine",
                             expr.at,
                         );
+                    }
+                    Value::Provider(name)
+                        if self.phase03 && scope == self.scopes[scope].file && name == "asyncio.run" =>
+                    {
+                        if let [awaitable] = arguments.as_slice()
+                            && keywords.is_empty()
+                            && let target @ Value::Coroutine(_) =
+                                self.identity(scope, awaitable, before, 0)
+                        {
+                            self.activate_callback(scope, target, "asyncio_run", expr.at);
+                        } else {
+                            self.scope_issue(
+                                scope,
+                                expr.at,
+                                "unresolved_call",
+                                "asyncio.run requires a resolved coroutine and no runner options",
+                            );
+                        }
                     }
                     Value::Provider(name)
                         if self.phase03
@@ -5893,8 +10977,37 @@ impl<'a> Graph<'a> {
                             keywords,
                         });
                     }
-                    Value::Submit => {
+                    Value::Submit(_) => {
                         self.activate_submission(scope, before, expr.at, arguments, keywords);
+                    }
+                    Value::Provider(name) if name == futures::FUTURE_CLASS
+                        && matches!(self.identity(scope, expr, before, 0), Value::Future(_)) => {}
+                    Value::Provider(name) if name == "asyncio.new_event_loop"
+                        && matches!(self.identity(scope, expr, before, 0), Value::EventLoop(_)) => {}
+                    Value::EventLoopMethod(_, ref name) if name == "create_task"
+                        && matches!(self.identity(scope, expr, before, 0), Value::Future(_)) => {}
+                    Value::EventLoopMethod(owner, name) if name == "close" && arguments.is_empty() && keywords.is_empty()
+                        && self.branch_depth == 0 && scope == self.scopes[scope].file && owner.0 == scope =>
+                    {
+                        self.closed_event_loops.entry(owner).or_insert(expr.at);
+                    }
+                    Value::Provider(name) if name == class_protocols::RESOURCE
+                        && matches!(self.identity(scope, expr, before, 0), Value::TwistedResource(_)) => {}
+                    Value::TwistedPutChild(resource)
+                        if self.twisted_put_child(resource, CallArguments {
+                            scope, before, at: expr.at, positional: arguments, keywords,
+                        }) => {}
+                    Value::Provider(name) if name == class_protocols::SITE
+                        && self.twisted_site(CallArguments {
+                            scope, before, at: expr.at, positional: arguments, keywords,
+                        }) => {}
+                    Value::FutureMethod(future, method) => {
+                        if !self.native_future_call(future, &method, CallArguments {
+                            scope, before, at: expr.at, positional: arguments, keywords,
+                        }) {
+                            self.scope_issue(scope, expr.at, "unresolved_call",
+                                "Future method requires a bounded callback or completion");
+                        }
                     }
 
                     Value::Start(value) => match *value {
@@ -6386,7 +11499,30 @@ impl<'a> Graph<'a> {
                             keywords,
                         });
                     }
-                    Value::Provider(name) if self.grep_verify && name == "builtins.getattr" => {
+                    Value::Provider(name) if self.phase03 && name == "importlib.import_module"
+                        && let Some(target) = self.passive_importlib_lookup(function, CallArguments {
+                            scope, at: expr.at, before, positional: arguments, keywords,
+                        }, 0) => {
+                            self.scopes[scope].imports.push(target);
+                    }
+                    Value::Provider(name) if self.phase03 && name == "importlib.import_module"
+                        && self.passive_stdlib_json_import(CallArguments {
+                            scope, before, at: expr.at, positional: arguments, keywords,
+                        }) => {}
+                    Value::Provider(name) if self.phase03 && name == "builtins.getattr"
+                        && let Some(Value::Callable(target)) = self.passive_importlib_member(function, CallArguments {
+                            scope, at: expr.at, before, positional: arguments, keywords,
+                        }, 0) => {
+                            self.edge(scope, target.target, "type_reference", "certain");
+                    }
+                    Value::Provider(name) if self.phase03 && !self.resolve_dynamic_calls
+                        && name == "builtins.getattr"
+                        && self.record_dynamic_module_lookup(scope, before, arguments, keywords) =>
+                    {
+                        self.scope_issue(scope, expr.at, "unresolved_call",
+                            "dynamic module member is outside the bounded model");
+                    }
+                    Value::Provider(name) if self.resolve_dynamic_calls && name == "builtins.getattr" => {
                         match self.verification_member(scope, arguments, keywords, before, 0) {
                             Some((Value::Callable(invocation), at)) => {
                                 // An immediately called function gets its edge and
@@ -6398,22 +11534,49 @@ impl<'a> Graph<'a> {
                                 {
                                     self.invoke(scope, invocation, "grep_dynamic", "possible", at);
                                 }
-                                let reference = (scope, invocation.target, at.line, at.column);
-                                if self.dynamic_references.len() < grep_verification::MAX_EVIDENCE {
-                                    self.dynamic_references.insert(reference);
-                                } else if !self.dynamic_references.contains(&reference) {
-                                    self.issues.push(grep_verification::evidence_limit());
+                                if self.grep_verify {
+                                    let reference = (scope, invocation.target, at.line, at.column);
+                                    if self.dynamic_references.len() < grep_verification::MAX_EVIDENCE {
+                                        self.dynamic_references.insert(reference);
+                                    } else if !self.dynamic_references.contains(&reference) {
+                                        self.issues.push(grep_verification::evidence_limit());
+                                    }
                                 }
                             }
                             Some(_) => {}
-                            None => self.scope_issue(
-                                scope,
-                                expr.at,
-                                "unresolved_call",
-                                "dynamic member is outside the bounded verification model",
-                            ),
+                            None => {
+                                if self.phase03 {
+                                    self.record_dynamic_module_lookup(scope, before, arguments, keywords);
+                                }
+                                self.scope_issue(scope, expr.at, "unresolved_call",
+                                    "dynamic member is outside the bounded verification model");
+                            }
                         }
                     }
+                    Value::Provider(name)
+                        if self.phase03
+                            && name == "uuid.uuid4" && arguments.is_empty() && keywords.is_empty()
+                            && self.module_member_write("uuid", "uuid4", (scope, before)).is_none()
+                            && self.module_member_write("uuid", "UUID", (scope, before)).is_none()
+                            && self.module_member_write("uuid", "os", (scope, before)).is_none()
+                            && self.module_member_write("os", "urandom", (scope, before)).is_none() =>
+                    {
+                        // The unmodified factory takes no project objects and
+                        // returns a standard-library UUID.
+                    }
+                    Value::Provider(name)
+                        if self.phase03
+                            && name == "math.sqrt"
+                            && keywords.is_empty()
+                            && matches!(arguments.as_slice(), [argument]
+                                if self.identity(scope, argument, before, 0).is_builtin_scalar()) =>
+                    {
+                        // Exact built-in scalars cannot call user-defined numeric conversions.
+                    }
+                    Value::Provider(name) if self.phase03 && name == "ctypes.POINTER"
+                        && keywords.is_empty()
+                        && matches!(arguments.as_slice(), [argument]
+                            if self.bounded_ctypes_pointee(scope, before, argument)) => {}
                     Value::Provider(name) if self.phase03 && gin::is_config_loader(&name) => {
                         self.gin_config_call(CallArguments { scope, at: expr.at, before, positional: arguments, keywords });
                     }
@@ -6440,6 +11603,15 @@ impl<'a> Graph<'a> {
                             self.scope_issue(scope, expr.at, "unresolved_constructor", "Starlette constructor arguments are outside the bounded model");
                         }
                     }
+                    Value::Provider(name)
+                        if self.phase03 && name == "starlette.responses.PlainTextResponse"
+                            && registration_arguments(arguments, keywords, ["content"])
+                                .is_some_and(|[content]| content.is_none_or(|content|
+                                    matches!(self.identity(scope, content, before, 0), Value::None | Value::Text(_))
+                                )) =>
+                    {
+                        // With the default options, only the built-in text encoder can run.
+                    }
                     Value::Provider(name) if self.phase03 && aiohttp::is_route_table(&name) => {
                         if !arguments.is_empty() || !keywords.is_empty() {
                             self.scope_issue(scope, expr.at, "unresolved_constructor", "aiohttp route table requires a zero-argument constructor");
@@ -6461,12 +11633,39 @@ impl<'a> Graph<'a> {
                         }
                     }
                     Value::Provider(name)
-                        if self.phase03 && name == "pathlib.Path"
-                            && self.source_project_path(scope, before, arguments, keywords).is_some() => {}
+                        if self.phase03
+                            && (self.literal_pathlib_constructor(&name, (scope, before), arguments, keywords)
+                                || name == "pathlib.Path"
+                                    && self.source_project_path(scope, before, arguments, keywords).is_some()) => {}
                     Value::ResolveProjectPath(_) if arguments.is_empty() && keywords.is_empty() => {}
+                    Value::Provider(name) if self.phase03 && name == "typing.cast"
+                        && let [target, _] = arguments.as_slice() && keywords.is_empty()
+                        && self.module_member_write("typing", "cast", (scope, before)).is_none() =>
+                    {
+                        if matches!(target.kind, ExpressionKind::Text(_)) {
+                            self.quoted_annotation_reads(scope, target, before, false, 0);
+                        }
+                    }
+                    Value::Provider(name) if self.phase03 && name == "json.dumps"
+                        && let [value] = arguments.as_slice() && keywords.is_empty()
+                        && self.fresh_json_value(scope, value, before, 0)
+                        && self.unmodified_json_encoder((scope, before)) => {}
+                    Value::Provider(name) if self.phase03 && name == "collections.defaultdict"
+                        && self.bounded_defaultdict(CallArguments {
+                            scope, before, at: expr.at, positional: arguments, keywords,
+                        }) => {}
+                    Value::Provider(name) if name == "torch.zeros"
+                        && self.tensor_startup.as_ref().is_some_and(|startup| {
+                            startup.is_allocation(self.scopes[scope].file, expr.at)
+                        }) => {}
                     Value::Provider(name) if self.phase03 && name == "json.dumps"
                         && arguments.len() == 1 && keywords.is_empty()
                         && self.defer_log_record_json(scope, &arguments[0], before, expr.at) => {}
+                    Value::Provider(name) if self.phase03
+                        && self.defer_literal_stdlib_wrapper(&name, scope, expr, before) => {}
+                    Value::Provider(name) if self.phase03 && name == "http.cookiejar.CookieJar"
+                        && arguments.is_empty() && keywords.is_empty()
+                        && self.unmodified_cookiejar((scope, before)) => {}
                     Value::Provider(name) if self.phase03 && is_flask_login_constructor(&name)
                         && self.flask_constructor_changed(ObjectKind::FlaskLoginManager, (scope, before)) =>
                     {
@@ -6483,11 +11682,73 @@ impl<'a> Graph<'a> {
                             );
                         }
                     }
+                    Value::Provider(name)
+                        if name == typing_generics::TYPE_VAR
+                            && self.bounded_type_variable(CallArguments {
+                                scope, before, at: expr.at, positional: arguments, keywords,
+                            }) => {
+                        if let [(_, bound)] = keywords.as_slice() {
+                            self.quoted_annotation_reads(scope, bound, before, false, 0);
+                        }
+                    }
                     Value::Provider(name) if is_known_call(&name, self.phase03) => {
+                        if self.phase03 {
+                            for (index, arg) in arguments.iter().chain(keywords.iter().map(|(_, expr)| expr)).enumerate() {
+                                let value = self.probe_identity(scope, arg, before);
+                                match value {
+                                    Value::Callable(invocation)
+                                        if name == "builtins.print" && index < arguments.len()
+                                            && matches!(arg.kind, ExpressionKind::Call { .. }) =>
+                                    {
+                                        self.record_printed_returned_class(scope, invocation);
+                                    }
+                                    Value::Instance(_)
+                                        if name == "builtins.print"
+                                            && index < arguments.len()
+                                            && keywords.is_empty()
+                                            && self.module_member_write("builtins", "print", (scope, before)).is_none() =>
+                                    {
+                                        self.record_printed_fresh_field(scope, arg, before, expr.at);
+                                    }
+                                    Value::ComprehensionResult
+                                        if name == "builtins.print"
+                                            && index < arguments.len()
+                                            && keywords.is_empty()
+                                            && self.has_format_hooks
+                                            && self.module_member_write("builtins", "print", (scope, before)).is_none() =>
+                                    {
+                                        self.report_unmodeled_deferred_value(
+                                            scope,
+                                            arg.at,
+                                            &Value::ComprehensionResult,
+                                        );
+                                    }
+                                    Value::CallbackGenerator(calls)
+                                        if matches!(name.as_str(), "builtins.list" | "builtins.tuple")
+                                            && arguments.len() == 1 && keywords.is_empty() =>
+                                    {
+                                        for invocation in calls {
+                                            self.invoke(scope, invocation, "direct_call", "possible", expr.at);
+                                        }
+                                    }
+                                    value if value.contains_callback_generator() => {
+                                        self.report_unmodeled_deferred_value(scope, arg.at, &Value::DeferredComprehension);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                         if self.phase03 && matches!(name.as_str(), "builtins.setattr" | "builtins.delattr")
                             && let Some(receiver) = arguments.first()
                         {
                             self.record_unmodeled_class_write(scope, receiver, before);
+                            if !self.modeled_framework_write(scope, before)
+                                && matches!(self.probe_identity(scope, receiver, before),
+                                    Value::Module(file) if self.is_wildcard_module(file))
+                            {
+                                self.scope_issue(scope, expr.at, "unresolved_attribute_write",
+                                    "a write to the selected wildcard namespace could not be resolved");
+                            }
                             if self.bounded_declaration_provider_write(scope, receiver, before) {
                                 self.scope_issue(
                                     scope,
@@ -6532,6 +11793,16 @@ impl<'a> Graph<'a> {
                         }
                     }
                     _ => {
+                        if let ExpressionKind::Member(receiver, name) = &function.kind
+                            && name == "append"
+                            && let [argument] = arguments.as_slice()
+                            && keywords.is_empty()
+                            && self.retain_registry_callback(
+                                scope, receiver, argument, before, expr.at, closures::RegistryKind::List,
+                            )
+                        {
+                            return;
+                        }
                         if self.phase03
                             && !self.probing_identity
                             && self.branch_depth == 0
@@ -6556,7 +11827,12 @@ impl<'a> Graph<'a> {
                             && arguments.is_empty()
                             && keywords.is_empty()
                             && let ExpressionKind::Member(base, name) = &function.kind
-                            && name == "lower"
+                            && (name == "lower"
+                                || name == "upper"
+                                    && self.scopes[scope].owner.is_some_and(|owner| {
+                                        matches!(self.symbols[owner].binding, Binding::Definition(method, _)
+                                            if source_provider_calls::literal_text_method_parameter(method).is_some())
+                                    }))
                             && let Some(parameter) = self.parameter_binding(scope, base, before)
                         {
                             self.django_converter.string_calls.push(ParameterCall {
@@ -6574,7 +11850,31 @@ impl<'a> Graph<'a> {
                             return;
                         }
                         if self.phase03
+                            && self.defer_static_parameter_call(
+                                function,
+                                expr,
+                                CallArguments {
+                                    scope,
+                                    before,
+                                    at: expr.at,
+                                    positional: arguments,
+                                    keywords,
+                                },
+                            )
+                        {
+                            self.scope_issue(
+                                scope,
+                                expr.at,
+                                "unresolved_call",
+                                "call target is outside the bounded model",
+                            );
+                            return;
+                        }
+                        if self.phase03
                             && (self.defer_fresh_field_call(scope, expr)
+                                || self.defer_factory_method_call(function, CallArguments {
+                                    scope, before, at: expr.at, positional: arguments, keywords,
+                                })
                                 || self.defer_source_provider_call(scope, expr))
                         {
                             return;
@@ -6584,20 +11884,32 @@ impl<'a> Graph<'a> {
                         {
                             return;
                         }
-                        if self.phase03 && self.defer_static_parameter_call(function, expr, CallArguments {
-                            scope,
-                            before,
-                            at: expr.at,
-                            positional: arguments,
-                            keywords,
-                        }) {
-                            self.scope_issue(scope, expr.at, "unresolved_call", "call target is outside the bounded model");
-                            return;
-                        }
                         if self.phase03 && self.defer_django_widget_data_get(scope, expr) {
                             return;
                         }
+                        if self.phase03 && self.defer_dictionary_parameter_read(function,
+                            CallArguments { scope, before, at: expr.at,
+                                positional: arguments, keywords }) {
+                            return;
+                        }
                         let parameter = self.parameter_binding(scope, function, before);
+                        if self.bounded_external_imported_constructor(
+                            scope,
+                            function,
+                            before,
+                            arguments,
+                            keywords,
+                        ) {
+                            return;
+                        }
+                        if self.phase03 && arguments.is_empty() && keywords.is_empty()
+                            && let ExpressionKind::Member(receiver, method) = &function.kind
+                            && method == "shortDescription"
+                            && let Some(parameter) = self.parameter_binding(scope, receiver, before)
+                        {
+                            self.deferred_metadata_reads.push(ParameterCall { scope, parameter, at: expr.at });
+                            return;
+                        }
                         if let Some(parameter) = parameter {
                             self.parameter_calls.push(ParameterCall {
                                 scope,
@@ -6607,6 +11919,13 @@ impl<'a> Graph<'a> {
                         } else {
                             if self.phase03 {
                                 self.record_opaque_source_provider_arguments(CallArguments {
+                                    scope,
+                                    before,
+                                    at: expr.at,
+                                    positional: arguments,
+                                    keywords,
+                                });
+                                self.record_opaque_call_arguments(CallArguments {
                                     scope,
                                     before,
                                     at: expr.at,
@@ -6631,10 +11950,26 @@ impl<'a> Graph<'a> {
                     self.activate_callback(scope, target, "awaited_coroutine", expr.at);
                 }
             }
-            ExpressionKind::Member(base, name) => {
-                self.walk(scope, base, before);
-                let base = self.identity(scope, base, before, 1);
-                let value = if let Value::Module(file) = base
+            ExpressionKind::Member(receiver, name) => {
+                let conditional_frame = name == "f_locals"
+                    && self
+                        .conditional_frame_imports(scope, receiver, before)
+                        .is_some();
+                if name == "f_locals" {
+                    self.current_frame_local_namespace(scope, receiver, before);
+                }
+                if !conditional_frame {
+                    // The frame's local mapping exposes values in this exact
+                    // function scope. A conditional stdlib/fallback alias was
+                    // accounted for above without evaluating its ambiguous call.
+                    self.walk(scope, receiver, before);
+                }
+                let base = self.identity(scope, receiver, before, 1);
+                let value = if let Some(value) =
+                    self.execute_native_type_member(&base, name, (scope, before))
+                {
+                    value
+                } else if let Value::Module(file) = base
                     && self
                         .module_member_write(&self.files[file].module, name, (scope, before))
                         .is_none()
@@ -6644,14 +11979,18 @@ impl<'a> Graph<'a> {
                         END,
                         (scope, before),
                         ModuleMemberAccess::Attribute,
-                    ) {
+                    )
+                {
                     self.read.insert(hook);
                     self.execute_lazy_branch(scope, &branch)
                 } else {
-                    self.member(base, name, (scope, before), 1)
+                    self.member_with_receiver(base, name, (scope, before), 1, Some(receiver))
                 };
                 if let Value::CeleryBackend(object) = value {
                     self.record_celery_backend_read(object, scope, expr.at);
+                }
+                if let Value::AssignedProperty(attribute, Some(class)) = value {
+                    self.read_assigned_property(attribute, class, scope, expr.at);
                 }
                 self.read_pydantic_computed_field(scope, &value, expr.at);
                 self.record_class_reference(scope, &value);
@@ -6681,7 +12020,7 @@ impl<'a> Graph<'a> {
                     }
                 }
             }
-            ExpressionKind::OrderingComparison { left, right } => {
+            ExpressionKind::OrderingComparison { left, right, .. } => {
                 self.walk(scope, left, before);
                 self.walk(scope, right, before);
                 let left = self.identity(scope, left, before, 0);
@@ -6695,13 +12034,131 @@ impl<'a> Graph<'a> {
                     );
                 }
             }
+            ExpressionKind::ComparisonChain { first, rest } => {
+                self.walk(scope, first, before);
+                let mut left_expression = first.as_ref();
+                let mut left = self.probe_identity(scope, first, before);
+                let mut conditional = false;
+                for (operator, right_expression) in rest {
+                    self.branch_depth += usize::from(conditional);
+                    self.walk(scope, right_expression, before);
+                    let right = self.probe_identity(scope, right_expression, before);
+                    self.branch_depth -= usize::from(conditional);
+                    let dispatch = match operator {
+                        Comparison::Is | Comparison::IsNot => false,
+                        Comparison::Equal => self.comparison_may_call_method(&left, &right, true),
+                        Comparison::NotEqual => {
+                            self.comparison_may_call_method(&left, &right, false)
+                        }
+                        _ => self.ordering_may_call_method(&left, &right),
+                    };
+                    if dispatch {
+                        self.scope_issue(
+                            scope,
+                            right_expression.at,
+                            "unresolved_comparison",
+                            "chained comparison may invoke an unmodeled comparison method",
+                        );
+                    }
+                    match literal_comparison(operator, left_expression, right_expression) {
+                        Some(false) => break,
+                        Some(true) => {}
+                        None => conditional = true,
+                    }
+                    left_expression = right_expression;
+                    left = right;
+                }
+            }
             ExpressionKind::Sequence { items: values, .. }
             | ExpressionKind::Dictionary(values)
             | ExpressionKind::Addition(values)
             | ExpressionKind::Divide(values)
+            | ExpressionKind::RegistryProduct(values)
+            | ExpressionKind::BitwiseUnion(values)
+            | ExpressionKind::PercentFormat(values)
             | ExpressionKind::Operands(values) => {
                 for item in values {
                     self.walk(scope, item, before);
+                }
+            }
+            ExpressionKind::AugmentedAssignment { left, right, .. } => {
+                self.walk(scope, left, before);
+                self.walk(scope, right, before);
+                self.scope_issue(
+                    scope,
+                    expr.at,
+                    "unresolved_augmented_assignment",
+                    "augmented assignment requires bounded operands and operation effects",
+                );
+            }
+            ExpressionKind::ExpandedSequence(items) => {
+                for item in items {
+                    self.walk(scope, &item.value, before);
+                }
+                if let Err((at, message)) =
+                    self.expanded_sequence(scope, before, items, |graph, value| {
+                        graph.probe_identity(scope, value, before)
+                    })
+                {
+                    self.scope_issue(scope, at, "unresolved_sequence_unpack", message);
+                }
+            }
+            ExpressionKind::ExpandedDictionary(items) => {
+                let expanded = self.expanded_dictionary(items, |graph, value| {
+                    graph.walk(scope, value, before);
+                    graph.probe_identity(scope, value, before)
+                });
+                if let Err((at, reason)) = expanded {
+                    self.scope_issue(scope, at, "unresolved_dictionary_unpack", reason);
+                }
+            }
+            ExpressionKind::OpaquePublicExportUpdate(values) => {
+                for value in values {
+                    self.walk(scope, value, before);
+                }
+                self.scope_issue(
+                    scope,
+                    expr.at,
+                    "unresolved_export_update",
+                    "in-place public export update requires a bounded list",
+                );
+            }
+            ExpressionKind::SuffixSlice(values) | ExpressionKind::PrefixSlice(values) => {
+                for value in values {
+                    self.walk(scope, value, before);
+                }
+                if let [receiver, bound] = values.as_slice()
+                    && self
+                        .slice_read(
+                            scope,
+                            receiver,
+                            single_slice_bound(&expr.kind, bound),
+                            before,
+                            |graph, value| graph.probe_identity(scope, value, before),
+                        )
+                        .is_some()
+                {
+                    return;
+                }
+                self.scope_issue(
+                    scope,
+                    expr.at,
+                    "unresolved_subscript",
+                    "slice requires a bounded source receiver",
+                );
+            }
+            ExpressionKind::SliceRead { receiver, bounds } => {
+                self.walk(scope, receiver, before);
+                for bound in bounds.expressions() {
+                    self.walk(scope, bound, before);
+                }
+                if self
+                    .slice_read(scope, receiver, bounds.parts(), before, |graph, value| {
+                        graph.probe_identity(scope, value, before)
+                    })
+                    .is_none()
+                {
+                    self.scope_issue(scope, expr.at, "unresolved_subscript", "slice requires a bounded builtin sequence and exact integer bounds with a nonzero step");
                 }
             }
             ExpressionKind::FormattedString(values) => {
@@ -6709,7 +12166,7 @@ impl<'a> Graph<'a> {
                     self.walk(scope, value, before);
                     if self.phase03 {
                         let formatted = self.identity(scope, value, before, 0);
-                        self.record_formatting(scope, formatted, value.at, true);
+                        self.record_formatting(scope, formatted, value.at, Formatting::Default);
                     }
                 }
                 if !self.phase03 {
@@ -6721,6 +12178,35 @@ impl<'a> Graph<'a> {
                     );
                 }
             }
+            ExpressionKind::StringConversion { value, conversion } => {
+                self.walk(scope, value, before);
+                let formatted = self.identity(scope, value, before, 0);
+                self.record_formatting(
+                    scope,
+                    formatted,
+                    expr.at,
+                    Formatting::Conversion(*conversion),
+                );
+            }
+            ExpressionKind::StaticStringFormat {
+                value,
+                specification,
+            } => {
+                self.walk(scope, value, before);
+                let operand = self.identity(scope, value, before, 0);
+                if !bounded_builtin_format(value, &operand, specification) {
+                    self.scope_issue(scope, expr.at, "unresolved_formatting", "literal format requires a compatible builtin value and bounded format specification");
+                }
+            }
+            ExpressionKind::IntegerHexFormat { value, .. } => {
+                self.walk(scope, value, before);
+                self.scope_issue(
+                    scope,
+                    expr.at,
+                    "unresolved_formatting",
+                    "hexadecimal format requires an exact integer",
+                );
+            }
             ExpressionKind::Comprehension {
                 form,
                 iterators,
@@ -6729,17 +12215,61 @@ impl<'a> Graph<'a> {
                 self.walk_comprehension(scope, before, expr.at, *form, iterators, elements);
             }
             ExpressionKind::Subscript { value, index } => {
+                if self.phase03 && self.record_literal_global_read(scope, expr, before) {
+                    return;
+                }
                 self.walk(scope, value, before);
                 self.walk(scope, index, before);
+                if matches!(
+                    self.identity(scope, value, before, 0),
+                    Value::LocalNamespace(..) | Value::NamespaceCopy(_)
+                ) {
+                    return;
+                }
+                if self.proved_dictionary_read(scope, expr).is_some()
+                    || self.phase03 && self.local_dictionary_result(scope, expr).is_some()
+                {
+                    return;
+                }
                 let mapping = self.identity(scope, value, before, 0);
-                if self.is_current_command_module(scope, &mapping, index, before) {
+                if self.is_current_command_module(scope, &mapping, index, before)
+                    || self.bounded_forward_union(&mapping, index, scope, before)
+                {
                     return;
                 }
                 let key = self.identity(scope, index, before, 0);
+                if matches!((&mapping, &index.kind), (Value::NativeTypeParameters(owner), ExpressionKind::Scalar(Some(index))) if self.native_type_parameter_at(*owner, *index).is_some())
+                    || self
+                        .annotation_scope
+                        .is_some_and(|(header, _)| header == scope)
+                        && self
+                            .native_generic_base(scope, value, index, before)
+                            .is_some()
+                {
+                    return;
+                }
+                if self.read_only_registries
+                    && let (Value::Mapping(items), Value::Text(key)) = (&mapping, &key)
+                    && items
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .all(|[name, _]| matches!(name, Value::Text(name) if name != key))
+                {
+                    self.scope_issue(
+                        scope,
+                        expr.at,
+                        "unresolved_subscript",
+                        "a registry subscript requires an existing dictionary key",
+                    );
+                    return;
+                }
                 if !(self.phase03 && is_typing_annotated(&mapping))
+                    && !self.bounded_generic_alias(&mapping, &key, (scope, before))
                     && (!Self::has_literal_mapping_keys(&mapping)
                         || !(key.is_builtin_scalar()
                             || self.is_module_getattr_parameter(scope, index, before)))
+                    && !(self.phase03 && self.defer_literal_mapping_read(scope, expr))
                 {
                     self.scope_issue(
                         scope,
@@ -6754,15 +12284,70 @@ impl<'a> Graph<'a> {
                 body,
                 otherwise,
             } => match self.walk_if_test(scope, test, before) {
-                Some(true) => self.walk(scope, body, before),
-                Some(false) => self.walk(scope, otherwise, before),
+                Some(true) => {
+                    if let Some(bindings) = self.nonnull_guard_binding(scope, test, before, true) {
+                        self.nonnull_bindings.push(bindings);
+                        self.walk(scope, body, before);
+                        self.nonnull_bindings.pop();
+                    } else {
+                        self.walk(scope, body, before);
+                    }
+                }
+                Some(false) => {
+                    if let Some(bindings) = self.nonnull_guard_binding(scope, test, before, false) {
+                        self.nonnull_bindings.push(bindings);
+                        self.walk(scope, otherwise, before);
+                        self.nonnull_bindings.pop();
+                    } else {
+                        self.walk(scope, otherwise, before);
+                    }
+                }
                 None => {
                     self.branch_depth += 1;
-                    self.walk(scope, body, before);
-                    self.walk(scope, otherwise, before);
+                    if let Some(bindings) = self.nonnull_guard_binding(scope, test, before, true) {
+                        self.nonnull_bindings.push(bindings);
+                        self.walk(scope, body, before);
+                        self.nonnull_bindings.pop();
+                    } else {
+                        self.walk(scope, body, before);
+                    }
+                    if let Some(bindings) = self.nonnull_guard_binding(scope, test, before, false) {
+                        self.nonnull_bindings.push(bindings);
+                        self.walk(scope, otherwise, before);
+                        self.nonnull_bindings.pop();
+                    } else {
+                        self.walk(scope, otherwise, before);
+                    }
                     self.branch_depth -= 1;
                 }
             },
+            ExpressionKind::ExceptionMatcher(matcher) => {
+                self.walk(scope, matcher, before);
+                if !self.builtin_exception_matcher(scope, matcher, before) {
+                    self.scope_issue(
+                        scope,
+                        expr.at,
+                        "unresolved_exception_matcher",
+                        "exception handler type is outside the bounded builtin model",
+                    );
+                }
+            }
+            ExpressionKind::SetLiteral(items) => {
+                for item in items {
+                    self.walk(scope, item, before);
+                    if !self
+                        .identity(scope, item, before, 0)
+                        .has_builtin_set_hash(item)
+                    {
+                        self.scope_issue(
+                            scope,
+                            item.at,
+                            "unresolved_set_element",
+                            "set element hashing is outside the bounded builtin model",
+                        );
+                    }
+                }
+            }
             ExpressionKind::Membership {
                 element, container, ..
             } => {
@@ -6770,6 +12355,17 @@ impl<'a> Graph<'a> {
                 self.walk(scope, container, before);
                 let mapping = self.identity(scope, container, before, 0);
                 let key = self.identity(scope, element, before, 0);
+                if matches!(container.kind, ExpressionKind::LiteralTextSet(_))
+                    && key.is_builtin_scalar()
+                {
+                    return;
+                }
+                if matches!(container.kind, ExpressionKind::SetLiteral(_))
+                    && matches!(mapping, Value::BuiltinIterable)
+                    && key.has_builtin_set_hash(element)
+                {
+                    return;
+                }
                 if !Self::has_literal_mapping_keys(&mapping)
                     || !(key.is_builtin_scalar()
                         || self.is_module_getattr_parameter(scope, element, before))
@@ -6797,15 +12393,24 @@ impl<'a> Graph<'a> {
             }
             ExpressionKind::Name(_) | ExpressionKind::IterationVariable(_) => {
                 let value = self.identity(scope, expr, before, 0);
-                self.report_unmodeled_deferred_value(scope, expr.at, &value);
+                if !matches!(value, Value::CallbackGenerator(_)) {
+                    self.report_unmodeled_deferred_value(scope, expr.at, &value);
+                }
                 self.record_class_reference(scope, &value);
             }
+            ExpressionKind::NamedAssignment { value, .. } => self.walk(scope, value, before),
+            ExpressionKind::IdentityDefaultLambda(default) => self.walk(scope, default, default.at),
             ExpressionKind::ConstantLambda
             | ExpressionKind::NullaryConstantLambda
             | ExpressionKind::IdentityLambda
+            | ExpressionKind::SecondArgumentIdentityLambda
+            | ExpressionKind::VariadicIdentityFactoryLambda
             | ExpressionKind::IdentityDecoratorLambda
             | ExpressionKind::DeferredLambda(_)
             | ExpressionKind::DeferredBoolLambda
+            | ExpressionKind::RegistryDeferredLambda
+            | ExpressionKind::LiteralTextSet(_)
+            | ExpressionKind::DeferredCallbackLambda
                 if !self.phase03 =>
             {
                 self.scope_issue(
@@ -6825,6 +12430,90 @@ impl<'a> Graph<'a> {
         }
     }
 
+    fn walk_literal_json_file_write(
+        &mut self,
+        scope: ScopeId,
+        items: &[(Expression, Option<Name>)],
+        body: &[Statement],
+        before: Location,
+    ) -> bool {
+        let [(stream, Some(output))] = items else {
+            return false;
+        };
+        let [
+            Statement {
+                kind: StatementKind::Evaluate(write),
+                at,
+            },
+        ] = body
+        else {
+            return false;
+        };
+        let ExpressionKind::Call {
+            function: open,
+            arguments: open_arguments,
+            keywords: open_keywords,
+        } = &stream.kind
+        else {
+            return false;
+        };
+        let ExpressionKind::Call {
+            function: dump,
+            arguments,
+            keywords,
+        } = &write.kind
+        else {
+            return false;
+        };
+        let [payload, target] = arguments.as_slice() else {
+            return false;
+        };
+        if !keywords.is_empty()
+            || !open_keywords.is_empty()
+            || !matches!(open_arguments.as_slice(), [path, mode]
+                if matches!(path.kind, ExpressionKind::Text(_))
+                    && matches!(&mode.kind, ExpressionKind::Text(mode) if mode == "w"))
+            || !matches!(&target.kind, ExpressionKind::Name(name) if name == &output.text)
+            || !literal_json_value(payload, 0)
+            || !self.unmodified_json_encoder((scope, *at))
+            || !matches!(self.probe_identity(scope, open, before),
+                Value::Provider(name) if name == "builtins.open")
+            || self
+                .module_member_write("builtins", "open", (scope, before))
+                .is_some()
+            || !matches!(self.probe_identity(scope, dump, *at),
+                Value::Provider(name) if name == "json.dump")
+        {
+            return false;
+        }
+        // The only consumer receives the original builtin text stream and
+        // a literal value. Record the reads without invoking file I/O.
+        self.walk(scope, stream, before);
+        self.walk(scope, dump, *at);
+        self.walk(scope, payload, *at);
+        self.walk(scope, target, *at);
+        true
+    }
+
+    fn unmodified_json_encoder(&self, access: (ScopeId, Location)) -> bool {
+        [
+            ("json", "JSONEncoder"),
+            ("json", "_default_encoder"),
+            ("json.encoder", "JSONEncoder"),
+        ]
+        .into_iter()
+        .all(|(module, name)| self.module_member_write(module, name, access).is_none())
+            && mutations::JSON_ENCODER_PROVIDERS.iter().all(|module| {
+                mutations::JSON_ENCODER_MEMBERS
+                    .iter()
+                    .all(|name| self.module_member_write(module, name, access).is_none())
+            })
+            && mutations::JSON_ENCODER_GLOBALS.iter().all(|name| {
+                self.module_member_write("json.encoder", name, access)
+                    .is_none()
+            })
+    }
+
     fn call_invocation(
         &mut self,
         invocation: Invocation,
@@ -6839,6 +12528,24 @@ impl<'a> Graph<'a> {
             keywords,
         } = call;
         let id = invocation.target;
+        if self.phase03
+            && self.scopes[self.symbols[id].scope]
+                .owner
+                .is_some_and(|owner| self.is_class(owner))
+        {
+            self.unmodeled_static_parameter_method_calls.insert(id);
+        }
+        if self.is_bound_metaclass_subclass_lookup(invocation)
+            && (!positional.is_empty() || !keywords.is_empty())
+        {
+            self.scope_issue(
+                scope,
+                at,
+                "unresolved_call",
+                "the bounded metaclass subclass lookup accepts no explicit arguments",
+            );
+            return;
+        }
         if self.skip_changed_command_body(scope, id, at, "direct_call") {
             return;
         }
@@ -6857,12 +12564,20 @@ impl<'a> Graph<'a> {
         }
         self.record_django_global_call(invocation, call, certainty);
         self.record_direct_arguments(invocation, call, certainty);
+        self.record_literal_stdlib_wrapper_call(invocation, call, certainty);
         if !matches!(self.symbols[id].binding, Binding::Definition(def, _) if def.kind == DefinitionKind::Coroutine)
         {
-            let invocation =
+            let mut invocation =
                 self.with_explicit_receiver(invocation, positional, keywords, |graph, value| {
                     graph.identity(scope, value, before, 0)
                 });
+            if self.phase03
+                && let Some(class) = self.proven_fresh_explicit_receiver(invocation, call)
+            {
+                invocation.receiver = Receiver::ExplicitFresh(class);
+                self.fresh_explicit_receiver_methods
+                    .insert(invocation.target);
+            }
             self.record_django_autoreload_method_arguments(invocation, call, certainty);
             if !invocation.verified
                 && let Some(class) = invocation.receiver.supplied()
@@ -6872,7 +12587,14 @@ impl<'a> Graph<'a> {
                     self.edge(scope, parameter, "django_command_parameter", "possible");
                 }
             }
-            self.invoke(scope, invocation, "direct_call", certainty, at);
+            let kind = if self.phase03 && self.literal_mapping_method_call(invocation, call) {
+                literal_mapping::CALL
+            } else if invocation.reflected {
+                closed_type_registry::REFLECTED_CALL
+            } else {
+                "direct_call"
+            };
+            self.invoke(scope, invocation, kind, certainty, at);
         }
         if self.is_class(id) {
             let (kind, certainty) = if invocation.verified {
@@ -6880,8 +12602,18 @@ impl<'a> Graph<'a> {
             } else {
                 ("constructor", certainty)
             };
-            if self.phase03
-                && (!positional.is_empty() || !keywords.is_empty())
+            let explicit_phase03 = self.phase03 && (!positional.is_empty() || !keywords.is_empty());
+            if explicit_phase03
+                && self.framework_class_role(id, &mut BTreeSet::new(), 0)
+                    == Some(FrameworkClassRole::StdlibCtypesStructure)
+            {
+                self.scope_issue(
+                    scope,
+                    at,
+                    "unresolved_constructor",
+                    "ctypes field initialization with explicit arguments requires conversion analysis",
+                );
+            } else if explicit_phase03
                 && self.dependency_ancestor(id, 0).is_some()
                 && self.class_member(id, "__init__", 0).is_none()
             {
@@ -6891,7 +12623,20 @@ impl<'a> Graph<'a> {
                     "unresolved_constructor",
                     "dependency superclass allocation requires a zero-argument constructor",
                 );
+            } else if explicit_phase03
+                && let Some(member) = self.string_enum_value_constructor(id, call)
+            {
+                self.read.insert(member);
             } else if !self.phase03 || !self.framework_default_constructor(id, call, certainty) {
+                if self.phase03
+                    && let Some(Value::Callable(initializer)) = self.class_member(id, "__init__", 0)
+                {
+                    self.record_direct_arguments(
+                        initializer.bind_receiver(Receiver::Bound(id)),
+                        call,
+                        certainty,
+                    );
+                }
                 self.constructor(scope, id, kind, certainty, at);
             }
             if self.phase03 {
@@ -6935,7 +12680,53 @@ impl<'a> Graph<'a> {
             positional: args,
             keywords,
         } = call;
-        if let Some(values) = self.call_argument_values(caller, callee, before, args, keywords) {
+        let method = self.phase03
+            && (self.is_bound_source_provider_wrapper(callee)
+                || matches!(invocation.receiver, Receiver::Bound(_))
+                    && (self.receiver_parameter(callee).is_some()
+                        || self.protocol_method_arguments(callee, call)));
+        let offset = usize::from(method && matches!(invocation.receiver, Receiver::Bound(_)));
+        let mut values = if method {
+            let Binding::Definition(definition, _) = self.symbols[callee].binding else {
+                unreachable!("the wrapper is a source method");
+            };
+            Some(self.source_call_values(
+                caller,
+                &definition.parameters[offset..],
+                before,
+                args,
+                keywords,
+            ))
+        } else {
+            self.call_argument_values(caller, callee, before, args, keywords)
+        };
+        if self.phase03
+            && !invocation.verified
+            && let Some(values) = values.as_mut()
+            && let Binding::Definition(definition, _) = self.symbols[callee].binding
+        {
+            for (parameter, argument) in definition.parameters.iter().zip(args) {
+                let ExpressionKind::Call {
+                    function,
+                    arguments,
+                    keywords,
+                } = &argument.kind
+                else {
+                    continue;
+                };
+                let Value::Callable(loader) =
+                    self.call_target_identity(caller, function, before, 0)
+                else {
+                    continue;
+                };
+                if let Some(value) =
+                    self.loaded_file_module(loader, caller, before, arguments, keywords)
+                {
+                    values.insert(parameter.text.clone(), value);
+                }
+            }
+        }
+        if let Some(values) = values {
             let conditional = invocation.verified
                 || certainty != "certain"
                 || self.branch_depth != 0
@@ -6943,10 +12734,13 @@ impl<'a> Graph<'a> {
                     .owner
                     .is_some_and(|owner| self.conditional.contains_key(&owner));
             let mut forwarded = BTreeMap::new();
+            let mut fresh_text_dictionaries = BTreeSet::new();
+            let mut list_arguments = BTreeSet::new();
+            let mut unittest_methods = BTreeMap::new();
             let Binding::Definition(definition, _) = self.symbols[callee].binding else {
                 unreachable!("only definitions with bounded signatures have argument values");
             };
-            let parameters = &definition.parameters;
+            let parameters = &definition.parameters[offset..];
             let required = parameters.len() - definition.defaults.len();
             let arguments_bound = args.len() <= parameters.len()
                 && values.len() == args.len() + keywords.len()
@@ -6956,9 +12750,31 @@ impl<'a> Graph<'a> {
                 && keywords
                     .iter()
                     .all(|(name, _)| parameters.iter().any(|parameter| parameter.text == *name));
+            #[cfg(test)]
+            if self.phase03 {
+                let values = values
+                    .iter()
+                    .map(|(name, value)| {
+                        let description = match value {
+                            Value::Text(value) => format!("text:{value}"),
+                            Value::ProjectPath(path) => format!("path:{}", path.display()),
+                            Value::Module(file) => format!("module:{}", self.files[*file].path),
+                            Value::Provider(provider) => format!("provider:{provider}"),
+                            Value::None => "none".into(),
+                            Value::Unknown => "unknown".into(),
+                            _ => "other".into(),
+                        };
+                        (name.clone(), description)
+                    })
+                    .collect();
+                self.direct_argument_audit
+                    .push((self.full_name(callee), arguments_bound, values));
+            }
             if self.phase03 && arguments_bound {
-                for (parameter, argument) in definition
-                    .parameters
+                if !invocation.verified && !invocation.implicit_descriptor_receiver {
+                    self.record_fresh_class_field_read(callee, definition, call);
+                }
+                for (parameter, argument) in parameters
                     .iter()
                     .zip(args)
                     .map(|(parameter, argument)| (&parameter.text, argument))
@@ -6971,11 +12787,60 @@ impl<'a> Graph<'a> {
                     if let Some(source) = self.parameter_binding(caller, argument, before) {
                         forwarded.insert(parameter.clone(), source);
                     }
+                    if self.exact_list_expression(caller, argument, before, 0) {
+                        list_arguments.insert(parameter.clone());
+                    }
+                    if matches!(&argument.kind, ExpressionKind::Dictionary(items)
+                    if items.as_chunks::<2>().1.is_empty()
+                        && items.as_chunks::<2>().0.iter().all(|[key, value]| {
+                            matches!(key.kind, ExpressionKind::Text(_))
+                                && matches!(value.kind, ExpressionKind::None | ExpressionKind::Bool(_)
+                                    | ExpressionKind::Scalar(_) | ExpressionKind::Text(_))
+                        }))
+                    {
+                        fresh_text_dictionaries.insert(parameter.clone());
+                    }
+                    if let Some(Value::Instance(class)) = values.get(parameter)
+                        && self.framework_class_role(*class, &mut BTreeSet::new(), 0)
+                            == Some(FrameworkClassRole::Unittest)
+                        && let Some(method) = self.unittest_method_name(caller, argument, before, 0)
+                    {
+                        unittest_methods.insert(parameter.clone(), method);
+                    }
                 }
             }
             let fresh_provider = (self.phase03 && arguments_bound && !invocation.verified)
-                .then(|| self.fresh_provider_argument(definition, call, &values))
+                .then(|| self.fresh_provider_argument(definition, call, &values, offset))
                 .flatten();
+            let fresh_scalar_receiver = if self.phase03
+                && arguments_bound
+                && !invocation.verified
+                && !invocation.implicit_descriptor_receiver
+                && matches!(invocation.receiver, Receiver::Ordinary)
+                && caller == self.scopes[caller].file
+                && self.symbols[callee].scope == caller
+                && self.source_provider_definition_precedes(callee, (caller, before))
+                && field_dispatch::plain_method(definition, 1)
+                && matches!(
+                    body_without_docstring(definition),
+                    [Statement {
+                        kind: StatementKind::Return(Some(Expression {
+                            kind: ExpressionKind::Addition(_),
+                            ..
+                        })),
+                        ..
+                    }]
+                )
+                && let [argument] = call.positional
+                && call.keywords.is_empty()
+                && let ExpressionKind::Call { function, .. } = &argument.kind
+                && let ExpressionKind::Name(name) = &function.kind
+            {
+                self.plain_provider_constructor(caller, argument, before)
+                    .filter(|&class| self.local(caller, name, before) == Some(class))
+            } else {
+                None
+            };
             self.direct_arguments
                 .entry(callee)
                 .or_default()
@@ -6984,9 +12849,18 @@ impl<'a> Graph<'a> {
                     at,
                     implicit_receiver: invocation.implicit_descriptor_receiver
                         || matches!(invocation.receiver, Receiver::Bound(_)),
+                    bound_class: if let Receiver::Bound(class) = invocation.receiver {
+                        Some(class)
+                    } else {
+                        None
+                    },
                     values,
                     forwarded,
+                    fresh_text_dictionaries,
+                    list_arguments,
+                    unittest_methods,
                     fresh_provider,
+                    fresh_scalar_receiver,
                     verified: invocation.verified,
                     conditional,
                     arguments_bound,
@@ -7040,20 +12914,24 @@ impl<'a> Graph<'a> {
         {
             return None;
         }
-        let mut values = BTreeMap::new();
-        for (parameter, argument) in definition.parameters.iter().zip(args) {
-            values.insert(
-                parameter.text.clone(),
-                self.identity(caller, argument, before, 0),
-            );
-        }
-        for (parameter, argument) in keywords {
-            values.insert(
-                parameter.clone(),
-                self.identity(caller, argument, before, 0),
-            );
-        }
-        Some(values)
+        Some(self.source_call_values(caller, &definition.parameters, before, args, keywords))
+    }
+
+    fn source_call_values(
+        &mut self,
+        caller: ScopeId,
+        parameters: &[Name],
+        before: Location,
+        args: &[Expression],
+        keywords: &[(String, Expression)],
+    ) -> BTreeMap<String, Value> {
+        parameters
+            .iter()
+            .zip(args)
+            .map(|(parameter, argument)| (&parameter.text, argument))
+            .chain(keywords.iter().map(|(name, argument)| (name, argument)))
+            .map(|(name, expression)| (name.clone(), self.identity(caller, expression, before, 0)))
+            .collect()
     }
 
     fn register_atexit(&mut self, call: CallArguments<'_>) {
@@ -7066,7 +12944,11 @@ impl<'a> Graph<'a> {
         } = call;
         if let Some((callback, forwarded)) = positional.split_first() {
             let callback = self.identity_with_dormant_declarations(scope, callback, before, 0);
-            if self.retain_atexit_callback(scope, callback, at) {
+            if self.record_shutdown_provider_call(&callback, call) {
+                return;
+            }
+            let forwards_arguments = !forwarded.is_empty() || !keywords.is_empty();
+            if self.retain_atexit_callback(scope, callback, at, forwards_arguments) {
                 for argument in forwarded
                     .iter()
                     .chain(keywords.iter().map(|(_, value)| value))
@@ -7081,15 +12963,23 @@ impl<'a> Graph<'a> {
             scope,
             at,
             "unresolved_callback",
-            "atexit.register requires a bounded synchronous callback as its first positional argument",
+            "atexit.register requires a bounded synchronous callback and supported arguments",
         );
     }
 
-    fn retain_atexit_callback(&mut self, scope: ScopeId, value: Value, at: Location) -> bool {
+    fn retain_atexit_callback(
+        &mut self,
+        scope: ScopeId,
+        value: Value,
+        at: Location,
+        forwards_arguments: bool,
+    ) -> bool {
         match value {
             Value::Callable(invocation)
                 if !invocation.verified
                     && !matches!(invocation.receiver, Receiver::Explicit(_))
+                    && !(forwards_arguments
+                        && self.is_bound_metaclass_subclass_lookup(invocation))
                     && matches!(self.symbols[invocation.target].binding,
                         Binding::Definition(definition, _) if definition.kind == DefinitionKind::Function) =>
             {
@@ -7099,7 +12989,7 @@ impl<'a> Graph<'a> {
             Value::Alternatives(values) => {
                 let mut resolved = true;
                 for value in values {
-                    resolved &= self.retain_atexit_callback(scope, value, at);
+                    resolved &= self.retain_atexit_callback(scope, value, at, forwards_arguments);
                 }
                 resolved
             }
@@ -7115,9 +13005,47 @@ impl<'a> Graph<'a> {
         arguments: &[Expression],
         keywords: &[(String, Expression)],
     ) {
+        if self.phase03 {
+            for argument in arguments
+                .iter()
+                .skip(1)
+                .chain(keywords.iter().map(|(_, value)| value))
+            {
+                if self
+                    .probe_identity(scope, argument, before)
+                    .contains_callback_generator()
+                {
+                    self.report_unmodeled_deferred_value(
+                        scope,
+                        argument.at,
+                        &Value::DeferredComprehension,
+                    );
+                }
+            }
+        }
         let target = arguments.first().map_or(Value::Unknown, |argument| {
             self.identity(scope, argument, before, 0)
         });
+        if self.phase03
+            && matches!(&target, Value::Provider(provider) if provider == "builtins.print")
+            && keywords.is_empty()
+            && arguments[1..].iter().all(|argument| {
+                self.probe_identity(scope, argument, before)
+                    .is_builtin_scalar()
+            })
+            && self
+                .module_member_write("builtins", "print", (scope, before))
+                .is_none()
+            && self.imported_module_write("sys", (scope, END)).is_none()
+            && self
+                .module_member_write("sys", "stdout", (scope, END))
+                .is_none()
+            && self
+                .module_member_write("sys.stdout", "write", (scope, END))
+                .is_none()
+        {
+            return;
+        }
         if let Value::Callable(invocation) = &target
             && let Binding::Definition(definition, _) = self.symbols[invocation.target].binding
         {
@@ -7139,9 +13067,14 @@ impl<'a> Graph<'a> {
                     caller: scope,
                     at,
                     implicit_receiver: false,
+                    bound_class: None,
                     values,
                     forwarded: BTreeMap::new(),
+                    fresh_text_dictionaries: BTreeSet::new(),
+                    list_arguments: BTreeSet::new(),
+                    unittest_methods: BTreeMap::new(),
                     fresh_provider: None,
+                    fresh_scalar_receiver: None,
                     verified: false,
                     conditional: true,
                     arguments_bound: false,
@@ -7309,10 +13242,15 @@ impl<'a> Graph<'a> {
         before: Location,
         annotation: &Expression,
     ) -> Value {
-        // The frontend lowers subscription and tuple annotations into nested
-        // operand groups. Resolve the generic's binding before using metadata.
-        if let ExpressionKind::Operands(parts) = &annotation.kind
-            && let [generic, arguments] = parts.as_slice()
+        let subscription = match &annotation.kind {
+            ExpressionKind::Subscript { value, index } => Some((value.as_ref(), index.as_ref())),
+            ExpressionKind::Operands(parts) => match parts.as_slice() {
+                [generic, arguments] => Some((generic, arguments)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((generic, arguments)) = subscription
             && is_typing_annotated(&self.probe_identity(scope, generic, before))
             && let ExpressionKind::Operands(arguments) = &arguments.kind
             && let Some((annotation, metadata)) = arguments.split_first()
@@ -7442,21 +13380,266 @@ impl<'a> Graph<'a> {
         invocation
     }
 
+    fn proven_fresh_explicit_receiver(
+        &mut self,
+        invocation: Invocation,
+        call: CallArguments<'_>,
+    ) -> Option<SymbolId> {
+        // Module bodies are visited before method bodies, so a proof discovered
+        // here can defer the body lookup to the receiver set of actual calls.
+        if call.scope != self.scopes[call.scope].file
+            || !self.terminal_proofs
+            || invocation.verified
+            || !call.keywords.is_empty()
+        {
+            return None;
+        }
+        let Receiver::Explicit(Some(receiver)) = invocation.receiver else {
+            return None;
+        };
+        let [argument] = call.positional else {
+            return None;
+        };
+        let symbol = &self.symbols[invocation.target];
+        let owner = self.scopes[symbol.scope].owner?;
+        let Binding::Definition(definition, _) = symbol.binding else {
+            return None;
+        };
+        let [
+            Statement {
+                kind:
+                    StatementKind::Return(Some(Expression {
+                        kind:
+                            ExpressionKind::Call {
+                                function,
+                                arguments,
+                                keywords,
+                            },
+                        ..
+                    })),
+                ..
+            },
+        ] = body_without_docstring(definition)
+        else {
+            return None;
+        };
+        let ExpressionKind::Member(base, name) = &function.kind else {
+            return None;
+        };
+        if owner == receiver
+            || self.subclassed.contains(&owner)
+            || self.symbols[owner].scope != call.scope
+            || self.symbols[receiver].scope != call.scope
+            || !field_dispatch::plain_method(definition, 1)
+            || !arguments.is_empty()
+            || !keywords.is_empty()
+            || name.starts_with("__")
+            || !matches!(&base.kind, ExpressionKind::Name(parameter)
+                if parameter == &definition.parameters[0].text)
+            || self.plain_provider_constructor(call.scope, argument, call.before) != Some(receiver)
+            || (!self
+                .fresh_explicit_receiver_methods
+                .contains(&invocation.target)
+                && self
+                    .method_receivers
+                    .get(&invocation.target)
+                    .is_some_and(|classes| classes.iter().any(|class| *class != owner)))
+        {
+            return None;
+        }
+        let access = (call.scope, call.before);
+        if ![owner, receiver].into_iter().all(|class| {
+            self.plain_default_provider(class, access, &BTreeSet::new())
+                && !self.source_class_lineage_may_change(class, access)
+                && self
+                    .class_member_at(class, "__del__", 0, Some(access))
+                    .is_none()
+        }) {
+            return None;
+        }
+        let Some(Value::Callable(method)) = self.class_member_at(receiver, name, 0, Some(access))
+        else {
+            return None;
+        };
+        (!method.verified
+            && self.scopes[self.symbols[method.target].scope].owner == Some(receiver)
+            && matches!(self.symbols[method.target].binding, Binding::Definition(method, _)
+                if field_dispatch::plain_method(method, 1))
+            && self.source_provider_returns_scalar(method.target, &BTreeSet::new(), 0))
+        .then_some(receiver)
+    }
+
     fn annotation(&mut self, scope: ScopeId, expr: &Expression, before: Location, evaluated: bool) {
+        if self.phase03 {
+            self.quoted_annotation_reads(scope, expr, before, false, 0);
+        }
+        self.walk_annotation(scope, expr, before, evaluated);
+    }
+
+    fn quoted_annotation_reads(
+        &mut self,
+        scope: ScopeId,
+        expr: &Expression,
+        before: Location,
+        quoted: bool,
+        depth: usize,
+    ) {
+        if depth >= MAX_BINDING_CHAIN {
+            return;
+        }
+        let next = depth + 1;
+        match &expr.kind {
+            ExpressionKind::Text(text) => {
+                if let Some(parsed) = skarmory_python::phase02::quoted_annotation(text, expr.at) {
+                    self.quoted_annotation_reads(scope, &parsed, before, true, next);
+                }
+            }
+            ExpressionKind::Name(name) if quoted => {
+                self.read_quoted_annotation_imports(scope, name, before, expr.at);
+                self.read_forward_type_declaration(scope, name);
+            }
+            ExpressionKind::Member(base, _) if quoted => {
+                self.quoted_annotation_reads(scope, base, before, true, next);
+            }
+            ExpressionKind::Subscript { value, index } => {
+                self.quoted_annotation_reads(scope, value, before, quoted, next);
+                let name = match self.probe_identity(scope, value, before) {
+                    Value::Provider(name) => name,
+                    Value::Callable(invocation)
+                        if self.bounded_generic_annotation(invocation, (scope, before), None) =>
+                    {
+                        self.quoted_annotation_reads(scope, index, before, quoted, next);
+                        return;
+                    }
+                    _ => return,
+                };
+                if matches!(
+                    name.as_str(),
+                    "typing.Annotated" | "typing_extensions.Annotated"
+                ) {
+                    if let ExpressionKind::Operands(arguments) = &index.kind
+                        && let Some(first) = arguments.first()
+                    {
+                        self.quoted_annotation_reads(scope, first, before, quoted, next);
+                    }
+                } else if matches!(
+                    name.as_str(),
+                    "typing.Callable"
+                        | "typing.Dict"
+                        | "typing.List"
+                        | "typing.Optional"
+                        | "typing.Sequence"
+                        | "typing.Set"
+                        | "typing.Tuple"
+                        | "typing.Union"
+                        | "builtins.dict"
+                        | "builtins.frozenset"
+                        | "builtins.list"
+                        | "builtins.set"
+                        | "builtins.tuple"
+                        | "collections.abc.Callable"
+                ) {
+                    self.quoted_annotation_reads(scope, index, before, quoted, next);
+                }
+            }
+            ExpressionKind::Operands(values) | ExpressionKind::Sequence { items: values, .. } => {
+                for value in values {
+                    self.quoted_annotation_reads(scope, value, before, quoted, next);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn read_quoted_annotation_imports(
+        &mut self,
+        scope: ScopeId,
+        name: &str,
+        before: Location,
+        at: Location,
+    ) {
+        let Some(binding) = self.lexical(scope, name, before) else {
+            return;
+        };
+        let owner = self.symbols[binding].scope;
+        let binding_before = if owner == scope || self.immediately_encloses_class_body(scope, owner)
+        {
+            before
+        } else {
+            END
+        };
+        if self.binding_depends_on_branch(binding, binding_before) {
+            if let Some(bindings) = self.finite_conditional_bindings(binding, binding_before) {
+                // Type-only imports can be absent at runtime. Retain every
+                // import on a path where the quoted name has a binding.
+                self.read.extend(
+                    bindings
+                        .selected
+                        .into_iter()
+                        .filter(|&id| matches!(self.symbols[id].binding, Binding::Import(_))),
+                );
+            } else {
+                self.scope_issue(
+                    scope,
+                    at,
+                    "ambiguous_binding",
+                    "a quoted annotation depends on an unresolved branch binding",
+                );
+            }
+        } else if matches!(self.symbols[binding].binding, Binding::Import(_)) {
+            // Read the binding without evaluating the quoted expression.
+            self.read.insert(binding);
+        }
+    }
+
+    fn walk_annotation(
+        &mut self,
+        scope: ScopeId,
+        expr: &Expression,
+        before: Location,
+        evaluated: bool,
+    ) {
         let evaluated = evaluated
             && !self.files[self.scopes[scope].file]
                 .facts
                 .postponed_annotations;
         match &expr.kind {
+            ExpressionKind::Name(name)
+                if !evaluated
+                    && self
+                        .annotation_scope
+                        .is_some_and(|(header, _)| header == scope) =>
+            {
+                self.read_quoted_annotation_imports(scope, name, before, expr.at);
+                let value = self.probe_identity(scope, expr, before);
+                if let Value::Callable(Invocation { target, .. }) = value {
+                    self.edge(scope, target, "type_reference", "possible");
+                }
+            }
+            ExpressionKind::Subscript { value, index } if self.phase03 => {
+                if evaluated
+                    && let Value::Callable(invocation) = self.probe_identity(scope, value, before)
+                {
+                    self.bounded_generic_annotation(invocation, (scope, before), Some(index));
+                }
+                self.walk_annotation(scope, value, before, evaluated);
+                self.walk_annotation(scope, index, before, evaluated);
+            }
             ExpressionKind::Addition(values)
             | ExpressionKind::Divide(values)
+            | ExpressionKind::RegistryProduct(values)
+            | ExpressionKind::BitwiseUnion(values)
+            | ExpressionKind::PercentFormat(values)
+            | ExpressionKind::SuffixSlice(values)
+            | ExpressionKind::PrefixSlice(values)
             | ExpressionKind::Operands(values)
             | ExpressionKind::Sequence { items: values, .. } => {
                 for reference in values {
-                    self.annotation(scope, reference, before, evaluated);
+                    self.walk_annotation(scope, reference, before, evaluated);
                 }
             }
             ExpressionKind::Call { .. }
+            | ExpressionKind::SingleArgumentExpansion { .. }
             | ExpressionKind::KeywordMappingCall { .. }
             | ExpressionKind::RepeatedKeywordCall { .. }
                 if evaluated =>
@@ -7514,7 +13697,96 @@ impl<'a> Graph<'a> {
         }
     }
 
+    fn check_literal_loop_lifetimes(&mut self) {
+        if self.literal_loop_lifetimes.is_empty() {
+            return;
+        }
+        // Function bodies can mutate a receiver or a callback. Consult the
+        // completed walk before trusting either lifetime proof.
+        let mut invalidated = self.field_callback_replacements();
+        invalidated.extend(self.escaped_field_callbacks());
+        invalidated.extend(&self.source_provider_opaque_arguments);
+        for lifetime in std::mem::take(&mut self.literal_loop_lifetimes) {
+            let access = (lifetime.scope, lifetime.at);
+            // The final receiver remains bound after the loop, and a method
+            // can retain earlier receivers. Account for writes after the call.
+            let release = (lifetime.scope, END);
+            if lifetime
+                .receivers
+                .iter()
+                .chain(&lifetime.previous_receiver)
+                .any(|value| !self.literal_loop_receiver_is_inert(value, release, &invalidated))
+            {
+                self.scope_issue(
+                    lifetime.scope,
+                    lifetime.at,
+                    "unresolved_finalizer",
+                    "the loop may release a receiver with an unmodeled finalizer",
+                );
+            }
+            if lifetime.receivers.iter().any(|value| {
+                matches!(value, Value::Instance(class)
+                    if self.source_instance_member_may_change(*class, &lifetime.member, access))
+            }) || !lifetime.discarded_results.iter().all(|value| {
+                matches!(
+                    value,
+                    Value::Callable(invocation)
+                        if !invocation.verified
+                            && matches!(
+                                self.symbols[invocation.target].binding,
+                                Binding::Definition(definition, _)
+                                    if definition.kind == DefinitionKind::Function
+                                        && !definition.is_generator
+                            )
+                            && self.source_provider_returns_scalar(invocation.target, &invalidated, 0)
+                )
+            }) {
+                self.scope_issue(
+                    lifetime.scope,
+                    lifetime.call_at,
+                    "unresolved_finalizer",
+                    "the discarded method result may have an unmodeled finalizer",
+                );
+            }
+        }
+    }
+
+    fn literal_loop_receiver_is_inert(
+        &mut self,
+        value: &Value,
+        access: (ScopeId, Location),
+        invalidated: &BTreeSet<SymbolId>,
+    ) -> bool {
+        match value {
+            Value::Instance(class) => {
+                self.plain_default_provider(*class, access, invalidated)
+                    && !self.source_class_lineage_may_change(*class, access)
+                    && !self.source_instance_member_may_change(*class, "__class__", access)
+                    && self
+                        .class_member_at(*class, "__del__", 0, Some(access))
+                        .is_none()
+            }
+            Value::Module(_) | Value::InitializedStdlibOs => true,
+            Value::Provider(origin) => matches!(origin.as_str(), "builtins" | "importlib"),
+            _ => value.is_builtin_scalar_or_iterable(),
+        }
+    }
+
     fn suite(&mut self, scope: ScopeId, body: &[Statement]) -> bool {
+        let full_phase03_body = self.phase03 && std::ptr::eq(body, self.scopes[scope].body);
+        if full_phase03_body
+            && (self.terminal_module_lookup_bodies.contains(&scope)
+                || self.walk_metadata_initializer(scope)
+                || self.walk_proven_file_loader(scope).is_some()
+                || self.record_caller_frame_read(scope)
+                || self.defer_source_registry_writer(scope)
+                || self.walk_module_subclass_discovery(scope).is_some())
+        {
+            return true;
+        }
+        let warning = full_phase03_body
+            .then(|| self.leading_deprecation_warning(scope))
+            .flatten();
         for statement in body {
             let at = statement.at;
             if self.phase03 && self.prove_terminal_module_failure(scope, statement) {
@@ -7538,12 +13810,18 @@ impl<'a> Graph<'a> {
                         && self.is_class(owner)
                         && !self.is_django_command_class(owner)
                     {
-                        self.scope_issue(
-                            scope,
-                            at,
-                            "unresolved_descriptor",
-                            "dynamic instance attribute resolution is outside the bounded model",
-                        );
+                        if definition.name.text == "__getattr__"
+                            && self.literal_module_proxy_getter(owner).is_some()
+                        {
+                            self.module_proxy_getters.insert(owner, (scope, at));
+                        } else {
+                            self.scope_issue(
+                                scope,
+                                at,
+                                "unresolved_descriptor",
+                                "dynamic instance attribute resolution is outside the bounded model",
+                            );
+                        }
                     }
                     let target = self.by_location
                         [&(scope, definition.name.at.line, definition.name.at.column)];
@@ -7576,18 +13854,22 @@ impl<'a> Graph<'a> {
                         self.rejected_django_callbacks.insert(target);
                         return true;
                     }
-                    for (index, annotation) in definition.annotations.iter().enumerate() {
-                        self.annotation(scope, annotation, at, true);
-                        if self.phase03
-                            && index < definition.parameter_annotation_count
-                            && !self.files[self.scopes[scope].file]
-                                .facts
-                                .postponed_annotations
-                        {
-                            let metadata = self.fastapi_annotation_metadata(scope, at, annotation);
-                            self.record_fastapi_dependency(target, annotation, metadata);
+                    self.with_annotation_scope(scope, target, |graph| {
+                        graph.read_type_parameter_annotations(scope, &definition.type_parameters);
+                        for (index, annotation) in definition.annotations.iter().enumerate() {
+                            graph.annotation(scope, annotation, at, true);
+                            if graph.phase03
+                                && index < definition.parameter_annotation_count
+                                && !graph.files[graph.scopes[scope].file]
+                                    .facts
+                                    .postponed_annotations
+                            {
+                                let metadata =
+                                    graph.fastapi_annotation_metadata(scope, at, annotation);
+                                graph.record_fastapi_dependency(target, annotation, metadata);
+                            }
                         }
-                    }
+                    });
                     for expression in &definition.defaults {
                         self.walk(scope, expression, at);
                         if self.phase03 {
@@ -7599,10 +13881,13 @@ impl<'a> Graph<'a> {
                     let literal_enum = self.phase03
                         && definition.kind == DefinitionKind::Class
                         && (self.literal_string_enum(target)
+                            || self.declare_native_enum(target)
                             || self.record_django_choice_declaration(target));
                     for base in &definition.bases {
-                        self.walk(scope, base, at);
-                        let value = self.class_base(scope, base, at, 0);
+                        let value = self.with_annotation_scope(scope, target, |graph| {
+                            graph.walk(scope, base, at);
+                            graph.class_base(scope, base, at, 0)
+                        });
                         valid_bases &= !matches!(value, Value::MissingFrameworkMember);
                         if let Value::Callable(Invocation { target: id, .. }) = value {
                             self.edge(scope, id, "base_class", "certain");
@@ -7612,9 +13897,21 @@ impl<'a> Graph<'a> {
                         }
                     }
                     if definition.kind == DefinitionKind::Class {
+                        if definition.typed_dictionary_total.is_some()
+                            && self.declaration_contracts.get(&target) != Some(&"typed_dictionary")
+                        {
+                            self.scope_issue(
+                                scope,
+                                at,
+                                "unsupported_construct",
+                                "class total keyword requires a resolved TypedDict declaration",
+                            );
+                        }
                         if self.phase03 {
                             if let Some(expression) = &definition.metaclass {
-                                self.walk(scope, expression, at);
+                                self.with_annotation_scope(scope, target, |graph| {
+                                    graph.walk(scope, expression, at)
+                                });
                             }
                             if valid_bases {
                                 self.apply_metaclass(scope, target, at);
@@ -7645,7 +13942,13 @@ impl<'a> Graph<'a> {
                             }
                         }
                         if valid_bases {
+                            if self.phase03 {
+                                self.retain_dependency_overrides(target);
+                            }
                             self.scopes[scope].class_bodies.push(definition_scope);
+                            if self.phase03 {
+                                self.record_django_model_ordering(scope, target, definition, at);
+                            }
                         } else {
                             self.dormant_classes.insert(target);
                         }
@@ -7664,13 +13967,34 @@ impl<'a> Graph<'a> {
                         self.instance_receivers.insert(receiver, class);
                     }
                 }
+                StatementKind::TypeAlias {
+                    name,
+                    type_parameters,
+                    value,
+                } => {
+                    let target = self.by_location[&(scope, name.at.line, name.at.column)];
+                    self.with_annotation_scope(scope, target, |graph| {
+                        graph.read_type_parameter_annotations(scope, type_parameters);
+                        graph.annotation(scope, value, END, false);
+                    });
+                }
                 StatementKind::Assign {
                     names,
                     value,
                     annotation,
                 } => {
                     if let Some(value) = value {
-                        self.walk(scope, value, at);
+                        if !(self.walk_callback_registry_constructor(scope, value, at)
+                            || self.phase03
+                                && self.unobserved_generator_field(scope, statement, value))
+                        {
+                            self.walk(scope, value, at);
+                            if matches!(value.kind, ExpressionKind::AugmentedAssignment { .. })
+                                || self.future_result_raises(scope, value, at)
+                            {
+                                return true;
+                            }
+                        }
                         self.record_evaluated_module_boolean(scope, names, value, at);
                         if annotation.is_none() {
                             self.record_django_global_initializer(scope, names, value, at);
@@ -7683,7 +14007,22 @@ impl<'a> Graph<'a> {
                         self.annotation(scope, annotation, at, evaluated);
                     }
                 }
+                StatementKind::GuardedLazyUnpack { value, .. } => {
+                    self.walk(scope, value, at);
+                    self.scope_issue(
+                        scope,
+                        at,
+                        "unresolved_lazy_export",
+                        "guarded table lookup outside a proven module export",
+                    );
+                }
                 StatementKind::AssignUnpack { names, value } => {
+                    if self.phase03
+                        && let Some(provider) = self.proven_lazy_attach_unpack(scope, statement)
+                    {
+                        self.read.insert(provider);
+                        continue;
+                    }
                     if !self.phase03 {
                         self.issue(
                             self.scopes[scope].file,
@@ -7697,7 +14036,7 @@ impl<'a> Graph<'a> {
                     let known_length = match &value.kind {
                         ExpressionKind::Sequence { items, .. } => Some(items.len()),
                         _ => self
-                            .literal_split_items(scope, value, at, 0)
+                            .unpack_assignment_items(scope, value, at, 0)
                             .map(|items| items.len()),
                     };
                     match known_length {
@@ -7735,8 +14074,44 @@ impl<'a> Graph<'a> {
                         self.scope_issue(scope, at, "unsupported_construct", "assignment target must be a simple name or a resolved Django settings update");
                     }
                 }
-                StatementKind::SetGlobalName { value, .. } => {
-                    self.record_django_global_write(scope, value, at);
+                StatementKind::SetGlobalName { name, value } => {
+                    if self.proved_closure_cell_write(scope).is_some()
+                        || self.modeled_property_global_setter(scope)
+                    {
+                        self.walk(scope, value, at);
+                    } else {
+                        self.record_django_global_write(scope, name, value, at);
+                        if self.phase03
+                            && !closures::inert_default(value)
+                            && self.scopes[scope]
+                                .parent
+                                .is_some_and(|parent| self.scopes[parent].owner.is_some())
+                        {
+                            self.scope_issue(
+                                scope,
+                                at,
+                                "unsupported_construct",
+                                "a nested global cell write is outside the bounded invocation model",
+                            );
+                        }
+                    }
+                }
+                StatementKind::SetClassGlobal { value, .. } => {
+                    self.walk(scope, value, at);
+                }
+                StatementKind::SetNonlocalName { value, .. } => {
+                    if let Some(write) = self.proved_closure_cell_write(scope) {
+                        self.walk(write.value_scope, write.value, write.value_before);
+                    } else if self.proved_nonlocal_none_setter(scope) {
+                        self.walk(scope, value, at);
+                    } else {
+                        self.scope_issue(
+                            scope,
+                            at,
+                            "unsupported_construct",
+                            "nonlocal assignment has no bounded closure call",
+                        );
+                    }
                 }
                 StatementKind::DjangoSettingsGlobalCall(call) => {
                     if self.phase03 {
@@ -7806,16 +14181,37 @@ impl<'a> Graph<'a> {
                         && self.record_celery_backend_write(scope, at, &statement.kind);
                     let fresh_field_write = self.phase03
                         && (self.is_fresh_field_initializer(scope, statement)
-                            || self.defer_constructor_hook_store(scope, statement));
+                            || self.bounded_call_initializer_store(scope, statement)
+                            || self.modeled_aliased_method_store(scope, statement)
+                            || self.defer_constructor_hook_store(scope, statement)
+                            || self.source_registry_member_store(scope, statement)
+                            || self.record_stdlib_module_publication(scope, statement)
+                            || self.plain_method_receiver_field_store(scope, statement)
+                            || self.plain_first_instance_field_store(scope, statement)
+                            || self.modeled_subclass_store(scope)
+                            || self.default_executor_store(scope, at)
+                            || self.list_initializer_field(scope, statement).is_some()
+                            || self.inert_builtin_property_replacement(scope, statement)
+                            || self.source_instance_replacement_store(scope, statement));
                     let form_field_write =
                         self.phase03 && self.modeled_django_instance_field_write(scope, statement);
                     let command_write =
                         self.phase03 && self.modeled_django_command_instance_write(scope, at);
+                    let registry_write = matches!(&statement.kind,
+                    StatementKind::WriteModuleEntry { mapping, value: Some(callback), .. }
+                    if self.retain_registry_callback(
+                        scope, mapping, callback, at, at, closures::RegistryKind::Dictionary,
+                    ));
                     if !flask_write
                         && !celery_write
                         && !fresh_field_write
                         && !form_field_write
                         && !command_write
+                        && !registry_write
+                        && !self.proved_dictionary_write(scope, at)
+                        && !(self.phase03
+                            && self.property_namespace_store(scope, statement).is_some())
+                        && !(self.phase03 && self.modeled_local_dictionary_write(scope, statement))
                         && !self.modeled_framework_write(scope, at)
                     {
                         if self.phase03
@@ -7857,6 +14253,25 @@ impl<'a> Graph<'a> {
                         );
                     }
                 }
+                StatementKind::WriteDictionaryEntry {
+                    mapping,
+                    key,
+                    value,
+                } => {
+                    if let Some(value) = value {
+                        self.walk(scope, value, at);
+                    }
+                    self.walk(scope, mapping, at);
+                    self.walk(scope, key, at);
+                    if !self.proved_dictionary_write(scope, at) {
+                        self.scope_issue(
+                            scope,
+                            at,
+                            "unresolved_attribute_write",
+                            "computed mutation requires a fresh dictionary and a bounded key",
+                        );
+                    }
+                }
                 StatementKind::WriteCeleryConfigEntry {
                     mapping,
                     key,
@@ -7880,31 +14295,76 @@ impl<'a> Graph<'a> {
                 }
                 StatementKind::Return(value) => {
                     if let Some(value) = value {
+                        if self.walk_deleted_wildcard_method_return(scope, value, at) {
+                            return true;
+                        }
                         self.walk(scope, value, at);
                         let result = self.identity(scope, value, at, 0);
-                        self.expose(scope, result, "returned_callable", value.at);
+                        if self.phase03 {
+                            self.record_returned_import_callable(scope, value, at, &result);
+                            self.record_factory_return(scope, value, at, &result);
+                        }
+                        let consumed_generator = self.phase03
+                            && matches!(result, Value::DeferredComprehension)
+                            && self.scopes[scope]
+                                .owner
+                                .is_some_and(|owner| self.generator_return_is_consumed(owner));
+                        if !consumed_generator
+                            && (!matches!(result, Value::DeferredComprehension)
+                                || !self.phase03
+                                || !self.scopes[scope].owner.is_some_and(|owner| {
+                                    self.callback_generator_return(Invocation::ordinary(owner), 0)
+                                        .is_some()
+                                }))
+                        {
+                            self.expose(scope, result, "returned_callable", value.at);
+                        }
                     }
                     return true;
                 }
                 StatementKind::Raise(value) => {
-                    if let Some(value) = value {
+                    if let Some(value) = value
+                        && !self.literal_assertion_raise(scope, value, at)
+                        && !self.walk_literal_exception_raise(scope, value, at)
+                    {
                         self.walk(scope, value, at);
                     }
                     return true;
                 }
                 StatementKind::Assert(test) => {
-                    self.walk(scope, test, at);
-                    if matches!(self.identity(scope, test, at, 0), Value::Bool(false)) {
+                    if self.walk_if_test(scope, test, at) == Some(false) {
                         return true;
                     }
                 }
                 StatementKind::Evaluate(value) => {
-                    if !self.phase03
+                    if warning.is_some_and(|warning| position(warning) == position(at))
+                        && let ExpressionKind::Call {
+                            function,
+                            arguments,
+                            keywords,
+                        } = &value.kind
+                    {
+                        self.walk(scope, function, at);
+                        for argument in arguments
+                            .iter()
+                            .chain(keywords.iter().map(|(_, value)| value))
+                        {
+                            self.walk(scope, argument, at);
+                        }
+                        continue;
+                    }
+                    if self.phase03 && self.bounded_project_loader_call(scope, value, at) {
+                        self.walk(scope, value, at);
+                    } else if !self.phase03
                         || !(self.discarded_generator_call(scope, value, at)
                             || self.walk_flask_globals_update(scope, value, at)
-                            || self.walk_flask_login_mock_start(scope, value, at))
+                            || self.walk_modeled_mock_start(scope, value, at)
+                            || self.walk_source_instance_replacement(scope, statement))
                     {
                         self.walk(scope, value, at);
+                        if self.future_result_raises(scope, value, at) {
+                            return true;
+                        }
                     }
                 }
                 StatementKind::DiscardedComprehension(iterable) => {
@@ -7919,6 +14379,165 @@ impl<'a> Graph<'a> {
                         );
                     }
                 }
+                StatementKind::DeferredRecordMutationLoop {
+                    receiver,
+                    mapping,
+                    setter,
+                    ..
+                } => {
+                    for operand in [receiver, mapping, setter] {
+                        self.walk(scope, operand, at);
+                    }
+                    self.scope_issue(
+                        scope,
+                        at,
+                        "unresolved_attribute_write",
+                        "a record mutation loop has no bounded receiver and field set",
+                    );
+                }
+                StatementKind::LiteralReceiverLoop {
+                    target,
+                    values,
+                    call,
+                } => {
+                    // Python evaluates every literal element before the first target assignment.
+                    let mut receivers = Vec::with_capacity(values.len());
+                    for value in values {
+                        self.walk(scope, value, at);
+                        receivers.push(self.identity(scope, value, at, 0));
+                    }
+                    let ExpressionKind::Call { function, .. } = &call.kind else {
+                        unreachable!("literal receiver loop body must be a call");
+                    };
+                    let ExpressionKind::Member(_, member) = &function.kind else {
+                        unreachable!("literal receiver loop must call a member");
+                    };
+                    let mut discarded_results = Vec::new();
+                    for receiver in &receivers {
+                        self.iteration_locals
+                            .push((position(target.at), receiver.clone()));
+                        self.walk(scope, call, at);
+                        if !self
+                            .probe_identity(scope, call, at)
+                            .is_builtin_scalar_or_iterable()
+                        {
+                            discarded_results.push(self.probe_identity(scope, function, at));
+                        }
+                        self.iteration_locals.pop();
+                    }
+                    // The first assignment can also release an object already
+                    // held by the loop target before evaluating the call.
+                    let previous_receiver = self
+                        .local(scope, &target.text, at)
+                        .filter(|&previous| {
+                            !matches!(
+                                self.symbols[previous].binding,
+                                Binding::Deleted | Binding::Variable(None, _)
+                            )
+                        })
+                        .map(|previous| {
+                            if self.binding_depends_on_branch(previous, at) {
+                                Value::Unknown
+                            } else {
+                                self.binding_value(previous, 0)
+                            }
+                        });
+                    self.literal_loop_lifetimes.push(LiteralLoopLifetime {
+                        scope,
+                        at,
+                        call_at: call.at,
+                        member: member.clone(),
+                        previous_receiver,
+                        receivers,
+                        discarded_results,
+                    });
+                }
+                StatementKind::RegistryLoop {
+                    targets,
+                    sequence,
+                    body,
+                    ..
+                } if self.phase03
+                    && (self.bounded_project_loader_loop(scope, targets, sequence, body, at)
+                        || self.bounded_tqdm_project_loader_loop(
+                            scope, targets, sequence, body, at,
+                        )
+                        || self.bounded_tqdm_entry_population_loop(
+                            scope, targets, sequence, body, at,
+                        )) =>
+                {
+                    // The loader proof already accounts for its exact project
+                    // source targets and import binding. The sequence still
+                    // runs at runtime, so retain its ordinary reads.
+                    if !self.walk_proven_project_iterator(scope, sequence, at) {
+                        self.walk(scope, sequence, at);
+                    }
+                }
+                StatementKind::RegistryLoop { .. }
+                | StatementKind::RegistryBreak
+                | StatementKind::RegistryContinue => self.scope_issue(
+                    scope,
+                    at,
+                    "unsupported_construct",
+                    "registry iteration requires a closed receiver and sequence",
+                ),
+                StatementKind::While { test, .. } => {
+                    self.walk(scope, test, at);
+                    self.scope_issue(
+                        scope,
+                        at,
+                        "unsupported_construct",
+                        "while loop needs a bounded condition and iteration effects",
+                    );
+                    // An unresolved loop does not establish a path to the next statement.
+                    return true;
+                }
+                StatementKind::AugmentRegistryAttribute { receiver, .. } => {
+                    self.walk(scope, receiver, at);
+                    self.scope_issue(scope, at, "unresolved_attribute_write",
+                        "augmented attribute assignment requires a proven plain receiver and integer field");
+                }
+                StatementKind::ModuleSubclassLoop { .. }
+                    if self.phase03 && self.walk_loaded_module_registration_at(scope) => {}
+                StatementKind::ModuleSubclassLoop {
+                    module,
+                    class_test,
+                    subclass_test,
+                    base,
+                    result,
+                    ..
+                } => {
+                    // Even when a module namespace cannot be proven, preserve
+                    // ordinary calls and references in the original loop.
+                    for expression in [module, class_test, subclass_test, base, result] {
+                        self.walk(scope, expression, at);
+                    }
+                    self.scope_issue(
+                        scope,
+                        at,
+                        "unsupported_construct",
+                        "module subclass discovery requires a bounded source namespace and caller",
+                    );
+                }
+                StatementKind::ModuleSubclassYield { .. } => self.scope_issue(
+                    scope,
+                    at,
+                    "unsupported_construct",
+                    "module subclass discovery requires a bounded source namespace and caller",
+                ),
+                StatementKind::DirectorySuffixYield { .. } => self.scope_issue(
+                    scope,
+                    at,
+                    "unsupported_construct",
+                    "directory filtering requires a bounded source receiver",
+                ),
+                StatementKind::CallbackRegistryLoop {
+                    target,
+                    registry,
+                    call,
+                } => {
+                    self.walk_callback_registry_loop(scope, target, registry, call, at);
+                }
                 StatementKind::LiteralRouteLoop { registration, .. } => {
                     if !self.phase03 || !self.fastapi_literal_route_loop(scope, registration) {
                         self.scope_issue(
@@ -7929,29 +14548,141 @@ impl<'a> Graph<'a> {
                         );
                     }
                 }
+                StatementKind::TryImportError {
+                    body,
+                    handler,
+                    otherwise,
+                    body_may_raise,
+                    optional_matcher,
+                } => {
+                    let stops = match import_error_flow(body, *body_may_raise) {
+                        ImportErrorFlow::Never => {
+                            let body_stops = self.suite(scope, body);
+                            if body_stops {
+                                true
+                            } else {
+                                self.suite(scope, otherwise)
+                            }
+                        }
+                        ImportErrorFlow::Always => {
+                            self.suite(scope, body);
+                            self.suite(scope, handler)
+                        }
+                        ImportErrorFlow::Possible => {
+                            let django_before = self.scopes[scope].django_settings.clone();
+                            self.branch_depth += 1;
+                            let body_stops = self.suite(scope, body);
+                            if let Some(matcher) = optional_matcher {
+                                self.record_optional_import(scope, body, handler, matcher);
+                            }
+                            let body_settings = std::mem::replace(
+                                &mut self.scopes[scope].django_settings,
+                                django_before.clone(),
+                            );
+                            let (success_stops, success_settings) = if body_stops {
+                                (true, body_settings)
+                            } else {
+                                let else_stops = self.suite(scope, otherwise);
+                                (
+                                    else_stops,
+                                    std::mem::replace(
+                                        &mut self.scopes[scope].django_settings,
+                                        django_before.clone(),
+                                    ),
+                                )
+                            };
+                            let handler_stops = self.suite(scope, handler);
+                            let handler_settings = std::mem::replace(
+                                &mut self.scopes[scope].django_settings,
+                                django_before,
+                            );
+                            self.branch_depth -= 1;
+                            if handler_stops || handler_settings == success_settings {
+                                self.scopes[scope].django_settings = success_settings;
+                            } else if !success_stops {
+                                self.scopes[scope].django_settings = DjangoSettings::Unknown;
+                            } else {
+                                self.scopes[scope].django_settings = handler_settings;
+                            }
+                            success_stops && handler_stops
+                        }
+                    };
+                    if stops {
+                        return true;
+                    }
+                }
                 StatementKind::If {
                     test,
                     body,
                     otherwise,
                 } => {
+                    if self.phase03
+                        && !self.in_stub_declaration_scope(scope)
+                        && self.lazy_provider_member(scope, test, at, "typing", "TYPE_CHECKING")
+                    {
+                        self.walk(scope, test, at);
+                        if self.suite(scope, otherwise) {
+                            return true;
+                        }
+                        continue;
+                    }
                     let test_value = self.walk_if_test(scope, test, at);
-                    let stop = match self.wildcard_guard(scope, at).or(test_value) {
+                    let branch = self.module_guard(scope, at).or(test_value);
+                    if let (Some(group), Some(enabled)) = (
+                        self.conditional_test_groups
+                            .get(&(scope, position(at)))
+                            .copied(),
+                        branch,
+                    ) {
+                        self.conditional_outcomes
+                            .entry(group)
+                            .or_default()
+                            .insert(enabled);
+                    }
+                    let stop = match branch {
                         Some(true) => {
                             self.scopes[scope]
                                 .namespace_exclusions
                                 .extend(namespace_span(otherwise));
-                            self.suite(scope, body)
+                            if let Some(bindings) =
+                                self.nonnull_guard_binding(scope, test, at, true)
+                            {
+                                self.nonnull_bindings.push(bindings);
+                                let stops = self.suite(scope, body);
+                                self.nonnull_bindings.pop();
+                                stops
+                            } else {
+                                self.suite(scope, body)
+                            }
                         }
                         Some(false) => {
                             self.scopes[scope]
                                 .namespace_exclusions
                                 .extend(namespace_span(body));
-                            self.suite(scope, otherwise)
+                            if let Some(bindings) =
+                                self.nonnull_guard_binding(scope, test, at, false)
+                            {
+                                self.nonnull_bindings.push(bindings);
+                                let stops = self.suite(scope, otherwise);
+                                self.nonnull_bindings.pop();
+                                stops
+                            } else {
+                                self.suite(scope, otherwise)
+                            }
                         }
                         None => {
                             let django_before = self.scopes[scope].django_settings.clone();
                             self.branch_depth += 1;
-                            let body_stops = self.suite(scope, body);
+                            let body_stops = if let Some(bindings) =
+                                self.nonnull_guard_binding(scope, test, at, true)
+                            {
+                                self.nonnull_bindings.push(bindings);
+                                let stops = self.suite(scope, body);
+                                self.nonnull_bindings.pop();
+                                stops
+                            } else {
+                                self.suite(scope, body)
+                            };
                             let django_body = std::mem::replace(
                                 &mut self.scopes[scope].django_settings,
                                 django_before,
@@ -7960,7 +14691,16 @@ impl<'a> Graph<'a> {
                             self.scopes[scope]
                                 .namespace_exclusions
                                 .extend(namespace_span(body));
-                            let otherwise_stops = self.suite(scope, otherwise);
+                            let otherwise_stops = if let Some(bindings) =
+                                self.nonnull_guard_binding(scope, test, at, false)
+                            {
+                                self.nonnull_bindings.push(bindings);
+                                let stops = self.suite(scope, otherwise);
+                                self.nonnull_bindings.pop();
+                                stops
+                            } else {
+                                self.suite(scope, otherwise)
+                            };
                             self.branch_depth -= 1;
                             let django_other = &mut self.scopes[scope].django_settings;
                             if otherwise_stops || *django_other == django_body {
@@ -7986,15 +14726,25 @@ impl<'a> Graph<'a> {
                     }
                 }
                 StatementKind::With { items, body } => {
-                    for (expression, _) in items {
-                        self.walk(scope, expression, at);
-                        if !matches!(self.identity(scope, expression, at, 0), Value::Executor) {
-                            self.scope_issue(
-                                scope,
-                                expression.at,
-                                "unresolved_context_manager",
-                                "context manager is outside the bounded model",
-                            );
+                    if self.phase03 && self.walk_literal_json_file_write(scope, items, body, at) {
+                        continue;
+                    }
+                    if !self.phase03 || !self.walk_stdlib_import_patch(scope, items, body, at) {
+                        for (expression, _) in items {
+                            self.walk(scope, expression, at);
+                            let context = self.identity(scope, expression, at, 0);
+                            if !matches!(&context, Value::Executor(_))
+                                && !matches!(context, Value::WarningsContext)
+                                && !matches!(&context, Value::Provider(provider)
+                                    if provider == "builtins.open.result")
+                            {
+                                self.scope_issue(
+                                    scope,
+                                    expression.at,
+                                    "unresolved_context_manager",
+                                    "context manager is outside the bounded model",
+                                );
+                            }
                         }
                     }
                     if self.suite(scope, body) {
@@ -8019,7 +14769,11 @@ impl<'a> Graph<'a> {
                     }
                 }
                 StatementKind::ProviderWildcardImport(imports) => {
-                    if !self.supported_provider_wildcard(scope, at, imports) {
+                    if imports
+                        .first()
+                        .is_some_and(|import| import.module == "builtins")
+                        || !self.supported_provider_wildcard(scope, at, imports)
+                    {
                         self.scope_issue(
                             scope,
                             at,
@@ -8035,6 +14789,33 @@ impl<'a> Graph<'a> {
                         "unsupported_construct",
                         "star imports cannot resolve finite bindings at this location",
                     );
+                }
+                StatementKind::GuardedProjectImport {
+                    import,
+                    raises_import_error,
+                    fallback,
+                    otherwise,
+                } => {
+                    if self.proven_guarded_project_import(scope, at, import, *raises_import_error) {
+                        self.suite(scope, std::slice::from_ref(import));
+                        if self.suite(
+                            scope,
+                            if *raises_import_error {
+                                fallback
+                            } else {
+                                otherwise
+                            },
+                        ) {
+                            return true;
+                        }
+                    } else {
+                        self.scope_issue(
+                            scope,
+                            at,
+                            "unresolved_optional_import",
+                            "cannot prove that this guarded import initializes the selected source and member",
+                        );
+                    }
                 }
                 StatementKind::OptionalProjectClassFallback {
                     package,
@@ -8054,6 +14835,18 @@ impl<'a> Graph<'a> {
                             at,
                             "unresolved_optional_import",
                             "optional import requires a proven missing member of an inert selected regular package",
+                        );
+                    }
+                }
+                StatementKind::GuardedEventLoopRun { run, handler } => {
+                    if !self.guarded_event_loop_run(scope, run, handler, at) {
+                        self.walk(scope, run, at);
+                        self.walk(scope, handler, at);
+                        self.scope_issue(
+                            scope,
+                            at,
+                            "unresolved_call",
+                            "cannot bound the event loop task and its exception handler",
                         );
                     }
                 }
@@ -8086,7 +14879,15 @@ impl<'a> Graph<'a> {
         let ExpressionKind::Name(name) = &function.kind else {
             return false;
         };
-        let Some(generator) = self.local(scope, name, before) else {
+        let generator = if self.scopes[scope]
+            .owner
+            .is_some_and(|owner| self.is_class(owner))
+        {
+            self.lexical(scope, name, before)
+        } else {
+            self.local(scope, name, before)
+        };
+        let Some(generator) = generator else {
             return false;
         };
         let Binding::Definition(definition, _) = self.symbols[generator].binding else {
@@ -8118,6 +14919,52 @@ impl<'a> Graph<'a> {
         target: SymbolId,
         before: Location,
     ) -> bool {
+        if self.phase03 && self.declare_property_method(scope, decorator, target, before) {
+            return false;
+        }
+        if self.apply_callback_registry_decorator(scope, decorator, target, before) {
+            return true;
+        }
+        if self.phase03
+            && let ExpressionKind::Boolean { and: true, values } = &decorator.kind
+            && let [guard, function] = values.as_slice()
+            && matches!(guard.kind, ExpressionKind::Name(_))
+            && matches!(function.kind, ExpressionKind::Name(_))
+        {
+            self.walk(scope, guard, guard.at);
+            let known_true = match self.identity(scope, guard, guard.at, 0) {
+                Value::Bool(value) => value,
+                Value::Instance(class)
+                    if ["__bool__", "__len__"].into_iter().all(|name| {
+                        self.class_member_at(class, name, 0, Some((scope, guard.at)))
+                            .is_none()
+                    }) =>
+                {
+                    true
+                }
+                value => {
+                    self.record_truth_test(scope, guard, &value);
+                    false
+                }
+            };
+            if known_true {
+                self.walk(scope, function, function.at);
+                if let Value::Callable(invocation) = self.identity(scope, function, function.at, 0)
+                    && self.local_identity_decorator(Value::Callable(invocation), function)
+                {
+                    self.invoke(scope, invocation, "decorator", "certain", decorator.at);
+                    self.transparent_guarded_definitions.insert(target);
+                    return true;
+                }
+            }
+            self.scope_issue(
+                scope,
+                decorator.at,
+                "unresolved_decorator",
+                "guarded decorator requires a proven true guard and a resolved identity decorator",
+            );
+            return false;
+        }
         if let ExpressionKind::KeywordMappingCall {
             function,
             arguments,
@@ -8145,9 +14992,32 @@ impl<'a> Graph<'a> {
             } => (function.as_ref(), arguments.as_slice(), keywords.as_slice()),
             _ => (decorator, [].as_slice(), [].as_slice()),
         };
+        if self.in_stub_declaration_scope(scope)
+            && let ExpressionKind::Name(name) = &function.kind
+            && let Some(binding) = self.lexical(scope, name, before)
+            && self.symbols[binding].stub_declaration
+            && !self.binding_depends_on_branch(binding, before)
+        {
+            // This is a type declaration with no executable decorator
+            // implementation. It still owns the reference in this scope.
+            self.read_stub_references(scope, function, before);
+            for value in args.iter().chain(keywords.iter().map(|(_, value)| value)) {
+                self.read_stub_references(scope, value, before);
+            }
+            return false;
+        }
         self.walk(scope, function, before);
         for value in args.iter().chain(keywords.iter().map(|(_, value)| value)) {
             self.walk(scope, value, before);
+        }
+        if self.phase03
+            && let Binding::Definition(definition, _) = self.symbols[target].binding
+            && self.deprecation_decorator(scope, definition, decorator, before)
+        {
+            return true;
+        }
+        if self.phase03 && self.record_typed_override(scope, target, decorator, before) {
+            return true;
         }
         if self.phase03 && self.record_fastapi_parameter_route(scope, decorator, target, before) {
             return false;
@@ -8159,6 +15029,21 @@ impl<'a> Graph<'a> {
             graph.call_target_identity(scope, function, before, 0)
         });
         match decorator_value {
+            Value::Provider(provider)
+                if self.phase03
+                    && provider == "abc.abstractmethod"
+                    && !matches!(decorator.kind, ExpressionKind::Call { .. })
+                    && self.abstract_method_declaration(scope, target) => {}
+            Value::FutureMethod(future, method)
+                if method == "add_done_callback"
+                    && !reads_rebound_global
+                    && !matches!(decorator.kind, ExpressionKind::Call { .. })
+                    && matches!(self.symbols[target].binding, Binding::Definition(definition, _) if definition.decorators.len() == 1)
+                    && self.future_callback(scope, future, target, decorator.at) =>
+            {
+                self.future_decorated.insert(target);
+                return false;
+            }
             Value::Method(_, ObjectKind::AiohttpRouteTable, name)
                 if aiohttp::is_http_decorator(&name)
                     && self.aiohttp_route_declaration(scope, target, decorator, before) =>
@@ -8338,6 +15223,7 @@ impl<'a> Graph<'a> {
                         scope,
                         Value::Callable(Invocation::ordinary(target)),
                         decorator.at,
+                        false,
                     )
                 {
                     return true;
@@ -8511,6 +15397,11 @@ impl<'a> Graph<'a> {
                 if is_identity_decorator(definition) {
                     return self.local_identity_decorator(Value::Callable(invocation), decorator);
                 } else if self.phase03
+                    && matches!(decorator.kind, ExpressionKind::Name(_))
+                    && self.initializer_decorator_preserves_definition(scope, target, invocation)
+                {
+                    return true;
+                } else if self.phase03
                     && !matches!(decorator.kind, ExpressionKind::Call { .. })
                     && self
                         .known_definition_replacement(target, invocation)
@@ -8570,6 +15461,10 @@ impl<'a> Graph<'a> {
                     name.as_str(),
                     "builtins.staticmethod" | "builtins.classmethod"
                 ) => {}
+            Value::Provider(name)
+                if self.phase03
+                    && name == "builtins.property"
+                    && self.source_property_getter(target).is_some() => {}
             Value::Provider(name)
                 if self.phase03
                     && name == "builtins.property"
@@ -8771,6 +15666,7 @@ impl<'a> Graph<'a> {
             scope,
             Value::Callable(Invocation::ordinary(target)),
             decorator.at,
+            !forwarded.is_empty(),
         )
     }
 
@@ -9140,6 +16036,14 @@ impl<'a> Graph<'a> {
     }
 
     fn class_lineage(&mut self, class: SymbolId) -> (Vec<ScopeId>, bool) {
+        self.class_lineage_to_provider(class, "builtins.object")
+    }
+
+    fn class_lineage_to_provider(
+        &mut self,
+        class: SymbolId,
+        provider: &str,
+    ) -> (Vec<ScopeId>, bool) {
         let mut lineage = Vec::new();
         let mut current = class;
         let mut resolved = false;
@@ -9161,7 +16065,7 @@ impl<'a> Graph<'a> {
                 Value::Callable(Invocation { target: parent, .. }) if self.is_class(parent) => {
                     current = parent
                 }
-                Value::Provider(name) if name == "builtins.object" => {
+                Value::Provider(name) if name == provider => {
                     resolved = true;
                     break;
                 }
@@ -9297,8 +16201,10 @@ impl<'a> Graph<'a> {
     }
 
     fn is_pytest_file(&self, file: usize) -> bool {
-        let filename = self.files[file].path.rsplit('/').next().unwrap_or_default();
-        filename.starts_with("test_") || filename.ends_with("_test.py")
+        let source = &self.files[file];
+        let filename = source.path.rsplit('/').next().unwrap_or_default();
+        source.is_runtime_module()
+            && (filename.starts_with("test_") || filename.ends_with("_test.py"))
     }
 
     fn effective_bindings<'b>(&self, bindings: &'b [SymbolId]) -> &'b [SymbolId] {
@@ -9720,12 +16626,33 @@ impl<'a> Graph<'a> {
         initialization_edges: &[Vec<ScopeId>],
         certainty: &'static str,
     ) {
+        #[cfg(test)]
+        {
+            let targets: Vec<_> = exports
+                .iter()
+                .filter(|export| {
+                    matches!(
+                        export.kind,
+                        "documented_attribute"
+                            | "stub_declared"
+                            | "lazy_export"
+                            | "public_export"
+                            | "explicit_re_export"
+                    )
+                })
+                .flat_map(|export| {
+                    self.public_api_target_names(export.scope, export.at, &export.value)
+                })
+                .collect();
+            self.public_api_targets.extend(targets);
+        }
         let mut pending: VecDeque<_> = exports
             .into_iter()
             .map(|export| (export, certainty))
             .collect();
         let mut modules = BTreeSet::new();
         let mut exported_constructors = BTreeSet::new();
+        let mut exported_factories = BTreeSet::new();
         let mut visited_instances = BTreeSet::new();
         let mut visited_namespaces = BTreeSet::new();
         let mut visited_namespace_copies = BTreeSet::new();
@@ -9742,6 +16669,16 @@ impl<'a> Graph<'a> {
             let visit_scope = (kind == "local_namespace").then_some(scope);
             let members = match value {
                 Value::Callable(invocation) => {
+                    if self.phase03 && matches!(kind, "public_export" | "explicit_re_export") {
+                        self.retain_exported_factory_returns(invocation.target);
+                    }
+                    if self.phase03 && self.callback_generator_return(invocation, 0).is_some() {
+                        self.report_unmodeled_deferred_value(
+                            scope,
+                            at,
+                            &Value::DeferredComprehension,
+                        );
+                    }
                     self.invoke(scope, invocation, kind, certainty, at);
                     if kind == "local_namespace" {
                         self.uncertain(
@@ -9750,10 +16687,31 @@ impl<'a> Graph<'a> {
                             "a callable may escape through a function namespace",
                         );
                     }
-                    let class = invocation.target;
-                    if self.is_class(class) && exported_constructors.insert((visit_scope, class)) {
-                        self.constructor(scope, class, "constructor", "possible", at);
-                        vec![Value::Instance(class)]
+                    let target = invocation.target;
+                    if self.is_class(target) && exported_constructors.insert((visit_scope, target))
+                    {
+                        self.constructor(scope, target, "constructor", "possible", at);
+                        vec![Value::Instance(target)]
+                    } else if matches!(kind, "public_export" | "explicit_re_export")
+                        && let Some(returns) = self.factory_returns.get(&target).cloned()
+                        && exported_factories.insert(target)
+                    {
+                        // An external caller may consume the return value. Keep
+                        // that use separate from calls that discard the result.
+                        let classes = returns.classes.iter().copied().collect::<Vec<_>>();
+                        for &class in &classes {
+                            self.edge(scope, class, "class_reference", "possible");
+                        }
+                        let members = classes.into_iter().map(Value::Instance).collect();
+                        if returns.unresolved_alternative {
+                            self.scope_issue(
+                                scope,
+                                at,
+                                "unresolved_export",
+                                "an exported factory can return an unresolved value",
+                            );
+                        }
+                        members
                     } else {
                         Vec::new()
                     }
@@ -9762,7 +16720,7 @@ impl<'a> Graph<'a> {
                     self.expose(scope, value, kind, at);
                     Vec::new()
                 }
-                Value::DeferredLambda => {
+                Value::DeferredLambda | Value::CallbackGenerator(_) => {
                     self.report_unmodeled_deferred_value(scope, at, &value);
                     Vec::new()
                 }
@@ -9837,6 +16795,7 @@ impl<'a> Graph<'a> {
                 Value::Sequence(items) | Value::Mapping(items) | Value::Alternatives(items) => {
                     items
                 }
+                Value::IdentityDefaultFunction(default) => vec![*default],
                 Value::Unknown | Value::OpaqueNamespace => {
                     self.scope_issue(
                         scope,
@@ -9864,6 +16823,40 @@ impl<'a> Graph<'a> {
                 )
             }));
         }
+        if !exported_factories.is_empty() {
+            // Inherited methods of returned instances introduce new receivers
+            // after the initial receiver pass.
+            self.resolve_receiver_calls();
+        }
+    }
+
+    #[cfg(test)]
+    fn public_api_target_names(&self, scope: ScopeId, at: Location, value: &Value) -> Vec<String> {
+        let mut names = Vec::new();
+        fn visit(graph: &Graph<'_>, value: &Value, names: &mut Vec<String>) {
+            match value {
+                Value::Callable(invocation)
+                | Value::Coroutine(invocation)
+                | Value::SourceProperty(invocation) => {
+                    names.push(graph.full_name(invocation.target));
+                }
+                Value::Instance(target) => names.push(graph.full_name(*target)),
+                Value::Module(file) => names.push(graph.files[*file].module.clone()),
+                Value::Alternatives(values) => {
+                    for value in values {
+                        visit(graph, value, names);
+                    }
+                }
+                _ => {}
+            }
+        }
+        visit(self, value, &mut names);
+        if names.is_empty()
+            && let Some(binding) = self.by_location.get(&(scope, at.line, at.column))
+        {
+            names.push(self.full_name(*binding));
+        }
+        names
     }
 
     fn namespace_export_values(
@@ -9949,6 +16942,446 @@ impl<'a> Graph<'a> {
         ))
     }
 
+    fn bounded_direct_parameter_value(&mut self, parameter: SymbolId) -> Option<Value> {
+        self.bounded_direct_parameter_value_with_function_callables(parameter, false)
+    }
+
+    pub(super) fn django_autoreload_parameter_value(
+        &mut self,
+        scope: ScopeId,
+        expression: &Expression,
+        before: Location,
+    ) -> Option<Value> {
+        let parameter = self.parameter_binding(scope, expression, before)?;
+        self.bounded_direct_parameter_value_with_function_callables(parameter, true)
+    }
+
+    fn bounded_direct_parameter_value_with_function_callables(
+        &mut self,
+        parameter: SymbolId,
+        allow_function_callables: bool,
+    ) -> Option<Value> {
+        let symbol = &self.symbols[parameter];
+        let owner = self.scopes[symbol.scope].owner?;
+        let name = symbol.name.text.clone();
+        if let Some((context_owner, caller, at)) = self.direct_argument_context
+            && context_owner == owner
+        {
+            let call = self
+                .direct_arguments
+                .get(&owner)?
+                .iter()
+                .find(|call| call.caller == caller && position(call.at) == at)?;
+            if !call.arguments_bound
+                || call.conditional
+                || call.verified
+                || allow_function_callables
+                    && call.implicit_receiver
+                    && self.receiver_parameter(owner).is_none()
+            {
+                return None;
+            }
+            let value = call
+                .values
+                .get(&name)
+                .cloned()
+                .or_else(|| self.namespace_parameter_default(parameter))?;
+            return (!value.contains_unknown()
+                && self.bounded_parameter_value_is_mergeable(&value, allow_function_callables))
+            .then_some(value);
+        }
+        let calls = self.direct_arguments.get(&owner)?.clone();
+        if calls.is_empty()
+            || calls.iter().any(|call| {
+                !call.arguments_bound
+                    || call.conditional
+                    || call.verified
+                    || allow_function_callables
+                        && call.implicit_receiver
+                        && self.receiver_parameter(owner).is_none()
+            })
+        {
+            return None;
+        }
+        let supplied = calls
+            .iter()
+            .map(|call| call.values.get(&name).cloned())
+            .collect::<Vec<_>>();
+        let default = self.namespace_parameter_default(parameter);
+        let values = supplied
+            .into_iter()
+            .map(|value| value.or_else(|| default.clone()))
+            .collect::<Option<Vec<_>>>()?;
+        if values.iter().any(Value::contains_unknown) {
+            return None;
+        }
+        let first = values.first()?.clone();
+        if values
+            .iter()
+            .all(|value| self.same_bounded_parameter_value(&first, value, allow_function_callables))
+        {
+            Some(first)
+        } else if values
+            .iter()
+            .all(|value| self.bounded_parameter_value_is_mergeable(value, allow_function_callables))
+            && calls
+                .iter()
+                .map(|call| call.caller)
+                .collect::<BTreeSet<_>>()
+                .len()
+                == 1
+            && if self.scopes[calls[0].caller].parent.is_none() {
+                calls.len() == 1
+            } else {
+                self.direct_caller_has_single_module_invocation(
+                    calls[0].caller,
+                    0,
+                    &mut BTreeSet::new(),
+                )
+            }
+        {
+            Some(Value::alternatives(values))
+        } else {
+            None
+        }
+    }
+
+    fn direct_caller_has_single_module_invocation(
+        &self,
+        scope: ScopeId,
+        depth: usize,
+        visiting: &mut BTreeSet<SymbolId>,
+    ) -> bool {
+        if depth >= MAX_BINDING_CHAIN {
+            return false;
+        }
+        if self.scopes[scope].parent.is_none() {
+            return true;
+        }
+        let Some(owner) = self.scopes[scope].owner else {
+            return false;
+        };
+        if matches!(self.symbols[owner].binding,
+            Binding::Definition(definition, _) if definition.kind == DefinitionKind::Class)
+            && self.scopes[scope].parent == Some(self.scopes[scope].file)
+        {
+            return true;
+        }
+        if !visiting.insert(owner) {
+            return false;
+        }
+        let reachable = self.direct_arguments.get(&owner).is_some_and(|calls| {
+            let callers: Vec<_> = calls
+                .iter()
+                .filter(|call| call.arguments_bound && !call.conditional && !call.verified)
+                .collect();
+            callers.len() == 1
+                && self.direct_caller_has_single_module_invocation(
+                    callers[0].caller,
+                    depth + 1,
+                    visiting,
+                )
+        });
+        visiting.remove(&owner);
+        reachable
+    }
+
+    fn bounded_parameter_value_is_mergeable(
+        &self,
+        value: &Value,
+        allow_function_callables: bool,
+    ) -> bool {
+        match value {
+            Value::None
+            | Value::Scalar
+            | Value::Bool(_)
+            | Value::Integer(_)
+            | Value::Text(_)
+            | Value::Provider(_)
+            | Value::ProjectPath(_)
+            | Value::ResolveProjectPath(_)
+            | Value::Module(_) => true,
+            Value::Callable(invocation) => {
+                allow_function_callables || self.is_class(invocation.target)
+            }
+            Value::Sequence(values) | Value::Alternatives(values) => values.iter().all(|value| {
+                self.bounded_parameter_value_is_mergeable(value, allow_function_callables)
+            }),
+            _ => false,
+        }
+    }
+
+    fn same_bounded_parameter_value(
+        &self,
+        left: &Value,
+        right: &Value,
+        allow_function_callables: bool,
+    ) -> bool {
+        match (left, right) {
+            (Value::None, Value::None) | (Value::Scalar, Value::Scalar) => true,
+            (Value::Bool(left), Value::Bool(right)) => left == right,
+            (Value::Integer(left), Value::Integer(right)) => left == right,
+            (Value::Text(left), Value::Text(right)) => left == right,
+            (Value::Provider(left), Value::Provider(right)) => left == right,
+            (Value::Callable(left), Value::Callable(right)) => {
+                left == right && (allow_function_callables || self.is_class(left.target))
+            }
+            (Value::ProjectPath(left), Value::ProjectPath(right))
+            | (Value::ResolveProjectPath(left), Value::ResolveProjectPath(right)) => left == right,
+            _ => false,
+        }
+    }
+
+    fn record_opaque_call_arguments(&mut self, call: CallArguments<'_>) {
+        let mut modules = BTreeSet::new();
+        let mut classes = BTreeSet::new();
+        for value in call
+            .positional
+            .iter()
+            .chain(call.keywords.iter().map(|(_, value)| value))
+        {
+            match self.probe_identity(call.scope, value, call.before) {
+                Value::Instance(class) => {
+                    classes.insert(class);
+                }
+                Value::Module(module) => {
+                    modules.insert(module);
+                }
+                Value::Callable(invocation)
+                    if !invocation.verified
+                        && matches!(
+                            value.kind,
+                            ExpressionKind::Name(_) | ExpressionKind::Member(..)
+                        )
+                        && matches!(self.symbols[invocation.target].binding,
+                        Binding::Definition(definition, _) if definition.kind == DefinitionKind::Function) =>
+                {
+                    let declaration_scope = self.symbols[invocation.target].scope;
+                    let kind = if self.scopes[declaration_scope]
+                        .owner
+                        .is_some_and(|owner| self.is_class(owner))
+                    {
+                        // An opaque registrar preserves the method value without a call proof.
+                        OPAQUE_CALLBACK_ARGUMENT
+                    } else {
+                        UNRESOLVED_CALLBACK
+                    };
+                    self.edge(call.scope, invocation.target, kind, "possible");
+                }
+                _ => {}
+            }
+        }
+        for module in modules {
+            self.record_opaque_module_members(call.scope, module, call.before);
+        }
+        for class in classes {
+            let (lineage, _) = self.class_lineage(class);
+            let methods: BTreeSet<_> = lineage
+                .iter()
+                .flat_map(|scope| self.scopes[*scope].names.values())
+                .flatten()
+                .filter_map(|&id| match self.symbols[id].binding {
+                    Binding::Definition(definition, _)
+                        if matches!(
+                            definition.kind,
+                            DefinitionKind::Function | DefinitionKind::Coroutine
+                        ) && !(definition.name.text.starts_with("__")
+                            && definition.name.text.ends_with("__")) =>
+                    {
+                        Some(id)
+                    }
+                    _ => None,
+                })
+                .collect();
+            for method in methods {
+                self.edge(call.scope, method, UNRESOLVED_RECEIVER, "possible");
+            }
+        }
+    }
+
+    fn record_opaque_module_members(&mut self, scope: ScopeId, module: ScopeId, before: Location) {
+        let names: Vec<_> = self.scopes[module].names.keys().copied().collect();
+        for name in names {
+            if let Value::Callable(invocation) =
+                self.member(Value::Module(module), name, (scope, before), 0)
+                && !invocation.verified
+                && matches!(self.symbols[invocation.target].binding,
+                    Binding::Definition(definition, _) if definition.kind == DefinitionKind::Function
+                        || definition.kind == DefinitionKind::Coroutine)
+            {
+                self.edge(scope, invocation.target, UNRESOLVED_RECEIVER, "possible");
+            }
+        }
+    }
+
+    fn record_dynamic_module_lookup(
+        &mut self,
+        scope: ScopeId,
+        before: Location,
+        arguments: &[Expression],
+        keywords: &[(String, Expression)],
+    ) -> bool {
+        let ([receiver, selector, ..], []) = (arguments, keywords) else {
+            return false;
+        };
+        if arguments.len() > 3
+            || matches!(self.probe_identity(scope, selector, before), Value::Text(_))
+        {
+            return false;
+        }
+        let Value::Module(module) = self.probe_identity(scope, receiver, before) else {
+            return false;
+        };
+        self.record_opaque_module_members(scope, module, before);
+        true
+    }
+
+    fn bounded_object_super_init(
+        &mut self,
+        scope: ScopeId,
+        function: &Expression,
+        before: Location,
+    ) -> bool {
+        let ExpressionKind::Member(receiver, member) = &function.kind else {
+            return false;
+        };
+        let ExpressionKind::Call {
+            function: builtin,
+            arguments,
+            keywords,
+        } = &receiver.kind
+        else {
+            return false;
+        };
+        if member != "__init__"
+            || !arguments.is_empty()
+            || !keywords.is_empty()
+            || !matches!(&builtin.kind, ExpressionKind::Name(name) if name == "super")
+            || ["super", "__class__", "__builtins__"].iter().any(|name| {
+                !matches!(
+                    self.lexical_binding(scope, name, before, true),
+                    LexicalBinding::Missing
+                )
+            })
+            || self.scopes[self.scopes[scope].file].open_wildcard
+            || self
+                .module_member_write("builtins", "super", (scope, before))
+                .is_some()
+        {
+            return false;
+        }
+        let Some(owner) = self.scopes[scope].owner else {
+            return false;
+        };
+        let Some(class) = self.scopes[self.symbols[owner].scope].owner else {
+            return false;
+        };
+        if !self.is_class(class)
+            || self.subclassed.contains(&class)
+            || !self
+                .receiver_parameter(owner)
+                .is_some_and(|parameter| self.instance_receivers.get(&parameter) == Some(&class))
+        {
+            return false;
+        }
+        let (lineage, resolved) = self.class_lineage(class);
+        resolved
+            && lineage.iter().enumerate().all(|(depth, &class_scope)| {
+                let class_id = self.scopes[class_scope].owner.expect("class has an owner");
+                matches!(self.symbols[class_id].binding, Binding::Definition(definition, _)
+                if definition.decorators.is_empty() && !definition.has_class_keywords())
+                    && self
+                        .class_member_write(class_id, "__bases__", (scope, before))
+                        .is_none()
+                    && (depth == 0
+                        || !self.scopes[class_scope].names.contains_key("__init__")
+                            && self
+                                .class_member_write(class_id, "__init__", (scope, before))
+                                .is_none())
+            })
+    }
+
+    fn defer_dictionary_parameter_read(
+        &mut self,
+        function: &Expression,
+        call: CallArguments<'_>,
+    ) -> bool {
+        const MAX_READ_STEPS: usize = 4_096;
+        let ExpressionKind::Member(receiver, method) = &function.kind else {
+            return false;
+        };
+        if method != "get"
+            || !call.keywords.is_empty()
+            || !matches!(
+                call.positional,
+                [Expression {
+                    kind: ExpressionKind::Text(_),
+                    ..
+                }]
+            )
+        {
+            return false;
+        }
+        let Some(parameter) = self.parameter_binding(call.scope, receiver, call.before) else {
+            return false;
+        };
+        let symbol = &self.symbols[parameter];
+        if symbol.scope != call.scope
+            || self.scopes[call.scope]
+                .names
+                .get(symbol.name.text.as_str())
+                .map(Vec::as_slice)
+                != Some(&[parameter])
+        {
+            return false;
+        }
+        let name = symbol.name.text.as_str();
+        // Confine the dictionary to this read. Another occurrence could
+        // give the function an alias or expose it to a writer.
+        let mut allowed_read = false;
+        for statement in self.scopes[call.scope].body {
+            if position(statement.at) != position(call.before) {
+                if public_api::statement_mentions_name(statement, name) {
+                    return false;
+                }
+                continue;
+            }
+            let value = match &statement.kind {
+                StatementKind::Assign {
+                    value: Some(value),
+                    annotation: None,
+                    ..
+                }
+                | StatementKind::Evaluate(value)
+                | StatementKind::Return(Some(value)) => value,
+                _ => return false,
+            };
+            let mut pending = vec![value];
+            let mut reads = 0;
+            for _ in 0..MAX_READ_STEPS {
+                let Some(expression) = pending.pop() else {
+                    break;
+                };
+                if matches!(&expression.kind, ExpressionKind::Name(found) if found == name) {
+                    reads += 1;
+                    if reads > 1 {
+                        return false;
+                    }
+                }
+                push_expression_children(expression, &mut pending);
+            }
+            allowed_read = pending.is_empty() && reads == 1;
+        }
+        if allowed_read {
+            self.dictionary_parameter_reads.push(ParameterCall {
+                scope: call.scope,
+                parameter,
+                at: call.at,
+            });
+        }
+        allowed_read
+    }
+
     fn exported_class_members(
         &mut self,
         class: SymbolId,
@@ -9965,7 +17398,8 @@ impl<'a> Graph<'a> {
             );
         }
         let names: BTreeSet<_> = lineage
-            .into_iter()
+            .iter()
+            .copied()
             .flat_map(|scope| self.scopes[scope].names.keys().copied())
             .filter(|name| *name == "__call__" || !name.starts_with('_'))
             .collect();
@@ -9973,6 +17407,25 @@ impl<'a> Graph<'a> {
             .into_iter()
             .filter_map(|name| {
                 let value = self.member(Value::Instance(class), name, (scope, at), 0);
+                // Data attributes are part of the exported class surface even
+                // though resolving their value does not invoke a callable.
+                // Mark only the effective declaration along the single-inheritance
+                // chain so an overridden base field remains eligible for a finding.
+                let effective = lineage.iter().find_map(|class_scope| {
+                    self.scopes[*class_scope]
+                        .names
+                        .get(name)
+                        .and_then(|bindings| bindings.last())
+                        .copied()
+                });
+                if let Some(id) = effective
+                    && matches!(
+                        self.symbols[id].binding,
+                        Binding::Variable(..) | Binding::Import(_)
+                    )
+                {
+                    self.read.insert(id);
+                }
                 if name != "__call__" {
                     return Some(value);
                 }
@@ -10008,14 +17461,19 @@ impl<'a> Graph<'a> {
         let hook = self.local(file, "__getattr__", END);
         let mut lazy_members = BTreeMap::new();
         if let Some(hook) = hook {
-            let fallback = self.lazy_dispatch(hook, END, |name, scope, body, argument| {
-                if !name.starts_with('_') && self.local(file, name, END).is_none() {
-                    lazy_members
-                        .entry(name)
-                        .or_insert_with(|| Self::lazy_branch(scope, body, argument));
-                }
-                None
-            });
+            let fallback = if self
+                .module_member_write(&self.files[file].module, "__getattr__", (file, END))
+                .is_some()
+            {
+                LazyMember::Unknown
+            } else {
+                self.lazy_dispatch(hook, END, |name, branch| {
+                    if !name.starts_with('_') && self.local(file, name, END).is_none() {
+                        lazy_members.entry(name).or_insert(branch);
+                    }
+                    None
+                })
+            };
             if !matches!(fallback, LazyMember::Missing) {
                 self.scope_issue(
                     file,
@@ -10030,27 +17488,33 @@ impl<'a> Graph<'a> {
             .iter()
             .filter(|(name, _)| !name.starts_with('_'))
             .filter_map(|(&name, bindings)| {
-                bindings.last().map(|&id| (name, self.symbols[id].name.at))
+                bindings
+                    .last()
+                    .map(|&id| (name, self.symbols[id].name.at, id))
             })
             .collect();
         let initialization_imports = OnceCell::new();
-        let mut members: Vec<_> = names
-            .into_iter()
-            .map(|(name, at)| {
-                self.module_member_at(
-                    &self.files[file].module,
-                    name,
-                    END,
-                    (file, END),
-                    ModuleMemberAccess::Export {
-                        at,
-                        initialization_edges,
-                        initialization_imports: &initialization_imports,
-                    },
-                    0,
-                )
-            })
-            .collect();
+        let mut members = Vec::with_capacity(names.len());
+        for (name, at, binding) in names {
+            if matches!(
+                self.symbols[binding].binding,
+                Binding::Variable(..) | Binding::Import(_)
+            ) {
+                self.read.insert(binding);
+            }
+            members.push(self.module_member_at(
+                &self.files[file].module,
+                name,
+                END,
+                (file, END),
+                ModuleMemberAccess::Export {
+                    at,
+                    initialization_edges,
+                    initialization_imports: &initialization_imports,
+                },
+                0,
+            ));
+        }
         if self.files[file].is_package {
             // Dotted imports can attach public children without a lexical
             // binding in the package. A child found only on disk is absent.
@@ -10195,6 +17659,23 @@ impl<'a> Graph<'a> {
         access: (ScopeId, Location),
         mode: ModuleMemberAccess<'_>,
     ) -> Value {
+        if !self.files[file].is_runtime_module() {
+            if let Some(write) = self.module_global_write(file, name, END, access) {
+                return self.module_global_value(access.0, access.1, write);
+            }
+            if let Some(binding) = self.local(file, name, END)
+                && !matches!(self.symbols[binding].binding, Binding::Deleted)
+            {
+                return self.binding(binding, END, 0);
+            }
+            if let Some(hook) = self.local(file, "__getattr__", END)
+                && let LazyMember::Branch(branch) = self.lazy_lookup(hook, name, END)
+            {
+                self.read.insert(hook);
+                return self.execute_lazy_branch(file, &branch);
+            }
+            return Value::Unknown;
+        }
         if let ModuleMember::Lazy(hook, branch) =
             self.selected_module_member(file, name, END, access, mode)
         {
@@ -10211,27 +17692,200 @@ impl<'a> Graph<'a> {
         initialization_edges: &[Vec<ScopeId>],
     ) -> Vec<Edge> {
         let mut exports = Vec::new();
-        for file in 0..self.files.len() {
+        let mut package_surfaces = Vec::new();
+        let mut lazy_exports = Vec::new();
+        let mut lazy_attach_all = BTreeSet::new();
+        if self.phase03 {
+            for (file, source) in self.files.iter().enumerate() {
+                if !source.is_runtime_module() {
+                    continue;
+                }
+                let (mut found, generated_all) = self.lazy_public_api_exports(file);
+                lazy_exports.append(&mut found);
+                if generated_all {
+                    lazy_attach_all.insert(file);
+                }
+            }
+        }
+        for (file, source) in self.files.iter().enumerate() {
+            if source.is_stub() {
+                continue;
+            }
             let initialization_imports = OnceCell::new();
-            if let Some(all) = self.local(file, "__all__", END) {
-                let value = self.binding(all, END, 0);
-                if let Value::Sequence(export_names) = value {
-                    for export in export_names {
-                        let Value::Text(export) = export else {
-                            self.issue(
-                                file,
-                                self.symbols[all].name.at,
-                                "opaque_exports",
-                                "public exports must be literal names",
-                            );
-                            continue;
-                        };
+            let all = self.local(file, "__all__", END);
+            let edit = self.files[file]
+                .facts
+                .named_export_edit
+                .as_ref()
+                .filter(|edit| {
+                    all.is_some_and(|all| {
+                        position(self.symbols[all].name.at) == position(edit.binding)
+                    })
+                });
+            let bounded_package_surface = self.phase03
+                && self.files[file].is_package
+                && (all.is_none() || edit.is_some())
+                && self.bounded_package_public_surface(file, edit.map(|edit| edit.read), false);
+            let relative_package_surface = self.phase03
+                && self.files[file].is_package
+                && all.is_none()
+                && !bounded_package_surface
+                && self.bounded_package_public_surface(file, None, true);
+            if bounded_package_surface {
+                package_surfaces.push(Export {
+                    scope: file,
+                    at: Location { line: 1, column: 1 },
+                    kind: "public_export",
+                    value: Value::Module(file),
+                });
+            }
+            if self.phase03 && self.files[file].is_package && (all.is_none() || edit.is_some()) {
+                let public_names: Vec<_> = self.scopes[file]
+                    .names
+                    .keys()
+                    .filter(|name| !name.starts_with('_'))
+                    .map(|name| (*name).to_owned())
+                    .collect();
+                for name in public_names {
+                    let Some(bindings) = self.scopes[file].names.get(name.as_str()) else {
+                        continue;
+                    };
+                    let latest = bindings.last().copied();
+                    let has_class_binding = bindings.iter().any(|&target| {
+                        self.symbols[target].scope == file
+                            && matches!(self.symbols[target].binding,
+                                Binding::Definition(definition, _)
+                                    if definition.kind == DefinitionKind::Class)
+                    });
+                    let literal_binding = latest.filter(|&target| {
+                        matches!(self.symbols[target].binding,
+                            Binding::Variable(Some(value), _)
+                                if closures::inert_default(value)
+                                    || matches!(&value.kind, ExpressionKind::Sequence { items, .. }
+                                        if items.iter().all(closures::inert_default)))
+                    });
+                    if let Some(target) = literal_binding {
+                        self.read.insert(target);
+                        self.edge(file, target, "public_export", "possible");
+                    }
+                    let relative_member = relative_package_surface
+                        && latest.is_some_and(|target| match self.symbols[target].binding {
+                            Binding::Definition(..) => true,
+                            Binding::Import(import) => {
+                                import.level > 0 && import.member.as_deref() == Some(name.as_str())
+                            }
+                            _ => false,
+                        });
+                    if !bounded_package_surface && (has_class_binding || relative_member) {
+                        let value = self.external_member(
+                            file,
+                            &name,
+                            (file, END),
+                            ModuleMemberAccess::Export {
+                                at: Location { line: 1, column: 1 },
+                                initialization_edges,
+                                initialization_imports: &initialization_imports,
+                            },
+                        );
+                        if !matches!(value, Value::Unknown) {
+                            if relative_member {
+                                self.read.extend(latest);
+                            }
+                            package_surfaces.push(Export {
+                                scope: file,
+                                at: Location { line: 1, column: 1 },
+                                kind: "public_export",
+                                value,
+                            });
+                        }
+                    }
+                }
+            }
+            if self.files[file].is_package && all.is_none() && self.bounded_wildcard_package(file) {
+                let public_bindings: Vec<_> = self.scopes[file]
+                    .names
+                    .iter()
+                    .filter(|(name, _)| !name.starts_with('_'))
+                    .filter_map(|(_, ids)| ids.last().copied())
+                    .collect();
+                for binding in public_bindings {
+                    let at = self.symbols[binding].name.at;
+                    let target = match self.symbols[binding].binding {
+                        Binding::Definition(..) => binding,
+                        Binding::Import(import)
+                            if import.wildcard_member
+                                && within_package(&import.module, &self.files[file].module) =>
+                        {
+                            // A proven package submodule supplies its own API. Helpers
+                            // re-imported by the submodule remain governed by their owner.
+                            let Some(&provider) = self.modules.get(import.module.as_str()) else {
+                                continue;
+                            };
+                            let Some(member) = self.local(provider, &import.local.text, END) else {
+                                continue;
+                            };
+                            if !matches!(self.symbols[member].binding, Binding::Definition(..))
+                                || !matches!(self.binding(binding, END, 0),
+                                    Value::Callable(invocation) if invocation.target == member && !invocation.verified)
+                            {
+                                continue;
+                            }
+                            member
+                        }
+                        _ => continue,
+                    };
+                    if matches!(self.symbols[target].binding, Binding::Definition(definition, _)
+                        if matches!(definition.kind, DefinitionKind::Function | DefinitionKind::Coroutine)
+                            && closures::passive_definition(definition) && !definition.is_generator)
+                    {
+                        package_surfaces.push(Export {
+                            scope: file,
+                            at,
+                            kind: "public_export",
+                            value: Value::Callable(Invocation::ordinary(target)),
+                        });
+                    }
+                }
+            }
+            if let Some(all) = all
+                && !lazy_attach_all.contains(&file)
+            {
+                if let Some(names) = self.runtime_all_names(file) {
+                    let ordered_names = self
+                        .runtime_all_names_in_order(file)
+                        .unwrap_or_else(|| names.iter().cloned().collect());
+                    #[cfg(test)]
+                    self.public_api_export_names
+                        .insert(self.files[file].module.clone(), ordered_names.clone());
+                    for (index, export) in ordered_names.into_iter().enumerate() {
                         let access = (file, END);
                         let mode = ModuleMemberAccess::Export {
                             at: self.symbols[all].name.at,
                             initialization_edges,
                             initialization_imports: &initialization_imports,
                         };
+                        if let Some(binding) = self.local(file, &export, END)
+                            && matches!(
+                                self.symbols[binding].binding,
+                                Binding::Variable(..) | Binding::Import(_)
+                            )
+                        {
+                            self.read.insert(binding);
+                        }
+                        if self.phase03
+                            && !self.files[file].is_package
+                            && edit.is_some_and(|edit| index >= edit.first_added)
+                            && !self.exposed_export_lists.contains(&file)
+                            && !self.scopes[file].open_wildcard
+                            && self.local(file, "__getattr__", END).is_none()
+                            && self.local(file, &export, END).is_none()
+                            && !self.has_module_binding_write(file, "__all__")
+                            && !self.has_module_binding_write(file, &export)
+                        {
+                            // The append itself succeeds even when the attribute
+                            // is absent. A real star import still checks each name.
+                            continue;
+                        }
                         let value = self.external_member(file, &export, access, mode);
                         match value {
                             Value::Unknown => self.issue(
@@ -10249,12 +17903,49 @@ impl<'a> Graph<'a> {
                         }
                     }
                 } else {
-                    self.issue(
-                        file,
-                        self.symbols[all].name.at,
-                        "opaque_exports",
-                        "public exports must be a literal sequence",
-                    );
+                    // An opaque export list may name any binding in this
+                    // module. Treat each resolvable binding as a possible
+                    // API root so that it and its callees cannot be reported
+                    // dead while retaining findings in unrelated modules.
+                    let names: Vec<_> = self
+                        .opaque_runtime_all_candidate_names(file, all)
+                        .map(|names| names.into_iter().collect())
+                        .unwrap_or_else(|| {
+                            self.scopes[file]
+                                .names
+                                .keys()
+                                .filter(|name| **name != "__all__")
+                                .map(|name| (*name).to_owned())
+                                .collect()
+                        });
+                    for name in names {
+                        if let Some(binding) = self.local(file, &name, END)
+                            && matches!(
+                                self.symbols[binding].binding,
+                                Binding::Variable(..) | Binding::Import(_)
+                            )
+                        {
+                            self.read.insert(binding);
+                        }
+                        let value = self.external_member(
+                            file,
+                            &name,
+                            (file, END),
+                            ModuleMemberAccess::Export {
+                                at: self.symbols[all].name.at,
+                                initialization_edges,
+                                initialization_imports: &initialization_imports,
+                            },
+                        );
+                        if !matches!(value, Value::Unknown | Value::OpaqueNamespace) {
+                            package_surfaces.push(Export {
+                                scope: file,
+                                at: self.symbols[all].name.at,
+                                kind: OPAQUE_EXPORT_CANDIDATE,
+                                value,
+                            });
+                        }
+                    }
                 }
             }
             let aliases: Vec<_> = self.scopes[file]
@@ -10287,6 +17978,12 @@ impl<'a> Graph<'a> {
                         0,
                     )
                 } else {
+                    if matches!(
+                        self.symbols[alias].binding,
+                        Binding::Variable(..) | Binding::Import(_)
+                    ) {
+                        self.read.insert(alias);
+                    }
                     self.binding(alias, END, 0)
                 };
                 match value {
@@ -10308,6 +18005,11 @@ impl<'a> Graph<'a> {
             }
         }
         self.retain_exports(exports, initialization_edges, "certain");
+        self.retain_exports(package_surfaces, initialization_edges, "possible");
+        self.retain_exports(lazy_exports, initialization_edges, "possible");
+        if self.phase03 {
+            self.retain_documentation_and_stubs(initialization_edges);
+        }
 
         let mut roots = Vec::new();
         for id in 0..self.symbols.len() {
@@ -10321,16 +18023,33 @@ impl<'a> Graph<'a> {
             let scope = symbol.scope;
             let file = &self.files[self.scopes[scope].file];
             let full_name = self.full_name(id);
-            let mut qualifiers = vec![(
+            let parent = self.scopes[scope].owner;
+            let method = self.phase03
+                && !self.is_class(id)
+                && parent.is_some_and(|parent| self.is_class(parent));
+            let mut qualifiers: Vec<(String, String)> = vec![(
                 "type".into(),
                 if self.is_class(id) {
                     "class"
+                } else if method {
+                    "method"
                 } else {
                     "function"
                 }
                 .into(),
             )];
-            if let Some(parent) = self.scopes[scope].owner {
+            if let Some(parent) = parent
+                && (!self.phase03 || self.is_class(parent))
+            {
+                if method {
+                    qualifiers.push((
+                        "method_display_name".into(),
+                        format!(
+                            "{}.{}",
+                            self.symbols[parent].name.text, definition.name.text
+                        ),
+                    ));
+                }
                 qualifiers.push(("parent_name".into(), self.symbols[parent].name.text.clone()));
                 qualifiers.push(("parent_full_name".into(), self.full_name(parent)));
                 qualifiers.push(("parent_module".into(), file.module.clone()));
@@ -10371,18 +18090,68 @@ impl<'a> Graph<'a> {
                     }
                 }
             }
-            if entrypoints.iter().any(|selector| {
+            let legacy_module = self
+                .discovery
+                .and_then(|project| project.selected_package_prefix())
+                .and_then(|package| {
+                    let suffix = file.module.strip_prefix(package)?;
+                    if suffix.is_empty() {
+                        Some("__init__")
+                    } else {
+                        suffix.strip_prefix('.')
+                    }
+                });
+            let legacy_qualifiers = legacy_module.map(|module| {
+                let names = |value: &str| {
+                    value
+                        .strip_prefix(file.module.as_str())
+                        .map(|suffix| format!("{module}{suffix}"))
+                };
+                let qualifiers = qualifiers
+                    .iter()
+                    .map(|(key, value)| {
+                        let alias = match key.as_str() {
+                            "parent_module" => Some(module.to_owned()),
+                            "parent_full_name" => names(value),
+                            _ => None,
+                        };
+                        (key.clone(), alias.unwrap_or_else(|| value.clone()))
+                    })
+                    .collect::<Vec<_>>();
+                (
+                    module,
+                    names(&full_name).expect("definition is qualified by its module"),
+                    qualifiers,
+                )
+            });
+            if let Some(selector) = entrypoints.iter().find(|selector| {
                 selector.matches(
                     &file.path,
                     &file.module,
                     &definition.name.text,
                     &full_name,
                     &qualifiers,
-                )
+                    self.phase03,
+                ) || legacy_qualifiers
+                    .as_ref()
+                    .is_some_and(|(module, full_name, qualifiers)| {
+                        selector.matches(
+                            &file.path,
+                            module,
+                            &definition.name.text,
+                            full_name,
+                            qualifiers,
+                            self.phase03,
+                        )
+                    })
             }) {
+                if self.phase03 {
+                    self.entrypoint_suppressions
+                        .insert(id, selector.suppression.clone());
+                }
                 roots.push(Edge {
                     target: id,
-                    kind: "configured_entrypoint",
+                    kind: CONFIGURED_ENTRYPOINT,
                     certainty: "certain",
                 });
                 if self.is_class(id) {
@@ -10397,6 +18166,57 @@ impl<'a> Graph<'a> {
             }
         }
         roots
+    }
+
+    fn bounded_package_public_surface(
+        &self,
+        file: ScopeId,
+        named_read: Option<Location>,
+        allow_relative_imports: bool,
+    ) -> bool {
+        !self.scopes[file].body.is_empty()
+            && self.scopes[file].body.iter().all(|statement| match &statement.kind {
+            StatementKind::Evaluate(value) => {
+                matches!(value.kind, ExpressionKind::Text(_))
+                    || named_read.is_some_and(|at| position(at) == position(statement.at))
+            }
+            StatementKind::Assign {
+                names,
+                value: Some(value),
+                annotation: None,
+            } => {
+                names.len() == 1
+                    && (closures::inert_default(value)
+                        || named_read.is_some()
+                            && matches!(&value.kind, ExpressionKind::Sequence { items, .. }
+                        if items.iter().all(closures::inert_default)))
+            }
+            StatementKind::Define(definition) => {
+                definition.kind == DefinitionKind::Class
+                    || definition.kind == DefinitionKind::Function
+                        && !definition.is_generator
+                        && closures::passive_definition(definition)
+                        && matches!(body_without_docstring(definition), [Statement {
+                            kind: StatementKind::Return(Some(value)), ..
+                        }] if closures::inert_default(value)
+                            || matches!(&value.kind, ExpressionKind::Name(name)
+                                if self.local(file, name, END).is_some_and(|id| {
+                                    matches!(self.symbols[id].binding, Binding::Variable(Some(value), _)
+                                        if closures::inert_default(value))
+                                        && !self.has_module_binding_write(file, name)
+                                })))
+            }
+            StatementKind::Import(import) if allow_relative_imports => {
+                import.level > 0
+                    && !import.module.is_empty()
+                    && import.member.is_some()
+                    && self.import_module(file, import).is_some_and(|source| {
+                        self.modules.get(source.as_str())
+                            .is_some_and(|&provider| !self.files[provider].is_package)
+                    })
+            }
+            _ => false,
+            })
     }
 
     fn verification_evidence(
@@ -10627,7 +18447,10 @@ impl<'a> Graph<'a> {
                 {
                     continue;
                 }
-                if !possible && edge.kind == "fastapi_lifespan" && edge.certainty == "possible" {
+                if !possible
+                    && matches!(edge.kind, "fastapi_lifespan" | futures::DISPATCH)
+                    && edge.certainty == "possible"
+                {
                     reach
                         .optional_framework_callbacks
                         .insert((edge.target, edge.kind));
@@ -10651,16 +18474,32 @@ impl<'a> Graph<'a> {
                     self.open_fastapi_effects(effects, reach, &mut pending);
                 }
                 reach.evidence.insert((edge.target, edge.kind, certainty));
-                if edge.kind == "django_configured_class_declaration" {
+                if matches!(
+                    edge.kind,
+                    "django_configured_class_declaration" | closed_type_registry::ABI_CONTRACT
+                ) {
                     continue;
                 }
                 reach.symbols.insert(edge.target);
                 if matches!(
                     edge.kind,
                     "type_reference"
+                        | read_only_registry::MEMBER_READ
+                        | closed_type_registry::OWNER
+                        | closed_type_registry::TARGET
+                        | closed_type_registry::REFLECTED_MEMBER
+                        | closed_type_registry::INSPECTED_MEMBER
+                        | closed_type_registry::DIRECTORY_MEMBER
+                        | closed_type_registry::SUBCLASS_DECLARATION
+                        | OPAQUE_CALLBACK_ARGUMENT
+                        | local_namespaces::GLOBAL_NAMESPACE_REFERENCE
+                        | "subclass_discovery"
                         | "code_reference"
+                        | cog::OUTPUT
                         | "metaclass_creation"
                         | "generator_creation"
+                        | callback_registries::DECLARATION
+                        | dotted_registry::TARGET
                         | "flask_factory_failed_call"
                         | "flask_initializer_failed_call"
                         | "django_settings_failed_initializer_call"
@@ -10687,8 +18526,10 @@ impl<'a> Graph<'a> {
                         | "django_relationship_field_declaration"
                         | "django_model_field_converter_declaration"
                         | frameworks::CLASS_ATTRIBUTE_DECLARATION
+                        | class_protocols::CALLBACK_METADATA
                         | frameworks::BUILTIN_OVERRIDE_DECLARATION
                         | frameworks::STDLIB_PROTOCOL_DECLARATION
+                        | futures::ATTACHMENT
                 ) {
                     continue;
                 }
@@ -10847,9 +18688,10 @@ impl<'a> Graph<'a> {
     fn verification_edges(
         &self,
         reach: &Reachability,
-        roots: &BTreeSet<SymbolId>,
+        verification: &Verification,
     ) -> VecDeque<Edge> {
-        let mut pending: VecDeque<_> = roots
+        let mut pending: VecDeque<_> = verification
+            .roots
             .iter()
             .map(|&target| Edge {
                 target,
@@ -10857,6 +18699,11 @@ impl<'a> Graph<'a> {
                 certainty: "possible",
             })
             .collect();
+        pending.extend(verification.cog_roots.iter().map(|&target| Edge {
+            target,
+            kind: cog::OUTPUT,
+            certainty: "possible",
+        }));
         pending.extend(reach.scopes.iter().flat_map(|&scope| {
             self.scopes[scope]
                 .edges
@@ -10938,24 +18785,31 @@ impl<'a> Graph<'a> {
             converged = false;
         }
         let mut verification = Verification::default();
-        if let Some(snapshot) = snapshot {
-            let baseline = reach.symbols.clone();
-            if !self.configuration_roots(snapshot, &mut verification) {
-                self.issues.push(grep_verification::evidence_limit());
-            }
+        let baseline = snapshot.map(|_| reach.symbols.clone());
+        if let Some(snapshot) = snapshot
+            && (!self.configuration_roots(snapshot, &mut verification)
+                || !self.collect_cog_roots(snapshot, &mut verification))
+        {
+            self.issues.push(grep_verification::evidence_limit());
+        }
+        if self.resolve_dynamic_calls {
+            // Edges resolved directly from selected Python source also affect
+            // coverage when the report does not need a grep snapshot.
             if let Some(mut static_only) = static_reach.take() {
-                let pending = self.verification_edges(&static_only, &verification.roots);
+                let pending = self.verification_edges(&static_only, &verification);
                 if pending.is_empty()
                     || self.traverse(&mut static_only, pending, &class_bodies, true, true)
                 {
                     static_reach = Some(static_only);
                 }
             }
-            let pending = self.verification_edges(&reach, &verification.roots);
+            let pending = self.verification_edges(&reach, &verification);
             if !pending.is_empty() && !self.traverse(&mut reach, pending, &class_bodies, true, true)
             {
                 converged = false;
             }
+        }
+        if let Some(baseline) = baseline {
             for &(scope, target, line, column) in &self.dynamic_references {
                 if reach.scopes.contains(&scope) && reach.symbols.contains(&target) {
                     if !baseline.contains(&target) {
@@ -10969,15 +18823,159 @@ impl<'a> Graph<'a> {
                     ));
                 }
             }
-            verification.rescued_count = verification.roots.difference(&baseline).count();
+            verification.rescued_count = verification
+                .roots
+                .union(&verification.cog_roots)
+                .filter(|target| !baseline.contains(target))
+                .count();
             verification.transitive = reach
                 .symbols
                 .difference(&baseline)
-                .filter(|target| !verification.roots.contains(target))
+                .filter(|target| {
+                    !verification.roots.contains(target) && !verification.cog_roots.contains(target)
+                })
                 .copied()
                 .collect();
         }
         (reach, static_reach, verification, converged)
+    }
+
+    fn unrooted_method_callables(
+        &self,
+        reachable_symbols: &BTreeSet<SymbolId>,
+    ) -> BTreeSet<SymbolId> {
+        // Start with methods referenced by static calls and follow their
+        // callees. Skip symbols that already have a path from a root.
+        let mut pending: Vec<_> = self
+            .scopes
+            .iter()
+            .flat_map(|scope| &scope.edges)
+            .filter_map(|edge| {
+                let target = &self.symbols[edge.target];
+                (matches!(edge.kind, "direct_call" | literal_mapping::CALL)
+                    && self.scopes[target.scope]
+                        .owner
+                        .is_some_and(|owner| self.is_class(owner)))
+                .then_some(edge.target)
+            })
+            .collect();
+        let mut referenced = BTreeSet::new();
+        while let Some(target) = pending.pop() {
+            if reachable_symbols.contains(&target) || !referenced.insert(target) {
+                continue;
+            }
+            if let Binding::Definition(_, body) = self.symbols[target].binding {
+                pending.extend(self.scopes[body].edges.iter().filter_map(|edge| {
+                    matches!(edge.kind, "direct_call" | literal_mapping::CALL)
+                        .then_some(edge.target)
+                }));
+            }
+        }
+        referenced
+    }
+
+    fn package_call_declarations(&self, reach: &Reachability) -> BTreeSet<SymbolId> {
+        let Some(discovery) = self.discovery.filter(|_| self.phase03) else {
+            return BTreeSet::new();
+        };
+        let packages: Vec<_> = self
+            .files
+            .iter()
+            .map(|file| {
+                if !discovery.package_reference_boundary(&file.path) {
+                    return None;
+                }
+                file.module.match_indices('.').find_map(|(end, _)| {
+                    self.modules
+                        .get(&file.module[..end])
+                        .copied()
+                        .filter(|&root| self.files[root].is_package)
+                })
+            })
+            .collect();
+        let mut calls: BTreeMap<SymbolId, Vec<SymbolId>> = BTreeMap::new();
+        for (scope, row) in self.scopes.iter().enumerate() {
+            if reach.scopes.contains(&scope) || row.parent != Some(row.file) {
+                continue;
+            }
+            let Some(package) = packages[row.file] else {
+                continue;
+            };
+            let Some(caller) = row.owner.filter(|&id| self.plain_package_function(id)) else {
+                continue;
+            };
+            for edge in &row.edges {
+                let target = &self.symbols[edge.target];
+                if edge.kind == "direct_call"
+                    && edge.certainty == "certain"
+                    && !reach.symbols.contains(&edge.target)
+                    && target.scope < self.files.len()
+                    && packages[target.scope] == Some(package)
+                    && self.plain_package_function(edge.target)
+                {
+                    calls.entry(caller).or_default().push(edge.target);
+                }
+            }
+        }
+
+        // A closed cycle of dormant callers has no independent reference.
+        // Follow chains from callers outside such cycles. Same-file edges
+        // participate in the traversal, but only sibling calls retain a declaration.
+        let called: BTreeSet<_> = calls.values().flatten().copied().collect();
+        let mut pending: Vec<_> = calls
+            .keys()
+            .copied()
+            .filter(|caller| !called.contains(caller))
+            .collect();
+        let mut visited = BTreeSet::new();
+        let mut retained = BTreeSet::new();
+        while let Some(caller) = pending.pop() {
+            if !visited.insert(caller) {
+                continue;
+            }
+            for &target in calls.get(&caller).into_iter().flatten() {
+                if self.symbols[caller].scope != self.symbols[target].scope {
+                    retained.insert(target);
+                }
+                pending.push(target);
+            }
+        }
+        retained
+    }
+
+    fn plain_package_function(&self, id: SymbolId) -> bool {
+        matches!(self.symbols[id].binding, Binding::Definition(def, _)
+            if def.kind == DefinitionKind::Function && def.decorators.is_empty())
+    }
+
+    fn report_unvalidated_passive_parameter_calls(&mut self, reach: &Reachability) {
+        for pending in std::mem::take(&mut self.passive_parameter_calls) {
+            if !reach.scopes.contains(&pending.scope) {
+                continue;
+            }
+            let valid = self
+                .direct_arguments
+                .get(&pending.owner)
+                .is_some_and(|calls| {
+                    !calls.is_empty()
+                        && calls.iter().all(|call| {
+                            call.arguments_bound
+                                && match call.values.get(&pending.parameter) {
+                                    None => true,
+                                    Some(Value::Text(value)) => value == &pending.expected,
+                                    Some(_) => false,
+                                }
+                        })
+                });
+            if !valid {
+                self.scope_issue(
+                    pending.scope,
+                    pending.at,
+                    "unresolved_call",
+                    "a defaulted importlib module parameter has an unbounded caller value",
+                );
+            }
+        }
     }
 
     fn finish(
@@ -10986,6 +18984,8 @@ impl<'a> Graph<'a> {
         mut possible_roots: Vec<Edge>,
         snapshot: Option<&grep_verification::Snapshot>,
         templates: Option<&TemplateProject<'_>>,
+        partial_sources: bool,
+        changed_file_report: bool,
     ) -> Analysis {
         // Declaration hints retain only the definition in the compatibility
         // report. Leave them out of the execution graph and parameter analysis.
@@ -10998,6 +18998,9 @@ impl<'a> Graph<'a> {
                 true
             }
         });
+        if self.phase03 {
+            self.resolve_loaded_module_registrations();
+        }
         self.resolve_class_invocations();
         self.resolve_django_global_signals(&roots, &possible_roots);
         let (mut reach, mut static_reach, mut verification, mut converged) =
@@ -11035,10 +19038,17 @@ impl<'a> Graph<'a> {
         if !converged {
             self.issues.push(framework_limit());
         }
-        self.report_unbound_receiver_calls(&reach);
+        if self.phase03 {
+            self.report_unvalidated_passive_parameter_calls(&reach);
+        }
+        let unresolved_receiver_calls = self.report_unbound_receiver_calls(&reach);
+        self.report_unmodeled_registry_reads(&reach);
         self.report_fresh_field_calls(&reach);
         self.report_constructor_hook_stores(&reach);
         self.report_source_provider_calls(&reach);
+        self.report_unmodeled_subclass_stores(&reach);
+        self.report_unresolved_factory_method_calls(&reach);
+        self.report_unproved_module_proxies(&reach);
         self.report_escaped_flask_login_mutators(&reach);
         self.issues
             .extend(
@@ -11051,6 +19061,7 @@ impl<'a> Graph<'a> {
         self.report_fastapi_coverage(&reach);
         let fastapi_route_contracts = self.report_fastapi_signatures(&reach);
         if self.phase03 {
+            self.report_future_exception_continuations(&reach);
             self.report_django_startup_coverage(&reach);
             self.retain_django_ready_signal_imports(&mut reach);
             self.report_django_global_signals(&reach);
@@ -11062,6 +19073,15 @@ impl<'a> Graph<'a> {
             self.remove_proven_django_command_option_diagnostics(&reach);
             self.report_django_middleware_calls(&reach);
             self.report_log_record_calls(&reach);
+            self.retain_literal_global_reads(&mut reach);
+            self.retain_wildcard_reads(&mut reach);
+            self.check_literal_stdlib_wrapper_calls(&reach);
+            self.report_stdlib_logging_calls(&reach);
+            self.retain_source_class_fields(&mut reach);
+            self.retain_discovered_subclasses(&mut reach);
+            self.retain_caller_frame_reads(&reach);
+            self.report_literal_mapping_reads(&reach);
+            self.report_unproved_registry_writers(&reach);
             self.report_django_widget_data_gets(&reach);
             self.report_flask_parameter_hooks(&reach);
         }
@@ -11076,12 +19096,107 @@ impl<'a> Graph<'a> {
         self.report_fastapi_websocket_query_failures(&reach);
         #[cfg(test)]
         let fastapi_initializer_evidence = self.fastapi_initializer_evidence(&reach);
+        let mut imported_declarations = BTreeSet::new();
+        for (&alias, &target) in &self.grep_import_declarations {
+            let symbol = &self.symbols[alias];
+            if self.read.contains(&alias)
+                || reach.symbols.contains(&target)
+                || !reach.scopes.contains(&symbol.scope)
+            {
+                continue;
+            }
+            if verification.evidence.len() >= grep_verification::MAX_EVIDENCE {
+                self.issues.push(grep_verification::evidence_limit());
+                break;
+            }
+            imported_declarations.insert(target);
+            verification.evidence.push(self.verification_evidence(
+                target,
+                &self.files[self.scopes[symbol.scope].file].path,
+                symbol.name.at,
+                "imported_symbol",
+            ));
+        }
+        verification.rescued_count += imported_declarations.len();
+        let package_call_declarations = self.package_call_declarations(&reach);
         let Reachability {
             scopes: reachable_scopes,
             symbols: reachable_symbols,
-            evidence,
+            mut evidence,
+            source_dispatch_callers,
             ..
         } = reach;
+        let reached_fallbacks: BTreeSet<_> = evidence
+            .iter()
+            .filter_map(|&(id, kind, _)| {
+                (kind == "direct_call" && self.optional_import_fallbacks.contains_key(&id))
+                    .then_some(id)
+            })
+            .collect();
+        evidence.extend(
+            reached_fallbacks
+                .into_iter()
+                .map(|id| (id, OPTIONAL_IMPORT_FALLBACK, "possible")),
+        );
+        // Coverage can omit diagnostics in dormant code. A claim about all
+        // static references still needs the bindings in those scopes.
+        let can_rule_out_references = self.phase03
+            && !partial_sources
+            && !unresolved_receiver_calls
+            && !self
+                .issues
+                .iter()
+                .any(|issue| !super::is_local_public_api_issue(issue))
+            && !self
+                .scope_issues
+                .iter()
+                .any(|(_, issue)| !super::is_local_public_api_issue(issue));
+        let issue_paths: BTreeSet<_> = self
+            .issues
+            .iter()
+            .filter(|issue| !super::is_local_public_api_issue(issue))
+            .map(|issue| issue.path.clone())
+            .collect();
+        let scope_issue_files: BTreeSet<_> = self
+            .scope_issues
+            .iter()
+            .filter(|(_, issue)| !super::is_local_public_api_issue(issue))
+            .map(|(scope, _)| self.scopes[*scope].file)
+            .collect();
+        let mut unrooted_references = BTreeMap::<_, bool>::new();
+        if self.phase03 {
+            for edge in self.scopes.iter().flat_map(|scope| &scope.edges) {
+                if !reachable_symbols.contains(&edge.target) {
+                    // Record whether any static reference is a direct call.
+                    *unrooted_references.entry(edge.target).or_default() |=
+                        matches!(edge.kind, "direct_call" | literal_mapping::CALL);
+                }
+            }
+            // A from-import references the source binding even if its local
+            // alias is unread. Unknown rebinding order rules out a no-refs
+            // decision for each definition of the imported name.
+            for symbol in &self.symbols {
+                if let Binding::Import(import) = symbol.binding
+                    && let Some(member) = &import.member
+                    && let Some(module) = self.import_module(self.scopes[symbol.scope].file, import)
+                    && let Some(&file) = self.modules.get(module.as_str())
+                    && let Some(bindings) = self.scopes[file].names.get(member.as_str())
+                {
+                    for &id in bindings {
+                        if !reachable_symbols.contains(&id)
+                            && matches!(self.symbols[id].binding, Binding::Definition(..))
+                        {
+                            unrooted_references.entry(id).or_default();
+                        }
+                    }
+                }
+            }
+        }
+        let unrooted_method_callables = if self.phase03 {
+            self.unrooted_method_callables(&reachable_symbols)
+        } else {
+            BTreeSet::new()
+        };
         let django_class_declarations: BTreeSet<_> = evidence
             .iter()
             .filter_map(|&(target, kind, _)| {
@@ -11091,7 +19206,10 @@ impl<'a> Graph<'a> {
         let independently_retained: BTreeSet<_> = evidence
             .iter()
             .filter_map(|&(target, kind, _)| {
-                if matches!(kind, "direct_call" | "grep_dynamic_call" | "type_reference") {
+                if matches!(
+                    kind,
+                    "direct_call" | literal_mapping::CALL | "grep_dynamic_call" | "type_reference"
+                ) {
                     return None;
                 }
                 if is_runtime_execution_edge(kind)
@@ -11105,10 +19223,12 @@ impl<'a> Graph<'a> {
                 Some(target)
             })
             .collect();
-        for call in self
+        for (call, text_receiver) in self
             .parameter_calls
             .iter()
-            .filter(|call| reachable_scopes.contains(&call.scope))
+            .map(|call| (call, false))
+            .chain(self.text_parameter_calls.iter().map(|call| (call, true)))
+            .filter(|(call, _)| reachable_scopes.contains(&call.scope))
         {
             let parameter = &self.symbols[call.parameter];
             let owner = self.scopes[parameter.scope]
@@ -11123,27 +19243,77 @@ impl<'a> Graph<'a> {
                 .peekable();
             let finite = !independently_retained.contains(&owner)
                 && callers.peek().is_some()
-                && callers.all(|callsite| {
-                    matches!(
-                        callsite.values.get(&parameter.name.text),
-                        Some(Value::Callable(_))
-                    )
+                && callers.all(|callsite| match callsite.values.get(&parameter.name.text) {
+                    Some(Value::Text(_)) if text_receiver => callsite.arguments_bound,
+                    Some(Value::Callable(_) | Value::ConstantFunction) => !text_receiver,
+                    _ => false,
                 });
-            if !finite && !self.pydantic_resolves_handler(call, owner, &evidence, &reachable_scopes)
+            if !finite
+                && (text_receiver
+                    || !self.pydantic_resolves_handler(call, owner, &evidence, &reachable_scopes))
             {
                 self.issues.push(
                     Issue::new(
                         "unresolved_call",
                         &self.files[self.scopes[call.scope].file].path,
-                        "callable parameter is outside the bounded model",
+                        if text_receiver {
+                            "string method receiver is outside the bounded model"
+                        } else {
+                            "callable parameter is outside the bounded model"
+                        },
                     )
                     .at(call.at),
                 );
             }
         }
 
+        for call in self
+            .dictionary_parameter_reads
+            .iter()
+            .filter(|call| reachable_scopes.contains(&call.scope))
+        {
+            let parameter = &self.symbols[call.parameter];
+            let owner = self.scopes[parameter.scope]
+                .owner
+                .expect("parameter has an owner");
+            let mut callers = self
+                .direct_arguments
+                .get(&owner)
+                .into_iter()
+                .flatten()
+                .filter(|caller| reachable_scopes.contains(&caller.caller))
+                .peekable();
+            if independently_retained.contains(&owner)
+                || callers.peek().is_none()
+                || !callers.all(|caller| {
+                    caller.arguments_bound
+                        && !caller.verified
+                        && caller
+                            .fresh_text_dictionaries
+                            .contains(&parameter.name.text)
+                })
+            {
+                self.issues.push(
+                    Issue::new(
+                        "unresolved_call",
+                        &self.files[self.scopes[call.scope].file].path,
+                        "dictionary read requires a fresh builtin dictionary at every caller",
+                    )
+                    .at(call.at),
+                );
+            }
+        }
+
+        self.report_unbounded_protocol_arguments(&reachable_scopes, &independently_retained);
+
         let mut findings = Vec::new();
         let mut retained = Vec::new();
+        let parameter_contracts: BTreeSet<_> = evidence
+            .iter()
+            .filter_map(|&(target, kind, _)| {
+                (kind == closed_type_registry::ABI_CONTRACT).then_some(target)
+            })
+            .collect();
         let registered_callback_contracts: BTreeSet<_> = evidence
             .iter()
             .filter_map(|&(target, kind, _)| {
@@ -11172,6 +19342,11 @@ impl<'a> Graph<'a> {
             .into_iter()
             .chain(transitive)
             .chain(declaration_evidence)
+            .chain(
+                package_call_declarations
+                    .iter()
+                    .map(|&target| (target, "package_call_reference", "possible")),
+            )
         {
             if is_verification_edge(kind) {
                 continue;
@@ -11180,6 +19355,7 @@ impl<'a> Graph<'a> {
                 kind,
                 "attrs_field"
                     | frameworks::CLASS_ATTRIBUTE_DECLARATION
+                    | class_protocols::CALLBACK_METADATA
                     | "marshmallow_schema_options"
                     | "django_setting"
                     | "django_application"
@@ -11187,6 +19363,7 @@ impl<'a> Graph<'a> {
                     | "django_converter_regex"
                     | "django_choice_member"
                     | "django_model_form_help_texts"
+                    | "django_model_ordering"
                     | "django_migration_parameter"
                     | django_migrations::DECLARATION
                     | "django_admin_parameter"
@@ -11194,6 +19371,7 @@ impl<'a> Graph<'a> {
                     | "django_command_parameter"
                     | celery_routes::ROUTER_PARAMETER
                     | celery::LOGGING_PARAMETER
+                    | "celery_broker_configuration"
                     | "fastapi_parameter"
                     | gunicorn::DECLARATION
                     | drf::FIELD_DECLARATION
@@ -11214,9 +19392,82 @@ impl<'a> Graph<'a> {
                 full_name: self.full_name(id),
                 kind,
                 certainty,
+                documentation_sources: if kind == "api_docs_reference" {
+                    self.documentation_sources
+                        .get(&id)
+                        .map(|sources| sources.iter().cloned().collect())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                },
+                suppression: if kind == CONFIGURED_ENTRYPOINT {
+                    self.entrypoint_suppressions.get(&id).cloned()
+                } else {
+                    None
+                },
             });
         }
         let mut definitions = BTreeMap::new();
+        let mut dispatch_callers = BTreeMap::<_, BTreeSet<_>>::new();
+        let active_dispatch = reachable_scopes.iter().flat_map(|&scope| {
+            self.scopes[scope].edges.iter().filter_map(move |edge| {
+                matches!(
+                    edge.kind,
+                    external_protocols::CALL | closed_type_registry::REFLECTED_CALL
+                )
+                .then_some((scope, edge.target, edge.kind))
+            })
+        });
+        for (scope, target, kind) in active_dispatch.chain(
+            source_dispatch_callers
+                .into_iter()
+                .map(|(scope, target)| (scope, target, closed_type_registry::REFLECTED_CALL)),
+        ) {
+            if !reachable_symbols.contains(&target) {
+                continue;
+            }
+            let file = &self.files[self.scopes[scope].file];
+            let owner = self.scopes[scope].owner;
+            dispatch_callers
+                .entry(target)
+                .or_default()
+                .insert(super::DispatchCaller {
+                    file: file.path.clone(),
+                    name: owner.map(|id| self.full_name(id)),
+                    line: owner.map_or(1, |id| self.symbols[id].name.at.line),
+                    kind,
+                });
+        }
+        // Retain the static graph result independently of package declaration
+        // retention. Only a complete resolved scope proves this absence.
+        let mut unreachable_function_evidence = package_call_declarations
+            .iter()
+            .copied()
+            .filter(|target| {
+                can_rule_out_references
+                    && !independently_retained.contains(target)
+                    && !coverage_declarations.contains(target)
+            })
+            .map(|target| {
+                let symbol = &self.symbols[target];
+                Evidence {
+                    file: self.files[self.scopes[symbol.scope].file].path.clone(),
+                    line: symbol.name.at.line,
+                    full_name: self.full_name(target),
+                    kind: "unrooted_package_call",
+                    certainty: "certain",
+                    documentation_sources: Vec::new(),
+                    suppression: None,
+                }
+            })
+            .collect::<Vec<_>>();
+        let deprecated_modules: BTreeSet<_> = if self.phase03 && !partial_sources {
+            (0..self.files.len())
+                .filter(|&file| self.leading_deprecation_warning(file).is_some())
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         for (id, symbol) in self.symbols.iter().enumerate() {
             if matches!(symbol.binding, Binding::Deleted) {
                 continue;
@@ -11227,11 +19478,19 @@ impl<'a> Graph<'a> {
                 continue;
             }
             if self.phase03
-                && let Some((key, definition)) = self.definition_context(id)
+                && let Some((key, mut definition)) = self.definition_context(id)
             {
+                definition.dispatch_callers = dispatch_callers.remove(&id).unwrap_or_default();
                 definitions.insert(key, definition);
             }
-            if name == "_" || (name.starts_with("__") && name.ends_with("__")) {
+            if symbol.stub_declaration
+                || name == "_"
+                || conventional_dunder(name)
+                || symbol.runtime_annotation_only
+                    && scope.names.get(name.as_str()).is_some_and(|bindings| {
+                        bindings.iter().any(|binding| self.read.contains(binding))
+                    })
+            {
                 continue;
             }
             let public = !name.starts_with('_');
@@ -11246,32 +19505,66 @@ impl<'a> Graph<'a> {
                 Binding::Definition(def, _)
                     if !reachable_symbols.contains(&id)
                         && !coverage_declarations.contains(&id)
+                        && !imported_declarations.contains(&id)
+                        && !package_call_declarations.contains(&id)
                         && def.kind != DefinitionKind::Class =>
                 {
+                    let is_method = scope.owner.is_some_and(|id| self.is_class(id));
+                    let reason = if self.phase03
+                        && scope.owner.is_none()
+                        && !self.direct.contains(&id)
+                        && (name.starts_with("format_") || name.ends_with("_name"))
+                    {
+                        WEAK_HELPER_FUNCTION
+                    } else if (is_method && unrooted_method_callables.contains(&id))
+                        || (!is_method && unrooted_references.get(&id) == Some(&true))
+                    {
+                        super::NO_REACHABLE_CALLERS
+                    } else if can_rule_out_references
+                        && !issue_paths.contains(&self.files[scope.file].path)
+                        && !scope_issue_files.contains(&scope.file)
+                        && scope.owner.is_none()
+                        && !unrooted_references.contains_key(&id)
+                        && !self.read.contains(&id)
+                    {
+                        super::NO_STATIC_REFERENCES
+                    } else {
+                        "no_call_path_from_root"
+                    };
+                    if !is_method
+                        && !partial_sources
+                        && matches!(
+                            reason,
+                            super::NO_REACHABLE_CALLERS | super::NO_STATIC_REFERENCES
+                        )
+                    {
+                        unreachable_function_evidence.push(Evidence {
+                            file: self.files[scope.file].path.clone(),
+                            line: symbol.name.at.line,
+                            full_name: self.full_name(id),
+                            kind: reason,
+                            certainty: "certain",
+                            documentation_sources: Vec::new(),
+                            suppression: None,
+                        });
+                    }
                     (
                         Category::Function,
                         "SKY-U001",
-                        if public && scope.owner.is_some_and(|id| self.is_class(id)) {
-                            80
-                        } else {
-                            90
-                        },
-                        if self.phase03
-                            && scope.owner.is_none()
-                            && !self.direct.contains(&id)
-                            && (name.starts_with("format_") || name.ends_with("_name"))
-                        {
-                            WEAK_HELPER_FUNCTION
-                        } else {
-                            "no_call_path_from_root"
-                        },
+                        if public && is_method { 80 } else { 90 },
+                        reason,
                     )
                 }
-                Binding::Import(_) if !self.read.contains(&id) => {
+                Binding::Import(_)
+                    if !self.read.contains(&id)
+                        || self.returned_callable_imports.contains(&id)
+                            && !self.called_imports.contains(&id) =>
+                {
                     (Category::Import, "SKY-U002", 100, "binding_is_unread")
                 }
-                Binding::Variable(_, _) | Binding::UnpackItem { .. }
+                Binding::Variable(_, _) | Binding::UnpackItem { .. } | Binding::TypeAlias(_)
                     if !self.read.contains(&id)
+                        && !self.declaration_contracts.contains_key(&id)
                         && !(self.framework_fields.contains(&id)
                             && scope
                                 .owner
@@ -11301,6 +19594,7 @@ impl<'a> Graph<'a> {
                                     && !registered_callback_contracts.contains(&owner)
                                     && !fastapi_route_contracts.contains(&owner)
                                 || django_callback_contracts.contains(&owner)
+                                || self.typed_override_methods.contains(&owner)
                         }) =>
                 {
                     (
@@ -11309,10 +19603,11 @@ impl<'a> Graph<'a> {
                         if scope.owner.is_some_and(|owner| {
                             self.symbols[owner].name.text.starts_with('_')
                                 && self.direct.contains(&owner)
+                                && !parameter_contracts.contains(&owner)
                         }) {
                             100
                         } else {
-                            50
+                            super::SIGNATURE_PARAMETER_CONFIDENCE
                         },
                         "parameter_is_unread",
                     )
@@ -11340,6 +19635,42 @@ impl<'a> Graph<'a> {
             } else {
                 full_name.clone()
             };
+            if (partial_sources || changed_file_report) && category == Category::Function {
+                let abstention = if unrooted_method_callables.contains(&id) {
+                    Some((
+                        "partial_scope_method_reachability",
+                        "this reporting scope cannot establish that a statically referenced method group has no callers",
+                    ))
+                } else if unrooted_references.get(&id) == Some(&true)
+                    && scope.owner.is_none_or(|owner| !self.is_class(owner))
+                {
+                    Some((
+                        "partial_scope_function_reachability",
+                        "this reporting scope cannot establish that a statically referenced function has no callers",
+                    ))
+                } else {
+                    None
+                };
+                if let Some((kind, message)) = abstention {
+                    self.uncertainties.push(
+                        Issue::new(kind, &self.files[scope.file].path, message)
+                            .at(symbol.name.at)
+                            .with_symbol(name, full_name),
+                    );
+                    continue;
+                }
+            }
+            let method_owner = scope
+                .owner
+                .filter(|&owner| category == Category::Function && self.is_class(owner))
+                .map(|owner| position(self.symbols[owner].name.at));
+            let deprecated_api = self.phase03
+                && !partial_sources
+                && (matches!(symbol.binding, Binding::Definition(definition, body)
+                    if self.deprecated_definition(symbol.scope, body, definition))
+                    || category != Category::Parameter
+                        && method_owner.is_none()
+                        && deprecated_modules.contains(&scope.file));
             findings.push(Finding {
                 category,
                 name,
@@ -11348,12 +19679,23 @@ impl<'a> Graph<'a> {
                 file: self.files[scope.file].path.clone(),
                 line: symbol.name.at.line,
                 column: symbol.name.at.column,
-                method_owner: scope
-                    .owner
-                    .filter(|&owner| category == Category::Function && self.is_class(owner))
-                    .map(|owner| position(self.symbols[owner].name.at)),
-                declaration_whitelist: self.framework_class_whitelists.get(&id).copied(),
-                confidence,
+                method_owner,
+                function_local_class: category == Category::Class
+                    && std::iter::successors(Some(symbol.scope), |&scope| {
+                        self.scopes[scope].parent
+                    })
+                    .any(|scope| self.in_function(scope)),
+                function_local_binding: category == Category::Variable
+                    && scope.owner.is_some_and(|owner| !self.is_class(owner)),
+                declaration_whitelist: self.framework_declaration_whitelists.get(&id).copied(),
+                confidence: if deprecated_api {
+                    confidence.min(40)
+                } else {
+                    confidence
+                },
+                deprecated_api,
+                signature_parameter: category == Category::Parameter
+                    && confidence == super::SIGNATURE_PARAMETER_CONFIDENCE,
                 rule_id,
                 reason,
             });
@@ -11375,8 +19717,12 @@ impl<'a> Graph<'a> {
                     line: 1,
                     column: 1,
                     method_owner: None,
+                    function_local_class: false,
+                    function_local_binding: false,
                     declaration_whitelist: None,
                     confidence: 100,
+                    deprecated_api: false,
+                    signature_parameter: false,
                     rule_id: "SKY-E002",
                     reason: "empty_or_docstring_only",
                 });
@@ -11396,6 +19742,32 @@ impl<'a> Graph<'a> {
             })
             .collect();
         fastapi_route_declarations.sort();
+        #[cfg(test)]
+        let module_loader_targets: Vec<_> = self
+            .module_loader_target_audit
+            .iter()
+            .flat_map(|(&scope, targets)| {
+                let caller = self.scopes[scope]
+                    .owner
+                    .map(|owner| self.full_name(owner))
+                    .unwrap_or_else(|| self.files[self.scopes[scope].file].module.clone());
+                targets
+                    .iter()
+                    .map(move |&target| (caller.clone(), self.files[target].path.clone()))
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let non_crediting_loader_files = self
+            .non_crediting_loader_files
+            .iter()
+            .map(|&file| self.files[file].path.clone())
+            .collect();
+        let non_crediting_external_class_files = self
+            .non_crediting_external_class_files
+            .iter()
+            .map(|&file| self.files[file].path.clone())
+            .collect();
         self.issues.extend(
             self.scope_issues
                 .into_iter()
@@ -11409,11 +19781,40 @@ impl<'a> Graph<'a> {
             findings,
             definitions,
             evidence: retained,
+            #[cfg(test)]
+            source_module_identities: self
+                .modules
+                .iter()
+                .map(|(&name, &file)| (self.files[file].path.clone(), name.to_owned()))
+                .collect(),
+            #[cfg(test)]
+            read_imports: self
+                .read
+                .iter()
+                .filter_map(|&id| {
+                    let Binding::Import(import) = self.symbols[id].binding else {
+                        return None;
+                    };
+                    Some(import.member.as_ref().map_or_else(
+                        || import.module.clone(),
+                        |member| format!("{}.{member}", import.module),
+                    ))
+                })
+                .collect(),
+            unreachable_function_evidence,
             fastapi_route_declarations,
             #[cfg(test)]
             fastapi_initializer_evidence,
+            #[cfg(test)]
+            module_loader_contracts: self.module_loader_contracts,
+            #[cfg(test)]
+            direct_argument_audit: self.direct_argument_audit,
+            #[cfg(test)]
+            module_loader_targets,
             issues: self.issues,
             uncertainties: self.uncertainties,
+            non_crediting_loader_files,
+            non_crediting_external_class_files,
             verification: verification.evidence,
             rescued_count: verification.rescued_count,
             ..Analysis::default()
@@ -11433,6 +19834,8 @@ struct Reachability {
     resolved_django_reloader_parameters: BTreeSet<usize>,
     resolved_static_parameter_calls: BTreeSet<usize>,
     resolved_source_provider_calls: BTreeSet<SymbolId>,
+    source_dispatch_callers: BTreeSet<(ScopeId, SymbolId)>,
+    resolved_factory_method_calls: BTreeSet<usize>,
     closed_class_call_sites: BTreeSet<(ScopeId, [usize; 2], &'static str)>,
     fastapi_callbacks: BTreeSet<SymbolId>,
     fastapi_websocket_query_bindings: BTreeMap<SymbolId, bool>,
@@ -11455,6 +19858,7 @@ impl Reachability {
 #[derive(Default)]
 struct Verification {
     roots: BTreeSet<SymbolId>,
+    cog_roots: BTreeSet<SymbolId>,
     transitive: BTreeSet<SymbolId>,
     evidence: Vec<VerificationEvidence>,
     rescued_count: usize,
@@ -11463,7 +19867,7 @@ struct Verification {
 fn is_verification_edge(kind: &str) -> bool {
     matches!(
         kind,
-        "grep_configuration" | "grep_dynamic" | "grep_dynamic_call"
+        "grep_configuration" | "grep_dynamic" | "grep_dynamic_call" | cog::OUTPUT
     )
 }
 
@@ -11481,8 +19885,55 @@ fn mapping_entries(keywords: BTreeMap<String, Value>) -> impl Iterator<Item = Va
         .flat_map(|(name, value)| [Value::Text(name), value])
 }
 
+fn conventional_dunder(name: &str) -> bool {
+    name.starts_with("__") && name.ends_with("__")
+}
+
 fn position(at: Location) -> [usize; 2] {
     [at.line, at.column]
+}
+
+fn find_return_expression(body: &[Statement], at: [usize; 2]) -> Option<&Expression> {
+    for statement in body {
+        if position(statement.at) == at
+            && let StatementKind::Return(Some(expression)) = &statement.kind
+        {
+            return Some(expression);
+        }
+        let nested = match &statement.kind {
+            StatementKind::If {
+                body, otherwise, ..
+            }
+            | StatementKind::While {
+                body, otherwise, ..
+            } => find_return_expression(body, at).or_else(|| find_return_expression(otherwise, at)),
+            StatementKind::With { body, .. } | StatementKind::RegistryLoop { body, .. } => {
+                find_return_expression(body, at)
+            }
+            StatementKind::TryImportError {
+                body,
+                handler,
+                otherwise,
+                ..
+            } => find_return_expression(body, at)
+                .or_else(|| find_return_expression(handler, at))
+                .or_else(|| find_return_expression(otherwise, at)),
+            StatementKind::OptionalProjectClassFallback { fallback, .. }
+            | StatementKind::GuardedProjectImport { fallback, .. } => {
+                find_return_expression(fallback, at)
+            }
+            _ => None,
+        };
+        if nested.is_some() {
+            return nested;
+        }
+        if let StatementKind::GuardedProjectImport { otherwise, .. } = &statement.kind
+            && let Some(expression) = find_return_expression(otherwise, at)
+        {
+            return Some(expression);
+        }
+    }
+    None
 }
 
 fn namespace_span(body: &[Statement]) -> Option<RangeInclusive<[usize; 2]>> {
@@ -11492,19 +19943,38 @@ fn namespace_span(body: &[Statement]) -> Option<RangeInclusive<[usize; 2]>> {
 
 // Python creates closure cells from lexical references even in skipped code.
 fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&str> {
+    namespace_bound_and_free_names(definition, postponed).1
+}
+
+fn namespace_bound_and_free_names(
+    definition: &Definition,
+    postponed: bool,
+) -> (BTreeSet<&str>, BTreeSet<&str>) {
     let class = definition.kind == DefinitionKind::Class;
     let mut assigned: BTreeSet<_> = definition
         .parameters
         .iter()
         .map(|p| p.text.as_str())
+        .chain(
+            definition
+                .type_parameters
+                .iter()
+                .map(|p| p.name.text.as_str()),
+        )
         .collect();
     let mut nested_reads = BTreeSet::new();
     let mut expressions = Vec::new();
     let mut statements: Vec<_> = definition.body.iter().collect();
     while let Some(statement) = statements.pop() {
         match &statement.kind {
+            StatementKind::TypeAlias { name, .. } => {
+                assigned.insert(name.text.as_str());
+            }
             StatementKind::Define(child) => {
                 assigned.insert(child.name.text.as_str());
+                if let Some(target) = &child.default_binding {
+                    assigned.insert(target.text.as_str());
+                }
                 nested_reads.extend(namespace_free_names(child, postponed));
                 expressions.extend(&child.decorators);
                 expressions.extend(&child.bases);
@@ -11521,7 +19991,13 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
                 assigned.extend(imports.iter().map(|import| import.local.text.as_str()));
             }
             StatementKind::ProjectWildcardImport { .. }
-            | StatementKind::OptionalProjectClassFallback { .. } => {}
+            | StatementKind::OptionalProjectClassFallback { .. }
+            | StatementKind::GuardedProjectImport { .. }
+            | StatementKind::RegistryBreak
+            | StatementKind::RegistryContinue => {}
+            StatementKind::GuardedEventLoopRun { run, handler } => {
+                expressions.extend([run, handler]);
+            }
             StatementKind::Assign {
                 names,
                 value,
@@ -11533,7 +20009,8 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
                     expressions.extend(annotation);
                 }
             }
-            StatementKind::AssignUnpack { names, value } => {
+            StatementKind::AssignUnpack { names, value }
+            | StatementKind::GuardedLazyUnpack { names, value, .. } => {
                 assigned.extend(names.iter().map(|name| name.text.as_str()));
                 expressions.push(value);
             }
@@ -11544,6 +20021,72 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
             StatementKind::EditDjangoBackendList { receiver, edit } => {
                 expressions.push(receiver);
                 expressions.extend(edit.value());
+            }
+            StatementKind::LiteralReceiverLoop {
+                target,
+                values,
+                call,
+            } => {
+                assigned.insert(target.text.as_str());
+                expressions.extend(values);
+                expressions.push(call);
+            }
+            StatementKind::CallbackRegistryLoop {
+                target,
+                registry,
+                call,
+            } => {
+                assigned.insert(target.text.as_str());
+                expressions.extend([registry, call]);
+            }
+            StatementKind::DeferredRecordMutationLoop {
+                names,
+                receiver,
+                mapping,
+                setter,
+            } => {
+                assigned.extend(names.iter().map(|name| name.text.as_str()));
+                expressions.extend([receiver, mapping, setter]);
+            }
+            StatementKind::ModuleSubclassLoop {
+                target,
+                module,
+                class_test,
+                subclass_test,
+                base,
+                result,
+            } => {
+                assigned.insert(target.text.as_str());
+                expressions.extend([module, class_test, subclass_test, base, result]);
+            }
+            StatementKind::ModuleSubclassYield {
+                targets,
+                module,
+                base,
+                builtins,
+            } => {
+                assigned.extend(targets.iter().map(|target| target.text.as_str()));
+                expressions.extend([module, base]);
+                expressions.extend(builtins);
+            }
+            StatementKind::DirectorySuffixYield {
+                target,
+                receiver,
+                directory,
+                prefix,
+                ..
+            } => {
+                assigned.insert(target.text.as_str());
+                expressions.extend([receiver, directory, prefix]);
+            }
+            StatementKind::RegistryLoop {
+                targets,
+                sequence,
+                body,
+            } => {
+                assigned.extend(targets.iter().map(|target| target.text.as_str()));
+                expressions.push(sequence);
+                statements.extend(body);
             }
             StatementKind::LiteralRouteLoop {
                 path, registration, ..
@@ -11562,7 +20105,13 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
                 expressions.push(receiver);
                 expressions.extend(value);
             }
+            StatementKind::AugmentRegistryAttribute { receiver, .. } => expressions.push(receiver),
             StatementKind::WriteCeleryConfigEntry {
+                mapping,
+                key,
+                value,
+            }
+            | StatementKind::WriteDictionaryEntry {
                 mapping,
                 key,
                 value,
@@ -11574,9 +20123,26 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
                 test,
                 body,
                 otherwise,
+            }
+            | StatementKind::While {
+                test,
+                body,
+                otherwise,
             } => {
                 expressions.push(test);
                 statements.extend(body);
+                statements.extend(otherwise);
+            }
+            StatementKind::TryImportError {
+                body,
+                handler,
+                otherwise,
+                optional_matcher,
+                ..
+            } => {
+                expressions.extend(optional_matcher.as_deref());
+                statements.extend(body);
+                statements.extend(handler);
                 statements.extend(otherwise);
             }
             StatementKind::With { items, body } => {
@@ -11597,125 +20163,215 @@ fn namespace_free_names(definition: &Definition, postponed: bool) -> BTreeSet<&s
             StatementKind::DeleteName(name) => {
                 assigned.insert(name.text.as_str());
             }
+            StatementKind::SetNonlocalName { name, value } => {
+                nested_reads.insert(name.text.as_str());
+                expressions.push(value);
+            }
             StatementKind::Assert(value)
             | StatementKind::Evaluate(value)
             | StatementKind::DjangoSettingsGlobalCall(value)
             | StatementKind::SetGlobalName { value, .. }
+            | StatementKind::SetClassGlobal { value, .. }
             | StatementKind::DiscardedComprehension(value) => expressions.push(value),
         }
     }
     let mut reads = BTreeSet::new();
     while let Some(expression) = expressions.pop() {
         match &expression.kind {
+            ExpressionKind::NamedAssignment { name, .. } => {
+                assigned.insert(name.text.as_str());
+            }
             ExpressionKind::Name(name) => {
                 reads.insert(name.as_str());
             }
-            ExpressionKind::Member(value, _)
-            | ExpressionKind::Not(value)
-            | ExpressionKind::DeferredLambda(value)
-            | ExpressionKind::Await(value) => expressions.push(value),
-            ExpressionKind::Call {
-                function,
-                arguments,
-                keywords,
-            } => {
-                expressions.push(function);
-                expressions.extend(arguments);
-                expressions.extend(keywords.iter().map(|(_, value)| value));
-            }
-            ExpressionKind::ForwardingCall {
-                function,
-                positional,
-                keywords,
-            } => {
-                expressions.extend([function.as_ref(), positional.as_ref(), keywords.as_ref()]);
-            }
-            ExpressionKind::KeywordMappingCall {
-                function,
-                arguments,
-                mapping,
-            } => {
-                expressions.extend([function.as_ref(), mapping.as_ref()]);
-                expressions.extend(arguments);
-            }
-            ExpressionKind::RepeatedKeywordCall {
-                function,
-                arguments,
-            } => {
-                expressions.push(function);
-                expressions.extend(arguments);
-            }
-            ExpressionKind::Sequence { items: values, .. }
-            | ExpressionKind::Dictionary(values)
-            | ExpressionKind::FormattedString(values)
-            | ExpressionKind::Boolean { values, .. }
-            | ExpressionKind::Addition(values)
-            | ExpressionKind::Divide(values)
-            | ExpressionKind::Operands(values) => expressions.extend(values),
-            ExpressionKind::Comprehension {
-                iterators,
-                elements,
-                ..
-            } => {
-                expressions.extend(elements);
-                for iterator in iterators {
-                    expressions.push(&iterator.iterable);
-                    expressions.extend(&iterator.filters);
-                }
-            }
-            ExpressionKind::Compare { left, right, .. }
-            | ExpressionKind::OrderingComparison { left, right } => {
-                expressions.extend([left.as_ref(), right.as_ref()]);
-            }
-            ExpressionKind::Subscript { value, index } => {
-                expressions.extend([value.as_ref(), index.as_ref()]);
-            }
-            ExpressionKind::Conditional {
-                test,
-                body,
-                otherwise,
-            } => expressions.extend([test.as_ref(), body.as_ref(), otherwise.as_ref()]),
-            ExpressionKind::Membership {
-                element, container, ..
-            } => expressions.extend([element.as_ref(), container.as_ref()]),
-            ExpressionKind::Text(_)
-            | ExpressionKind::IterationVariable(_)
-            | ExpressionKind::Bool(_)
-            | ExpressionKind::Scalar(_)
-            | ExpressionKind::None
-            | ExpressionKind::ConstantLambda
-            | ExpressionKind::NullaryConstantLambda
-            | ExpressionKind::DeferredBoolLambda
-            | ExpressionKind::IdentityLambda
-            | ExpressionKind::EmptyListComprehension
-            | ExpressionKind::IdentityDecoratorLambda => {}
+            _ => {}
         }
+        push_expression_children(expression, &mut expressions);
     }
-    reads.retain(|name| !assigned.contains(name));
+    reads.retain(|name| {
+        !assigned.contains(name) && !definition.global_reads.iter().any(|global| global == name)
+    });
     // Class-local names cannot supply cells to nested functions.
     if !class {
         nested_reads.retain(|name| !assigned.contains(name));
     }
     reads.extend(nested_reads);
-    reads
+    (assigned, reads)
+}
+
+fn push_expression_children<'a>(expression: &'a Expression, expressions: &mut Vec<&'a Expression>) {
+    match &expression.kind {
+        ExpressionKind::NamedAssignment { value, .. } => expressions.push(value),
+        ExpressionKind::Member(value, _)
+        | ExpressionKind::Not(value)
+        | ExpressionKind::ExceptionMatcher(value)
+        | ExpressionKind::IntegerHexFormat { value, .. }
+        | ExpressionKind::StringConversion { value, .. }
+        | ExpressionKind::StaticStringFormat { value, .. }
+        | ExpressionKind::IdentityDefaultLambda(value)
+        | ExpressionKind::DeferredLambda(value)
+        | ExpressionKind::Await(value) => expressions.push(value),
+        ExpressionKind::Call {
+            function,
+            arguments,
+            keywords,
+        }
+        | ExpressionKind::SingleArgumentExpansion {
+            function,
+            arguments,
+            keywords,
+        } => {
+            expressions.push(function);
+            expressions.extend(arguments);
+            expressions.extend(keywords.iter().map(|(_, value)| value));
+        }
+        ExpressionKind::ForwardingCall {
+            function,
+            positional,
+            keywords,
+        } => {
+            expressions.extend([function.as_ref(), positional.as_ref(), keywords.as_ref()]);
+        }
+        ExpressionKind::KeywordMappingCall {
+            function,
+            arguments,
+            mapping,
+        } => {
+            expressions.extend([function.as_ref(), mapping.as_ref()]);
+            expressions.extend(arguments);
+        }
+        ExpressionKind::RepeatedKeywordCall {
+            function,
+            arguments,
+        } => {
+            expressions.push(function);
+            expressions.extend(arguments);
+        }
+        ExpressionKind::Sequence { items: values, .. }
+        | ExpressionKind::SetLiteral(values)
+        | ExpressionKind::OpaquePublicExportUpdate(values)
+        | ExpressionKind::Dictionary(values)
+        | ExpressionKind::FormattedString(values)
+        | ExpressionKind::Boolean { values, .. }
+        | ExpressionKind::Addition(values)
+        | ExpressionKind::Divide(values)
+        | ExpressionKind::RegistryProduct(values)
+        | ExpressionKind::BitwiseUnion(values)
+        | ExpressionKind::PercentFormat(values)
+        | ExpressionKind::SuffixSlice(values)
+        | ExpressionKind::PrefixSlice(values)
+        | ExpressionKind::Operands(values) => expressions.extend(values),
+        ExpressionKind::Comprehension {
+            iterators,
+            elements,
+            ..
+        } => {
+            expressions.extend(elements);
+            for iterator in iterators {
+                expressions.push(&iterator.iterable);
+                expressions.extend(&iterator.filters);
+            }
+        }
+        ExpressionKind::Compare { left, right, .. }
+        | ExpressionKind::AugmentedAssignment { left, right, .. }
+        | ExpressionKind::OrderingComparison { left, right, .. } => {
+            expressions.extend([left.as_ref(), right.as_ref()]);
+        }
+        ExpressionKind::ComparisonChain { first, rest } => {
+            expressions.push(first);
+            expressions.extend(rest.iter().map(|(_, operand)| operand));
+        }
+        ExpressionKind::Subscript { value, index } => {
+            expressions.extend([value.as_ref(), index.as_ref()]);
+        }
+        ExpressionKind::SliceRead { receiver, bounds } => {
+            expressions.push(receiver);
+            expressions.extend(bounds.expressions());
+        }
+        ExpressionKind::Conditional {
+            test,
+            body,
+            otherwise,
+        } => expressions.extend([test.as_ref(), body.as_ref(), otherwise.as_ref()]),
+        ExpressionKind::Membership {
+            element, container, ..
+        } => expressions.extend([element.as_ref(), container.as_ref()]),
+        ExpressionKind::ExpandedSequence(items) => {
+            expressions.extend(items.iter().map(|item| &item.value));
+        }
+        ExpressionKind::ExpandedDictionary(items) => {
+            expressions.extend(items.iter().flat_map(DictionaryElement::expressions));
+        }
+        ExpressionKind::Name(_)
+        | ExpressionKind::Text(_)
+        | ExpressionKind::TryOutcome
+        | ExpressionKind::IterationVariable(_)
+        | ExpressionKind::Bool(_)
+        | ExpressionKind::Scalar(_)
+        | ExpressionKind::None
+        | ExpressionKind::ConstantLambda
+        | ExpressionKind::NullaryConstantLambda
+        | ExpressionKind::DeferredBoolLambda
+        | ExpressionKind::RegistryDeferredLambda
+        | ExpressionKind::LiteralTextSet(_)
+        | ExpressionKind::DeferredCallbackLambda
+        | ExpressionKind::IdentityLambda
+        | ExpressionKind::SecondArgumentIdentityLambda
+        | ExpressionKind::VariadicIdentityFactoryLambda
+        | ExpressionKind::EmptyListComprehension
+        | ExpressionKind::IdentityDecoratorLambda => {}
+    }
 }
 
 // Function locals are declared at compile time, including bindings in
 // branches that the runtime index can prove are never executed.
 fn suite_binds_name(body: &[Statement], name: &str) -> bool {
     body.iter().any(|statement| match &statement.kind {
-        StatementKind::Define(definition) => definition.name.text == name,
+        StatementKind::Define(definition) => {
+            definition.name.text == name
+                || definition
+                    .default_binding
+                    .as_ref()
+                    .is_some_and(|target| target.text == name)
+        }
         StatementKind::Import(import) => import.local.text == name,
+        StatementKind::TypeAlias { name: alias, .. } => alias.text == name,
         StatementKind::ProviderWildcardImport(imports) => {
             imports.iter().any(|import| import.local.text == name)
         }
-        StatementKind::Assign { names, .. } | StatementKind::AssignUnpack { names, .. } => {
+        StatementKind::Assign { names, .. }
+        | StatementKind::AssignUnpack { names, .. }
+        | StatementKind::DeferredRecordMutationLoop { names, .. }
+        | StatementKind::GuardedLazyUnpack { names, .. } => {
             names.iter().any(|target| target.text == name)
         }
         StatementKind::LiteralRouteLoop { path, .. } => path.text == name,
+        StatementKind::LiteralReceiverLoop { target, .. } => target.text == name,
+        StatementKind::ModuleSubclassLoop { target, .. }
+        | StatementKind::DirectorySuffixYield { target, .. } => target.text == name,
+        StatementKind::ModuleSubclassYield { targets, .. } => {
+            targets.iter().any(|target| target.text == name)
+        }
+        StatementKind::RegistryLoop { targets, body, .. } => {
+            targets.iter().any(|target| target.text == name) || suite_binds_name(body, name)
+        }
+        StatementKind::CallbackRegistryLoop { target, .. } => target.text == name,
         StatementKind::If {
             body, otherwise, ..
+        }
+        | StatementKind::While {
+            body, otherwise, ..
         } => suite_binds_name(body, name) || suite_binds_name(otherwise, name),
+        StatementKind::TryImportError {
+            body,
+            handler,
+            otherwise,
+            ..
+        } => {
+            suite_binds_name(body, name)
+                || suite_binds_name(handler, name)
+                || suite_binds_name(otherwise, name)
+        }
         StatementKind::With { items, body } => {
             items
                 .iter()
@@ -11734,8 +20390,22 @@ fn suite_end(body: &[Statement]) -> [usize; 2] {
     match &last.kind {
         StatementKind::If {
             body, otherwise, ..
+        }
+        | StatementKind::While {
+            body, otherwise, ..
         } => {
             end = end.max(suite_end(body)).max(suite_end(otherwise));
+        }
+        StatementKind::TryImportError {
+            body,
+            handler,
+            otherwise,
+            ..
+        } => {
+            end = end
+                .max(suite_end(body))
+                .max(suite_end(handler))
+                .max(suite_end(otherwise));
         }
         StatementKind::With { body, .. } => {
             end = end.max(suite_end(body));
@@ -11752,6 +20422,32 @@ fn within_package(module: &str, package: &str) -> bool {
     module
         .strip_prefix(package)
         .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('.'))
+}
+
+fn resolve_lazy_import_name(name: &str, package: Option<&str>) -> Option<String> {
+    let level = name.bytes().take_while(|byte| *byte == b'.').count();
+    if level == 0 {
+        return (!name.is_empty()).then(|| name.to_owned());
+    }
+    let package = package?;
+    let mut parts: Vec<_> = package.split('.').collect();
+    let remove = level.checked_sub(1)?;
+    if remove >= parts.len() {
+        return None;
+    }
+    parts.truncate(parts.len() - remove);
+    let suffix = &name[level..];
+    if suffix.contains("..")
+        || suffix.starts_with('.')
+        || suffix.ends_with('.')
+        || suffix.split('.').any(str::is_empty)
+    {
+        return None;
+    }
+    if !suffix.is_empty() {
+        parts.extend(suffix.split('.'));
+    }
+    (!parts.is_empty()).then(|| parts.join("."))
 }
 
 fn pytest_conftest_prefix(path: &str) -> Option<&str> {
@@ -11799,10 +20495,177 @@ fn has_implicit_module_member(name: &str, is_package: bool) -> bool {
     ) || (is_package && name == "__path__")
 }
 
+fn module_all_alias_is_mutated(body: &[Statement], alias: &str) -> bool {
+    body.iter().any(|statement| match &statement.kind {
+        StatementKind::Evaluate(Expression {
+            kind:
+                ExpressionKind::Call {
+                    function,
+                    ..
+                },
+            ..
+        }) => {
+            matches!(
+                &function.kind,
+                ExpressionKind::Member(receiver, member)
+                    if matches!(&receiver.kind, ExpressionKind::Name(name) if name == alias)
+                        && matches!(member.as_str(), "append" | "clear" | "extend" | "insert" | "pop" | "remove" | "reverse" | "sort" | "__iadd__")
+            )
+        }
+        StatementKind::Define(definition) => module_all_alias_is_mutated(&definition.body, alias),
+        StatementKind::If {
+            body, otherwise, ..
+        } => {
+            module_all_alias_is_mutated(body, alias)
+                || module_all_alias_is_mutated(otherwise, alias)
+        }
+        _ => false,
+    })
+}
+
+fn module_alias_export_list_is_mutated(body: &[Statement], alias: &str) -> bool {
+    body.iter().any(|statement| match &statement.kind {
+        StatementKind::Evaluate(Expression {
+            kind:
+                ExpressionKind::Call {
+                    function,
+                    arguments,
+                    ..
+                },
+            ..
+        }) => {
+            let mutates_list = matches!(
+                &function.kind,
+                ExpressionKind::Member(list, method)
+                    if matches!(&list.kind, ExpressionKind::Member(module, name)
+                        if name == "__all__"
+                            && matches!(&module.kind, ExpressionKind::Name(name) if name == alias))
+                        && matches!(method.as_str(), "append" | "clear" | "extend" | "insert" | "pop" | "remove" | "reverse" | "sort" | "__iadd__")
+            );
+            let replaces_list = matches!(
+                (&function.kind, arguments.as_slice()),
+                (ExpressionKind::Name(name), [
+                    Expression { kind: ExpressionKind::Name(module), .. },
+                    Expression { kind: ExpressionKind::Text(attribute), .. },
+                    _,
+                ]) if name == "setattr" && module == alias && attribute == "__all__"
+            );
+            mutates_list || replaces_list
+        }
+        StatementKind::WriteAttribute {
+            receiver, member, ..
+        } => {
+            member == "__all__"
+                && matches!(&receiver.kind, ExpressionKind::Name(name) if name == alias)
+        }
+        StatementKind::Define(definition) => {
+            module_alias_export_list_is_mutated(&definition.body, alias)
+        }
+        StatementKind::If {
+            body, otherwise, ..
+        } => {
+            module_alias_export_list_is_mutated(body, alias)
+                || module_alias_export_list_is_mutated(otherwise, alias)
+        }
+        _ => false,
+    })
+}
+
+fn literal_comparison(
+    operator: &Comparison,
+    left: &Expression,
+    right: &Expression,
+) -> Option<bool> {
+    use ExpressionKind::{Bool, None as NoneLiteral, Scalar, Text};
+    if matches!(operator, Comparison::Is | Comparison::IsNot) {
+        let same = match (&left.kind, &right.kind) {
+            (NoneLiteral, NoneLiteral) => true,
+            (Bool(left), Bool(right)) => left == right,
+            (NoneLiteral | Bool(_), Scalar(Some(_)) | Text(_) | NoneLiteral | Bool(_))
+            | (Scalar(Some(_)) | Text(_), NoneLiteral | Bool(_)) => false,
+            _ => return None,
+        };
+        return Some(same == matches!(operator, Comparison::Is));
+    }
+    fn integer(expression: &ExpressionKind) -> Option<i64> {
+        match expression {
+            Scalar(Some(number)) => Some(*number),
+            Bool(value) => Some(i64::from(*value)),
+            _ => None,
+        }
+    }
+    let order = match (&left.kind, &right.kind) {
+        (Text(left), Text(right)) => left.cmp(right),
+        (NoneLiteral, NoneLiteral)
+            if matches!(operator, Comparison::Equal | Comparison::NotEqual) =>
+        {
+            Ordering::Equal
+        }
+        (left, right) => integer(left)?.cmp(&integer(right)?),
+    };
+    Some(match operator {
+        Comparison::Equal => order.is_eq(),
+        Comparison::NotEqual => !order.is_eq(),
+        Comparison::Less => order.is_lt(),
+        Comparison::LessOrEqual => order.is_le(),
+        Comparison::Greater => order.is_gt(),
+        Comparison::GreaterOrEqual => order.is_ge(),
+        Comparison::Is | Comparison::IsNot => unreachable!("identity was handled above"),
+    })
+}
+
+fn literal_comparison_chain(first: &Expression, rest: &[(Comparison, Expression)]) -> Option<bool> {
+    let mut left = first;
+    for (operator, right) in rest {
+        if !literal_comparison(operator, left, right)? {
+            return Some(false);
+        }
+        left = right;
+    }
+    Some(true)
+}
+
 fn static_bool(expression: &Expression) -> Option<bool> {
     match &expression.kind {
         ExpressionKind::Bool(value) => Some(*value),
         ExpressionKind::Not(value) => static_bool(value).map(|it| !it),
+        ExpressionKind::None => Some(false),
+        ExpressionKind::Scalar(Some(value)) => Some(*value != 0),
+        ExpressionKind::Scalar(None) => Some(true),
+        ExpressionKind::Text(value) => Some(!value.is_empty()),
+        ExpressionKind::NamedAssignment { value, .. } => static_bool(value),
+        ExpressionKind::ComparisonChain { first, rest } => literal_comparison_chain(first, rest),
+        ExpressionKind::Boolean { and, values } => {
+            for value in values {
+                match static_bool(value) {
+                    Some(result) if result != *and => return Some(result),
+                    Some(_) => {}
+                    None => return None,
+                }
+            }
+            Some(*and)
+        }
+        ExpressionKind::Conditional {
+            test,
+            body,
+            otherwise,
+        } => static_bool(test)
+            .and_then(|enabled| static_bool(if enabled { body } else { otherwise })),
+        _ => None,
+    }
+}
+
+fn known_none_value(value: &Value) -> Option<bool> {
+    match value {
+        Value::None => Some(true),
+        Value::Alternatives(values) => {
+            let mut outcomes = values.iter().map(known_none_value);
+            let first = outcomes.next()??;
+            outcomes
+                .all(|outcome| outcome == Some(first))
+                .then_some(first)
+        }
+        value if !value.contains_unknown() => Some(false),
         _ => None,
     }
 }
@@ -11812,6 +20675,12 @@ fn is_identity_decorator(definition: &Definition) -> bool {
         return false;
     };
     returns_parameter(definition, parameter)
+}
+
+fn private_source_spelling<'name>(class: &str, key: &'name str) -> Option<&'name str> {
+    key.strip_prefix('_')?
+        .strip_prefix(class)
+        .filter(|name| is_private_name(name))
 }
 
 fn returns_parameter(definition: &Definition, parameter: &Name) -> bool {
@@ -11949,11 +20818,78 @@ fn flask_callback_method(kind: ObjectKind, name: &str) -> bool {
         })
 }
 
+fn single_slice_bound<'a>(
+    kind: &ExpressionKind,
+    bound: &'a Expression,
+) -> [Option<&'a Expression>; 3] {
+    match kind {
+        ExpressionKind::SuffixSlice(_) => [Some(bound), None, None],
+        ExpressionKind::PrefixSlice(_) => [None, Some(bound), None],
+        _ => unreachable!("expected a single-bound slice"),
+    }
+}
+
+fn slice_indices(
+    length: usize,
+    start: Option<i64>,
+    stop: Option<i64>,
+    step: i64,
+) -> Option<impl Iterator<Item = usize>> {
+    let length = i64::try_from(length).ok()?;
+    let (minimum, maximum, default_start, default_stop) = match step.cmp(&0) {
+        std::cmp::Ordering::Greater => (0, length, 0, length),
+        std::cmp::Ordering::Less => (-1, length - 1, length - 1, -1),
+        std::cmp::Ordering::Equal => return None,
+    };
+    let normalize = |index: i64| {
+        let relative = if index < 0 { index + length } else { index };
+        relative.clamp(minimum, maximum)
+    };
+    let start = start.map_or(default_start, normalize);
+    let stop = stop.map_or(default_stop, normalize);
+    Some(
+        std::iter::successors(Some(start), move |index| index.checked_add(step))
+            .take_while(move |&index| if step > 0 { index < stop } else { index > stop })
+            .map(|index| index as usize),
+    )
+}
+
+fn bounded_builtin_format(expression: &Expression, value: &Value, specification: &str) -> bool {
+    let integer = matches!(value, Value::Integer(_) | Value::Bool(_))
+        || matches!(expression.kind, ExpressionKind::Scalar(Some(_)));
+    let text = matches!(value, Value::Text(_) | Value::UnknownText);
+    let dimension = |digits: &str, limit: u16| {
+        !digits.is_empty()
+            && digits.bytes().all(|byte| byte.is_ascii_digit())
+            && digits.parse::<u16>().is_ok_and(|number| number <= limit)
+    };
+    if let Some(width) = specification.strip_prefix(['<', '>', '^']) {
+        return (text || integer) && dimension(width, 1024);
+    }
+    if let Some(width) = specification.strip_suffix('d') {
+        return integer && (width.is_empty() || dimension(width, 1024));
+    }
+    if let Some(precision) = specification
+        .strip_prefix('.')
+        .and_then(|value| value.strip_suffix('f'))
+    {
+        return integer && dimension(precision, 32);
+    }
+    specification == "," && integer || (integer || text) && dimension(specification, 1024)
+}
+
 fn is_deferred_possible_edge(kind: &str) -> bool {
     is_atexit_edge(kind)
         || matches!(
             kind,
             django_checks::CALLBACK
+                | SOURCE_PROXY_METHOD
+                | UNRESOLVED_RECEIVER
+                | UNRESOLVED_CALLBACK
+                | OPAQUE_EXPORT_CANDIDATE
+                | "print_formatting"
+                | source_registry::PUBLICATION
+                | source_registry::NAMESPACE_BINDING
                 | celery::LOGGING_CALLBACK
                 | django_forms::VALIDATION_HOOK
                 | "logging_factory"
@@ -11964,7 +20900,10 @@ fn is_deferred_possible_edge(kind: &str) -> bool {
 }
 
 fn is_atexit_edge(kind: &str) -> bool {
-    matches!(kind, "atexit_registration" | "atexit_argument")
+    matches!(
+        kind,
+        "atexit_registration" | "atexit_argument" | source_provider_calls::SHUTDOWN_REGISTRATION
+    )
 }
 
 fn is_typing_annotated(value: &Value) -> bool {
@@ -11985,10 +20924,76 @@ fn is_typer_constructor(name: &str) -> bool {
     matches!(name, "typer.Typer" | "typer.main.Typer")
 }
 
+fn literal_json_value(expression: &Expression, depth: usize) -> bool {
+    if depth >= MAX_BINDING_CHAIN {
+        return false;
+    }
+    match &expression.kind {
+        ExpressionKind::None
+        | ExpressionKind::Bool(_)
+        | ExpressionKind::Scalar(Some(_))
+        | ExpressionKind::Text(_) => true,
+        ExpressionKind::Sequence { items, .. } => {
+            items.iter().all(|item| literal_json_value(item, depth + 1))
+        }
+        ExpressionKind::Dictionary(items) => {
+            let (pairs, rest) = items.as_chunks::<2>();
+            rest.is_empty()
+                && pairs.iter().all(|[key, value]| {
+                    matches!(key.kind, ExpressionKind::Text(_))
+                        && literal_json_value(value, depth + 1)
+                })
+        }
+        _ => false,
+    }
+}
+
+fn is_builtin_exception(name: &str) -> bool {
+    matches!(
+        name,
+        "ArithmeticError"
+            | "AssertionError"
+            | "AttributeError"
+            | "BaseException"
+            | "BlockingIOError"
+            | "BrokenPipeError"
+            | "ConnectionError"
+            | "EOFError"
+            | "Exception"
+            | "FileExistsError"
+            | "FileNotFoundError"
+            | "ImportError"
+            | "IndexError"
+            | "IsADirectoryError"
+            | "KeyError"
+            | "LookupError"
+            | "MemoryError"
+            | "ModuleNotFoundError"
+            | "NameError"
+            | "NotADirectoryError"
+            | "NotImplementedError"
+            | "OSError"
+            | "OverflowError"
+            | "PermissionError"
+            | "ProcessLookupError"
+            | "RecursionError"
+            | "RuntimeError"
+            | "StopIteration"
+            | "TimeoutError"
+            | "TypeError"
+            | "UnicodeDecodeError"
+            | "UnicodeEncodeError"
+            | "UnicodeError"
+            | "ValueError"
+            | "ZeroDivisionError"
+    )
+}
+
 fn is_known_call(name: &str, phase03: bool) -> bool {
     name.starts_with("builtins.")
         || phase03
             && (name.starts_with("pydantic.BaseModel.")
+                || matches!(name, "inspect.currentframe" | "sys._getframe")
                 || is_fastapi_field_marker(name)
                 || is_django_signal_constructor(name)
                 || is_flask_login_constructor(name)
@@ -12223,7 +21228,7 @@ fn framework_class_provider(name: &str) -> Option<FrameworkClassRole> {
         "asyncio.Protocol" | "asyncio.protocols.Protocol" => {
             Some(FrameworkClassRole::StdlibAsyncProtocol)
         }
-        "ctypes.Structure" => Some(FrameworkClassRole::StdlibCtypesStructure),
+        "ctypes.Structure" | "ctypes.Union" => Some(FrameworkClassRole::StdlibCtypesStructure),
         "traitlets.config.LoggingConfigurable"
         | "traitlets.config.configurable.LoggingConfigurable"
         | "traitlets.config.Configurable"
@@ -12309,6 +21314,11 @@ fn framework_class_provider(name: &str) -> Option<FrameworkClassRole> {
             Some(FrameworkClassRole::DrfPageNumberPagination)
         }
         "click.Command" | "click.core.Command" => Some(FrameworkClassRole::ClickCommand),
+        "setuptools.Command"
+        | "setuptools._distutils.cmd.Command"
+        | "distutils.core.Command"
+        | "distutils.cmd.Command" => Some(FrameworkClassRole::PackagingCommand),
+        class_protocols::RESOURCE => Some(FrameworkClassRole::TwistedResource),
         "rest_framework.serializers.Serializer" | "rest_framework.serializers.ModelSerializer" => {
             Some(FrameworkClassRole::DrfSerializer)
         }
@@ -12379,6 +21389,104 @@ mod tests {
     use super::*;
     use skarmory_python::phase02::extract;
 
+    #[test]
+    #[ignore = "requires the pinned Skylos configured class entrypoint fixture"]
+    fn pinned_configured_class_entrypoint() {
+        let root = std::env::var_os("SKARMORY_PHASE03_ENTRYPOINT_FIXTURE").unwrap();
+        let output = std::env::var_os("SKARMORY_PHASE03_ENTRYPOINT_REPORT").unwrap();
+        let report = super::super::scan(
+            Path::new(&root),
+            &super::super::Options {
+                profile: super::super::Profile::SkylosPhase03,
+                confidence: Some(0),
+                grep_verify: Some(false),
+                ..super::super::Options::default()
+            },
+        )
+        .unwrap();
+        std::fs::write(output, serde_json::to_vec(&report).unwrap()).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires the pinned module loader fixture"]
+    fn pinned_module_loader_analysis() {
+        let root =
+            PathBuf::from(std::env::var_os("SKARMORY_PHASE03_MODULE_LOADER_FIXTURE").unwrap());
+        let output =
+            PathBuf::from(std::env::var_os("SKARMORY_PHASE03_MODULE_LOADER_REPORT").unwrap());
+        let mut sources = Vec::new();
+        let mut pending = vec![root.clone()];
+        while let Some(directory) = pending.pop() {
+            let mut entries = std::fs::read_dir(&directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect::<Vec<_>>();
+            entries.sort();
+            for path in entries.into_iter().rev() {
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.extension().is_some_and(|extension| extension == "py") {
+                    let relative = path.strip_prefix(&root).unwrap();
+                    let label = relative.to_string_lossy().replace('\\', "/");
+                    let module_path = relative.with_extension("");
+                    let mut components = module_path
+                        .components()
+                        .filter_map(|component| component.as_os_str().to_str())
+                        .collect::<Vec<_>>();
+                    let is_package = relative
+                        .file_name()
+                        .is_some_and(|name| name == "__init__.py");
+                    if is_package {
+                        components.pop();
+                    }
+                    let module_name = components.join(".");
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    sources.push(AnalyzedFile {
+                        path: label,
+                        module: module_name,
+                        is_package,
+                        fastapi_router_mode: FastapiRouterMode::Auto,
+                        facts: skarmory_python::phase02::extract_with_project_wildcards(&source)
+                            .unwrap(),
+                    });
+                }
+            }
+        }
+        sources.sort_by(|left, right| left.path.cmp(&right.path));
+        let analysis = analyze_phase03(&sources, &[]);
+        let native = super::super::scan(
+            &root,
+            &super::super::Options {
+                profile: super::super::Profile::SkylosPhase03,
+                confidence: Some(0),
+                grep_verify: Some(false),
+                trace_file: super::super::EvidenceInput::Disabled,
+                coverage_file: super::super::EvidenceInput::Disabled,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let report: serde_json::Value = serde_json::from_str(&native.to_json().unwrap()).unwrap();
+        let observation = serde_json::json!({
+            "module_loader_contracts": analysis.module_loader_contracts,
+            "direct_argument_audit": analysis.direct_argument_audit,
+            "module_loader_targets": report["module_loader_targets"].as_array().cloned().unwrap_or_default(),
+            "analysis_unused_classes": analysis
+                .findings
+                .iter()
+                .filter(|finding| finding.category == Category::Class)
+                .map(|finding| finding.full_name.clone())
+                .collect::<Vec<_>>(),
+            "analysis_uncertainties": analysis.uncertainties,
+            "coverage": report["coverage"],
+            "selected_paths": report["selected_paths"],
+            "unused_classes": report["unused_classes"],
+            "unused_imports": report["unused_imports"],
+            "evidence": report["dead_code_evidence"],
+        });
+        std::fs::write(output, serde_json::to_vec(&observation).unwrap()).unwrap();
+    }
+
     fn module(path: &str, name: &str, text: &str) -> AnalyzedFile {
         AnalyzedFile {
             path: path.into(),
@@ -12387,6 +21495,247 @@ mod tests {
             fastapi_router_mode: FastapiRouterMode::Auto,
             facts: extract(text).unwrap(),
         }
+    }
+
+    fn phase03_module(path: &str, name: &str, text: &str) -> AnalyzedFile {
+        AnalyzedFile {
+            path: path.into(),
+            module: name.into(),
+            is_package: path.ends_with("__init__.py"),
+            fastapi_router_mode: FastapiRouterMode::Auto,
+            facts: skarmory_python::phase02::extract_with_project_wildcards(text).unwrap(),
+        }
+    }
+
+    const LAZY_EXPORT_CONSUMER: &str = "from app import Thing\nThing()\n";
+
+    fn lazy_guard_report(
+        source: &str,
+        shadow: Option<&str>,
+        consumer: &str,
+        app_path: &str,
+    ) -> (BTreeMap<&'static str, String>, Analysis) {
+        let phase03_module = |path: &str, module: &str, source: &str| AnalyzedFile {
+            path: path.into(),
+            module: module.into(),
+            is_package: path.ends_with("__init__.py"),
+            fastapi_router_mode: FastapiRouterMode::Auto,
+            facts: skarmory_python::phase02::extract_with_project_wildcards(source).unwrap(),
+        };
+        let mut files = vec![
+            phase03_module(app_path, "app", source),
+            phase03_module("pkg/__init__.py", "pkg", ""),
+            phase03_module("pkg/mod.py", "pkg.mod", "def Thing(): return 1\n"),
+            phase03_module("consumer.py", "consumer", consumer),
+        ];
+        if let Some(shadow) = shadow {
+            files.push(phase03_module("importlib.py", "importlib", shadow));
+        }
+        let report = analyze_phase03(&files, &[]);
+        let resolved = report
+            .evidence
+            .iter()
+            .filter(|evidence| {
+                // Ignore fixture setup calls in the consumer itself.
+                evidence.file != "consumer.py"
+                    && evidence.kind == "direct_call"
+                    && evidence.certainty == "certain"
+            })
+            .map(|evidence| evidence.full_name.as_str())
+            .collect::<BTreeSet<_>>();
+        let exports = match resolved.into_iter().collect::<Vec<_>>().as_slice() {
+            [] => BTreeMap::new(),
+            [target] => BTreeMap::from([("Thing", (*target).to_owned())]),
+            targets => panic!("the single lazy lookup retained multiple callees: {targets:?}"),
+        };
+        (exports, report)
+    }
+
+    #[test]
+    #[ignore = "requires the original Skylos lazy export proof fixture"]
+    fn pinned_lazy_export_guard() {
+        let fixture =
+            PathBuf::from(std::env::var_os("SKARMORY_PHASE03_LAZY_EXPORT_FIXTURE").unwrap());
+        let output = std::env::var_os("SKARMORY_PHASE03_LAZY_EXPORT_REPORT").unwrap();
+        let source = std::fs::read_to_string(&fixture).unwrap();
+        let shadow = match std::fs::read_to_string(fixture.with_file_name("importlib.py")) {
+            Ok(source) => Some(source),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => panic!("unable to read the pinned local importlib provider: {error}"),
+        };
+        let table_control =
+            match std::fs::read_to_string(fixture.with_file_name("lazy-table-control.py")) {
+                Ok(source) => Some(source),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => panic!("unable to read the native lazy table control: {error}"),
+            };
+        // These original table hooks let unknown names raise KeyError. Use
+        // a package for both replays so from-import has a real __path__.
+        let app_path = if table_control.is_some() {
+            "app/__init__.py"
+        } else {
+            "app.py"
+        };
+        let (control, positive) = lazy_guard_report(
+            table_control.as_deref().unwrap_or(&source),
+            None,
+            LAZY_EXPORT_CONSUMER,
+            app_path,
+        );
+        assert!(positive.issues.is_empty(), "{:?}", positive.issues);
+        assert_eq!(control, BTreeMap::from([("Thing", "pkg.mod.Thing".into())]));
+        let (exports, report) = if shadow.is_some() || table_control.is_some() {
+            lazy_guard_report(&source, shadow.as_deref(), LAZY_EXPORT_CONSUMER, app_path)
+        } else {
+            (control, positive)
+        };
+        let result = serde_json::json!({
+            "exports": exports,
+            "complete": report.issues.is_empty(),
+            "unresolved": report.issues.iter().any(|issue| issue.kind == "unresolved_lazy_export"),
+        });
+        std::fs::write(output, serde_json::to_vec(&result).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn lazy_export_table_requires_stable_rows_and_a_proven_loader() {
+        let table = "_LAZY = {'Thing': ('pkg.mod', 'Thing')}\n";
+        let builtin_hook = "def __getattr__(name):\n    module, attr = _LAZY[name]\n    return getattr(__import__(module, fromlist=[attr]), attr)\n";
+        let guarded_hook = "def __getattr__(name):\n    try:\n        module, attr = _LAZY[name]\n    except KeyError:\n        raise AttributeError(name) from None\n    return getattr(importlib.import_module(module), attr)\n";
+        let builtin = format!("{table}{builtin_hook}");
+        let guarded = format!("import importlib\n{table}{guarded_hook}");
+        for source in [&builtin, &guarded] {
+            let (exports, report) =
+                lazy_guard_report(source, None, LAZY_EXPORT_CONSUMER, "app/__init__.py");
+            assert!(report.issues.is_empty(), "{:?}", report.issues);
+            assert_eq!(exports, BTreeMap::from([("Thing", "pkg.mod.Thing".into())]));
+        }
+
+        for source in [
+            builtin.replace("fromlist=[attr]", "fromlist=[]"),
+            format!("{table}other = _LAZY\n{builtin_hook}"),
+            format!("{table}_LAZY['Thing'] = ('pkg.other', 'Other')\n{builtin_hook}"),
+            format!("{table}rewrite(_LAZY)\n{builtin_hook}"),
+            format!("{table}from other import __import__\n{builtin_hook}"),
+            format!("import importlib\nfrom other import KeyError\n{table}{guarded_hook}"),
+            format!("import importlib\nfrom other import AttributeError\n{table}{guarded_hook}"),
+        ] {
+            let (exports, report) =
+                lazy_guard_report(&source, None, LAZY_EXPORT_CONSUMER, "app/__init__.py");
+            assert!(exports.is_empty(), "{source}\n{exports:?}");
+            assert!(
+                report
+                    .issues
+                    .iter()
+                    .any(|issue| issue.kind == "unresolved_lazy_export"),
+                "{source}\n{:?}",
+                report.issues
+            );
+        }
+        for exposure in [
+            "from app import _LAZY as mapping\nmapping.clear()\n",
+            "import app\napp._LAZY.clear()\n",
+            "from app import __doc__\nimport sys\nsys.modules['app']._LAZY.clear()\n",
+            "getattr(__import__('app'), '_LAZY').clear()\n",
+            "import builtins\nbuiltins.__import__ = None\n",
+            "import builtins\ndef replace():\n    builtins.__import__ = None\nreplace()\n",
+        ] {
+            let consumer = format!("{exposure}{LAZY_EXPORT_CONSUMER}");
+            let (exports, report) = lazy_guard_report(&builtin, None, &consumer, "app/__init__.py");
+            assert!(exports.is_empty(), "{exposure}\n{exports:?}");
+            assert!(
+                report
+                    .issues
+                    .iter()
+                    .any(|issue| issue.kind == "unresolved_lazy_export"),
+                "{exposure}\n{:?}",
+                report.issues
+            );
+        }
+    }
+
+    #[test]
+    fn lazy_export_all_guard_requires_an_unaliased_literal_sequence() {
+        let prefix = "import importlib\n__all__ = ['Thing']\n";
+        let hook = "def __getattr__(name):\n    if name in __all__:\n        return getattr(importlib.import_module('pkg.mod'), name)\n    raise AttributeError(name)\n";
+        let source = format!("{prefix}{hook}");
+        let (exports, report) = lazy_guard_report(&source, None, LAZY_EXPORT_CONSUMER, "app.py");
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert_eq!(exports, BTreeMap::from([("Thing", "pkg.mod.Thing".into())]));
+
+        for intervening in [
+            "__all__.clear()\n",
+            "other = __all__\nother.clear()\n",
+            "__all__ = []\n",
+        ] {
+            let (exports, report) = lazy_guard_report(
+                &format!("{prefix}{intervening}{hook}"),
+                None,
+                LAZY_EXPORT_CONSUMER,
+                "app.py",
+            );
+            assert!(exports.is_empty(), "{exports:?}");
+            assert!(
+                report
+                    .issues
+                    .iter()
+                    .any(|issue| issue.kind == "unresolved_lazy_export"),
+                "{:?}",
+                report.issues
+            );
+        }
+
+        for exposure in [
+            "import app\napp.__all__.clear()\n",
+            "from app import __all__ as names\nnames.clear()\n",
+            "import app\napp.__all__ = []\n",
+        ] {
+            let consumer = format!("{exposure}{LAZY_EXPORT_CONSUMER}");
+            let (exports, report) = lazy_guard_report(&source, None, &consumer, "app.py");
+            assert!(exports.is_empty(), "{exports:?}");
+            assert!(
+                report
+                    .issues
+                    .iter()
+                    .any(|issue| issue.kind == "unresolved_lazy_export"),
+                "{:?}",
+                report.issues
+            );
+            assert!(
+                !report
+                    .evidence
+                    .iter()
+                    .any(|row| row.kind == "public_export" && row.full_name == "pkg.mod.Thing")
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the original mixed Click analysis fixture"]
+    fn pinned_click_dead_code_control() {
+        let fixture = std::env::var_os("SKARMORY_PHASE03_CLICK_CONTROL_FIXTURE").unwrap();
+        let output = std::env::var_os("SKARMORY_PHASE03_CLICK_CONTROL_REPORT").unwrap();
+        let source = std::fs::read_to_string(fixture).unwrap();
+        let report = analyze_phase03(&[module("app.py", "app", &source)], &[]);
+        let declarations: BTreeSet<_> = report
+            .evidence
+            .iter()
+            .filter(|row| row.full_name == "app.entry" && row.kind == "click_command_declaration")
+            .map(|row| row.certainty)
+            .collect();
+        let entry_called = report.evidence.iter().any(|row| {
+            row.full_name == "app.entry" && matches!(row.kind, "direct_call" | "grep_dynamic_call")
+        });
+        let result = serde_json::json!({
+            "complete": report.issues.is_empty(),
+            "unused": report.findings.iter()
+                .filter(|row| row.category == Category::Function)
+                .map(|row| &row.full_name)
+                .collect::<BTreeSet<_>>(),
+            "entry_declarations": declarations,
+            "entry_called": entry_called,
+        });
+        std::fs::write(output, serde_json::to_vec(&result).unwrap()).unwrap();
     }
 
     #[test]
@@ -12465,6 +21814,14 @@ mod tests {
             .filter(|row| row.kind == "fastapi_registration" && row.certainty == "certain")
             .map(|row| (&row.file, row.line))
             .collect();
+        let registrations = |kind| {
+            report
+                .evidence
+                .iter()
+                .filter(move |row| row.kind == kind)
+                .map(|row| (&row.full_name, row.certainty))
+                .collect::<BTreeSet<_>>()
+        };
         let result = serde_json::json!({
             "complete": report.issues.is_empty(),
             "incomplete_reason": evidence.limited.then_some("call_event_budget"),
@@ -12473,6 +21830,44 @@ mod tests {
             "roots": roots,
             "callback_parameters": evidence.callback_parameters,
             "injected_parameters": evidence.injected_parameters,
+            "fastapi_registrations": registrations("fastapi_registration"),
+            "flask_registrations": registrations("flask_registration"),
+        });
+        std::fs::write(output, serde_json::to_vec(&result).unwrap()).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires the pinned FastAPI truth-chain fixture"]
+    fn pinned_fastapi_truth_chain() {
+        let fixture = std::env::var_os("SKARMORY_PHASE03_FASTAPI_TRUTH_FIXTURE").unwrap();
+        let output = std::env::var_os("SKARMORY_PHASE03_FASTAPI_TRUTH_REPORT").unwrap();
+        let source = std::fs::read_to_string(fixture).unwrap();
+        let report = analyze_phase03(&[module("app.py", "app", &source)], &[]);
+        assert!(
+            report.definitions.values().any(|row| {
+                row.name == "app.endpoint" && row.kind == "function" && row.line == 3
+            })
+        );
+        let registrations: Vec<_> = report
+            .evidence
+            .iter()
+            .filter(|row| row.kind == "fastapi_registration")
+            .collect();
+        let locations = |certainty| {
+            registrations
+                .iter()
+                .filter(move |row| row.certainty == certainty)
+                .map(|row| (&row.file, row.line))
+                .collect::<BTreeSet<_>>()
+        };
+        let result = serde_json::json!({
+            "complete": report.issues.is_empty(),
+            "issues": report.issues,
+            "candidates": report.fastapi_route_declarations.iter()
+                .map(|row| (&row.file, row.line))
+                .collect::<BTreeSet<_>>(),
+            "roots": locations("certain"),
+            "uncertain": locations("possible"),
         });
         std::fs::write(output, serde_json::to_vec(&result).unwrap()).unwrap();
     }
@@ -12486,6 +21881,808 @@ mod tests {
             .collect();
         names.sort_unstable();
         names
+    }
+
+    #[test]
+    fn literal_pathlib_constructors_resolve_imports_without_invoking_fspath() {
+        let packages = [
+            module("pkg/__init__.py", "pkg", ""),
+            module("pkg/unused.py", "pkg.unused", "from pathlib import Path\n"),
+            module("pkg/tools.py", "pkg.tools", "from pathlib import Path\n"),
+            module(
+                "pkg/app.py",
+                "pkg.app",
+                "from pathlib import PurePath\nfrom pkg.tools import Path\nprint(Path('.'), PurePath('src'))\n",
+            ),
+        ];
+        let report = analyze_phase03(&packages, &[]);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        let unused: Vec<_> = report
+            .findings
+            .iter()
+            .filter_map(|finding| {
+                (finding.category == Category::Import).then_some(finding.file.as_str())
+            })
+            .collect();
+        assert_eq!(unused, ["pkg/unused.py"]);
+
+        for source in [
+            "from pathlib import Path\nclass Input:\n    def __fspath__(self): return '.'\nPath(Input())\n",
+            "from pathlib import Path\ndef replace(cls, value): return value\nPath.__new__ = replace\nPath('.')\n",
+        ] {
+            let report = analyze_phase03(&[module("app.py", "app", source)], &[]);
+            assert!(
+                report
+                    .issues
+                    .iter()
+                    .any(|issue| issue.kind == "unresolved_call"),
+                "{:?}",
+                report.issues
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_closure_call_reads_both_prior_import_arms() {
+        let report = analyze_phase03(
+            &[module(
+                "app.py",
+                "app",
+                r#"def choose(flag):
+    from math import floor as reader
+    if flag:
+        from json import loads as reader
+    else:
+        from pickle import loads as reader
+
+    def build():
+        return reader
+
+    return build()
+
+print(choose(True))
+"#,
+            )],
+            &[],
+        );
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert_eq!(names(&report, Category::Import), ["floor"]);
+    }
+
+    #[test]
+    fn optional_reexports_read_both_fallback_bindings_by_source_identity() {
+        let report = analyze_phase03(
+            &[
+                phase03_module(
+                    "bridge.py",
+                    "bridge",
+                    concat!(
+                        "from os import sep\n",
+                        "try:\n",
+                        "    from json import dumps as encode, loads as decode\n",
+                        "except (ImportError, ModuleNotFoundError):\n",
+                        "    from simplejson import dumps as encode, loads as decode\n",
+                    ),
+                ),
+                phase03_module(
+                    "entry.py",
+                    "entry",
+                    "from bridge import encode\nencode(1)\n",
+                ),
+            ],
+            &[],
+        );
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert!(report.read_imports.contains("json.dumps"));
+        assert!(report.read_imports.contains("simplejson.dumps"));
+        assert!(!report.read_imports.contains("json.loads"));
+        assert!(!report.read_imports.contains("simplejson.loads"));
+        assert!(!report.read_imports.contains("os.sep"));
+    }
+
+    #[test]
+    fn import_error_handler_reads_the_try_prefix_and_ignores_unreachable_handlers() {
+        let reached = analyze_phase03(
+            &[phase03_module(
+                "app.py",
+                "app",
+                "def read():\n    try:\n        import math as provider\n        raise ImportError()\n    except ImportError:\n        return provider\nprint(read())\n",
+            )],
+            &[],
+        );
+        assert!(reached.issues.is_empty(), "{:?}", reached.issues);
+        assert!(names(&reached, Category::Import).is_empty());
+
+        let unreachable = analyze_phase03(
+            &[phase03_module(
+                "app.py",
+                "app",
+                "def read():\n    try:\n        if True:\n            return 1\n        raise ImportError()\n    except ImportError:\n        import math\nread()\n",
+            )],
+            &[],
+        );
+        assert!(unreachable.issues.is_empty(), "{:?}", unreachable.issues);
+        assert_eq!(names(&unreachable, Category::Import), ["math"]);
+    }
+
+    #[test]
+    fn unconditional_import_error_handler_rebinding_replaces_the_try_prefix_binding() {
+        let report = analyze_phase03(
+            &[
+                phase03_module("pkg/__init__.py", "pkg", ""),
+                phase03_module(
+                    "pkg/left.py",
+                    "pkg.left",
+                    "def convert(value): return value\n",
+                ),
+                phase03_module(
+                    "pkg/consumer.py",
+                    "pkg.consumer",
+                    "try:\n    from pkg.left import convert as active\n    raise ImportError()\nexcept ImportError:\n    active = None\ndef use():\n    return active\n",
+                ),
+                phase03_module("main.py", "main", "from pkg.consumer import use\nuse()\n"),
+            ],
+            &[],
+        );
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert_eq!(names(&report, Category::Import), ["convert"]);
+    }
+
+    #[test]
+    fn scalar_comprehension_walrus_keeps_the_outer_type_import_unread() {
+        let report = analyze_phase03(
+            &[phase03_module(
+                "app.py",
+                "app",
+                "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from library import Group\ndef values():\n    items = [(Group := item) for item in (1,)]\n    return Group, items\ndef make():\n    from library import Group\n    return Group()\nvalues()\nmake()\n",
+            )],
+            &[],
+        );
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert_eq!(names(&report, Category::Import), ["Group"]);
+    }
+
+    #[test]
+    fn walrus_bindings_follow_short_circuit_execution_and_statement_order() {
+        let skipped = analyze_phase03(
+            &[phase03_module(
+                "app.py",
+                "app",
+                "import math as target\nflag = False and (target := None)\nprint(target)\n",
+            )],
+            &[],
+        );
+        assert!(skipped.issues.is_empty(), "{:?}", skipped.issues);
+        assert!(names(&skipped, Category::Import).is_empty());
+
+        let executed = analyze_phase03(
+            &[phase03_module(
+                "app.py",
+                "app",
+                "import math as target\n(target := None)\nprint(target)\n",
+            )],
+            &[],
+        );
+        assert!(executed.issues.is_empty(), "{:?}", executed.issues);
+        assert_eq!(names(&executed, Category::Import), ["math"]);
+    }
+
+    #[test]
+    fn bounded_none_callers_select_optional_local_import_branches() {
+        let provider = || {
+            module(
+                "helpers.py",
+                "helpers",
+                "def recommend(task):\n    return task\ndef pick_unused(task):\n    return task\ndef pick_shadowed(task):\n    return task\n",
+            )
+        };
+        let inferred_none = analyze_phase03(
+            &[
+                provider(),
+                module(
+                    "app.py",
+                    "app",
+                    "def route(task, recommend_fn=None):\n    if recommend_fn is None:\n        from helpers import recommend as recommend_fn\n    return recommend_fn(task)\ndef stale(task, picker=None):\n    if picker is None:\n        from helpers import pick_unused\n    return task\ndef shadowed(task, chooser=None):\n    if chooser is None:\n        from helpers import pick_shadowed as chooser\n    chooser = len\n    return chooser(task)\nprint(route('task'), stale('unused'), shadowed('shadowed'))\n",
+                ),
+            ],
+            &[],
+        );
+        assert!(
+            inferred_none.issues.is_empty(),
+            "{:?}; {:?}",
+            inferred_none.issues,
+            inferred_none.direct_argument_audit
+        );
+        assert_eq!(
+            names(&inferred_none, Category::Import),
+            ["pick_shadowed", "pick_unused"]
+        );
+
+        let inferred_value = analyze_phase03(
+            &[
+                provider(),
+                module(
+                    "app.py",
+                    "app",
+                    "def custom(task):\n    return task\ndef route(task, recommend_fn=None):\n    if recommend_fn is None:\n        from helpers import recommend as recommend_fn\n    return recommend_fn(task)\nprint(route('task', custom))\n",
+                ),
+            ],
+            &[],
+        );
+        assert!(
+            inferred_value.issues.is_empty(),
+            "{:?}; {:?}",
+            inferred_value.issues,
+            inferred_value.direct_argument_audit
+        );
+        assert_eq!(names(&inferred_value, Category::Import), ["recommend"]);
+    }
+
+    #[test]
+    fn loaded_module_registration_uses_completed_final_namespace_bindings() {
+        let project = tempfile::tempdir().unwrap();
+        let write = |relative: &str, source: &str| {
+            let path = project.path().join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, source).unwrap();
+        };
+        write("base.py", "class Base:\n    pass\n");
+        write(
+            "loader.py",
+            "import importlib.util\ndef load(path):\n    spec = importlib.util.spec_from_file_location('extension', path)\n    module = importlib.util.module_from_spec(spec)\n    spec.loader.exec_module(module)\n    return module\n",
+        );
+        let app = "import inspect\nfrom pathlib import Path\nfrom base import Base\nfrom loader import load\ndef bootstrap():\n    def register(module):\n        for value in module.__dict__.values():\n            if inspect.isclass(value) and issubclass(value, Base):\n                print(value)\n    register(load(Path(__file__).parent / 'plugins' / 'active.py'))\nbootstrap()\n";
+        let options = super::super::Options {
+            profile: super::super::Profile::SkylosPhase03,
+            grep_verify: Some(false),
+            confidence: Some(0),
+            ..Default::default()
+        };
+        let analyze = |plugin: &str, application: &str| {
+            write("app.py", application);
+            write("plugins/active.py", plugin);
+            let report = super::super::scan(project.path(), &options).unwrap();
+            serde_json::from_str::<serde_json::Value>(&report.to_json().unwrap()).unwrap()
+        };
+
+        let active = "from base import Base\nclass Active(Base):\n    pass\n";
+        let loaded = analyze(active, app);
+        assert_eq!(loaded["coverage"]["status"], "complete", "{loaded}");
+        assert!(
+            loaded["dead_code_evidence"]["symbols"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["qualified_name"] == "plugins.active.Active"
+                    && row["evidence"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|event| { event["kind"] == "subclass_discovery" }))
+        );
+
+        for plugin in ["Active = None\n", "del Active\n"] {
+            let rebound = analyze(&format!("{active}{plugin}"), app);
+            assert_eq!(rebound["coverage"]["status"], "complete", "{rebound}");
+            assert!(
+                rebound["unused_classes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["full_name"] == "plugins.active.Active")
+            );
+            assert!(
+                !rebound["dead_code_evidence"]["symbols"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["qualified_name"] == "plugins.active.Active"
+                        && row["evidence"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|event| { event["kind"] == "subclass_discovery" }))
+            );
+        }
+
+        for plugin in [
+            "raise RuntimeError('before')\nfrom base import Base\nclass Active(Base):\n    pass\n",
+            "from base import Base\nclass Active(Base):\n    pass\nraise RuntimeError('after')\n",
+        ] {
+            let failed = analyze(plugin, app);
+            assert_eq!(failed["coverage"]["status"], "incomplete", "{failed}");
+            assert!(
+                !failed["dead_code_evidence"]["symbols"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["qualified_name"] == "plugins.active.Active"
+                        && row["evidence"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|event| { event["kind"] == "subclass_discovery" }))
+            );
+        }
+
+        let shadowed_print = analyze(
+            active,
+            &app.replace(
+                "def bootstrap():",
+                "def print(value):\n    return None\ndef bootstrap():",
+            ),
+        );
+        assert_eq!(shadowed_print["coverage"]["status"], "incomplete");
+        assert!(
+            !shadowed_print["unused_functions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["full_name"] == "app.print")
+        );
+    }
+
+    #[test]
+    fn named_export_edits_preserve_reads_and_selected_package_exports() {
+        let source = "def keep(): return 1\ndef extra(): return 2\n\
+                      def _private(): return 3\nname = 'missing'\n__all__ = ['keep']\n\
+                      __all__.append(name)\n";
+        let package_source = source.replace("'missing'", "'extra'");
+        let package = |source| AnalyzedFile {
+            facts: skarmory_python::phase02::extract_with_project_wildcards(source).unwrap(),
+            ..module("pkg/__init__.py", "pkg", "")
+        };
+        let report = analyze_phase03(&[package(&package_source)], &[]);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert_eq!(names(&report, Category::Function), ["_private"]);
+        assert!(!names(&report, Category::Variable).contains(&"name"));
+
+        let regular = |source| AnalyzedFile {
+            facts: skarmory_python::phase02::extract_with_project_wildcards(source).unwrap(),
+            ..module("app.py", "app", "")
+        };
+        let report = analyze_phase03(&[regular(source)], &[]);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert_eq!(names(&report, Category::Function), ["_private", "extra"]);
+        let inert_overwrite = format!("name = 'previous'\n__all__ = ['previous']\n{source}");
+        let report = analyze_phase03(&[regular(&inert_overwrite)], &[]);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert_eq!(names(&report, Category::Function), ["_private", "extra"]);
+        let duplicate = source.replace("['keep']", "['missing']");
+        let report = analyze_phase03(&[regular(&duplicate)], &[]);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == "unresolved_export")
+        );
+        let report = analyze_phase03(
+            &[
+                regular(source),
+                AnalyzedFile {
+                    facts: skarmory_python::phase02::extract_with_project_wildcards(
+                        "from app import *\n",
+                    )
+                    .unwrap(),
+                    ..module("use_app.py", "use_app", "")
+                },
+            ],
+            &[],
+        );
+        assert!(!report.issues.is_empty(), "unbound star-import member");
+    }
+
+    #[test]
+    fn named_export_edits_abstain_when_an_overwritten_value_can_finalize() {
+        for overwritten in ["__all__", "selected"] {
+            let source = format!(
+                "def old(): return 1\ndef live(): return 2\n\
+                 class ExportList:\n    def __del__(self): selected.append('live')\n\
+                 {overwritten} = ExportList()\nselected = ['old']\n__all__ = []\n\
+                 __all__.extend(selected)\n"
+            );
+            let file = AnalyzedFile {
+                facts: skarmory_python::phase02::extract_with_project_wildcards(&source).unwrap(),
+                ..module("app.py", "app", "")
+            };
+            let report = analyze_phase03(&[file], &[]);
+            assert!(
+                report
+                    .issues
+                    .iter()
+                    .any(|issue| issue.kind == "unresolved_call"),
+                "overwriting {overwritten}: {:?}",
+                report.issues
+            );
+        }
+    }
+
+    #[test]
+    fn ordered_subclass_replacement_keeps_an_empty_result_and_bindings() {
+        for replacement in [
+            "Base.__subclasses__ = lambda: []",
+            "setattr(Base, '__subclasses__', lambda: [])",
+        ] {
+            let source = format!("class Base: pass\n{replacement}\nBase.__subclasses__()\n");
+            let report = analyze_phase03(&[module("app.py", "app", &source)], &[]);
+            assert!(report.issues.is_empty(), "{:?}", report.issues);
+            assert!(
+                report
+                    .evidence
+                    .iter()
+                    .all(|edge| edge.kind != "subclass_discovery")
+            );
+
+            for unusable in [
+                source.replace("Base.__subclasses__()", "Base().__subclasses__()"),
+                source.replace("lambda: []", "lambda: [1]"),
+            ] {
+                let report = analyze_phase03(&[module("app.py", "app", &unusable)], &[]);
+                assert!(!report.issues.is_empty(), "{unusable}");
+            }
+        }
+    }
+
+    #[test]
+    fn passive_metaclass_lookup_binds_the_class_without_explicit_arguments() {
+        let setup = "class Meta(type):\n    def __subclasses__(cls): return []\n\
+                     class Base(metaclass=Meta): pass\n\
+                     lookup = Base.__subclasses__\n";
+        for (call, complete) in [
+            ("lookup()", true),
+            ("lookup(object())", false),
+            ("Base.__subclasses__(cls=Base)", false),
+        ] {
+            let source = format!("{setup}{call}\n");
+            let report = analyze_phase03(&[module("app.py", "app", &source)], &[]);
+            assert_eq!(
+                report.issues.is_empty(),
+                complete,
+                "{call}: {:?}",
+                report.issues
+            );
+            assert!(
+                report
+                    .evidence
+                    .iter()
+                    .all(|edge| edge.kind != "subclass_discovery")
+            );
+        }
+    }
+
+    #[test]
+    fn atexit_checks_forwarded_arguments_for_a_passive_metaclass_lookup() {
+        let setup = "class Meta(type):\n    def __subclasses__(cls): return []\n\
+                     class Base(metaclass=Meta): pass\n\
+                     lookup = Base.__subclasses__\nfrom atexit import register\n";
+        for (arguments, complete) in [("", true), (", 1", false), (", cls=Base", false)] {
+            let source = format!("{setup}register(lookup{arguments})\n");
+            let report = analyze_phase03(&[module("app.py", "app", &source)], &[]);
+            assert_eq!(report.issues.is_empty(), complete, "{:?}", report.issues);
+            assert_eq!(
+                report
+                    .issues
+                    .iter()
+                    .any(|issue| issue.kind == "unresolved_callback"),
+                !complete,
+            );
+            assert_eq!(
+                report.evidence.iter().any(|edge| {
+                    edge.full_name == "app.Meta.__subclasses__"
+                        && edge.kind == "atexit_registration"
+                }),
+                complete,
+            );
+        }
+    }
+
+    #[test]
+    fn matching_lazy_lookup_preserves_only_its_type_import() {
+        let package = |contents: &str| module("pkg/__init__.py", "pkg", contents);
+        let provider = || {
+            module(
+                "pkg/models.py",
+                "pkg.models",
+                "class Entry: pass\nclass Unlisted: pass\n",
+            )
+        };
+        let source = r#"import importlib
+from typing import TYPE_CHECKING as CHECK_TYPES
+if CHECK_TYPES:
+    from pkg.models import Entry, Unlisted
+__all__ = ["Entry"]
+
+def __getattr__(name):
+    if name == "Entry":
+        return getattr(importlib.import_module("pkg.models"), name)
+    raise AttributeError(name)
+"#;
+
+        for contents in [
+            source.to_owned(),
+            source.replace(
+                r#"        return getattr(importlib.import_module("pkg.models"), name)"#,
+                "        loaded = importlib.import_module(\"pkg.models\")\n        return getattr(loaded, name)",
+            ),
+        ] {
+            let report = analyze_phase03(&[package(&contents), provider()], &[]);
+            assert!(report.issues.is_empty(), "{:?}", report.issues);
+            assert_eq!(names(&report, Category::Import), ["Unlisted"]);
+            assert!(report.evidence.iter().any(|edge| {
+                edge.full_name == "pkg.models.Entry" && edge.kind == "public_export"
+            }));
+        }
+
+        let unlisted = source.replace(r#"["Entry"]"#, "[]");
+        let report = analyze_phase03(&[package(&unlisted), provider()], &[]);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert_eq!(names(&report, Category::Import), ["Unlisted"]);
+        assert!(
+            !report.evidence.iter().any(|edge| {
+                edge.full_name == "pkg.models.Entry" && edge.kind == "public_export"
+            })
+        );
+
+        for contents in [
+            unlisted.replace(r#"("pkg.models"), name)"#, r#"("pkg.other"), name)"#),
+            unlisted.replace(
+                "from typing import",
+                "importlib.import_module = print\nfrom typing import",
+            ),
+            unlisted.replace("if CHECK_TYPES:", "CHECK_TYPES = True\nif CHECK_TYPES:"),
+        ] {
+            let report = analyze_phase03(
+                &[
+                    package(&contents),
+                    provider(),
+                    module("pkg/other.py", "pkg.other", "class Entry: pass\n"),
+                ],
+                &[],
+            );
+            assert!(
+                names(&report, Category::Import).contains(&"Entry"),
+                "{:?}",
+                report.findings
+            );
+        }
+    }
+
+    #[test]
+    fn annotated_lazy_table_preserves_its_matching_type_import() {
+        let source = r#"from typing import TYPE_CHECKING, Any
+if TYPE_CHECKING:
+    from pkg.models import Entry, Unlisted
+_LAZY = {"Entry": ("pkg.models", "Entry")}
+__all__ = []
+
+def __getattr__(name: str) -> Any:
+    module, attribute = _LAZY[name]
+    return getattr(__import__(module, fromlist=[attribute]), attribute)
+"#;
+        for (contents, used) in [
+            (source.to_owned(), true),
+            (source.replace("name: str", "name: factory()"), false),
+            (
+                source.replace("pkg.models\", \"Entry\"", "pkg.models\", \"Unlisted\""),
+                false,
+            ),
+        ] {
+            let report = analyze_phase03(
+                &[
+                    module("pkg/__init__.py", "pkg", &contents),
+                    module(
+                        "pkg/models.py",
+                        "pkg.models",
+                        "class Entry: pass\nclass Unlisted: pass\n",
+                    ),
+                ],
+                &[],
+            );
+            let imports = names(&report, Category::Import);
+            assert_eq!(!imports.contains(&"Entry"), used, "{contents}\n{imports:?}");
+            assert!(imports.contains(&"Unlisted"), "{contents}\n{imports:?}");
+            if used {
+                assert!(report.issues.is_empty(), "{:?}", report.issues);
+                assert!(
+                    !report
+                        .evidence
+                        .iter()
+                        .any(|edge| edge.kind == "public_export")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn module_level_dotted_import_can_supply_a_later_definition() {
+        let body = "def run():\n    print('pkg.mod.time is slow here')\n    return pkg.mod.json.dumps({})\n# pkg.mod.os is patched here\n";
+        for (source, attached) in [
+            (format!("import pkg.mod\n{body}"), true),
+            (format!("{body}\nrun()\nimport pkg.mod\n"), false),
+        ] {
+            let report = analyze_phase03(
+                &[
+                    module("pkg/__init__.py", "pkg", ""),
+                    module(
+                        "pkg/mod.py",
+                        "pkg.mod",
+                        "import json\nimport os\nimport time\n",
+                    ),
+                    module("pkg/other.py", "pkg.other", &source),
+                ],
+                &[],
+            );
+            let imports = names(&report, Category::Import);
+            assert_eq!(
+                !imports.contains(&"json"),
+                attached,
+                "{source}\n{imports:?}"
+            );
+            assert!(
+                imports.contains(&"time") && imports.contains(&"os"),
+                "{imports:?}"
+            );
+            assert_eq!(report.issues.is_empty(), attached, "{:?}", report.issues);
+        }
+    }
+
+    #[test]
+    fn module_reader_sees_an_exhaustive_import_or_definition_after_initialization() {
+        let imported = "from pkg.core import fast";
+        let fallback = "def fast(value): return value";
+        let reader = "def use(): return fast(1)\n";
+        let branch = |yes, no| format!("if sys.platform == 'win32':\n    {yes}\nelse:\n    {no}\n");
+        for (source, complete) in [
+            (
+                format!("import sys\n{reader}{}", branch(imported, fallback)),
+                true,
+            ),
+            (
+                format!("import sys\n{}{reader}", branch(fallback, imported)),
+                true,
+            ),
+            (
+                format!("import sys\n{reader}use()\n{}", branch(imported, fallback)),
+                false,
+            ),
+            (
+                format!("import sys\n{reader}{}", branch(imported, "pass")),
+                false,
+            ),
+        ] {
+            let report = analyze_phase03(
+                &[
+                    module("pkg/__init__.py", "pkg", ""),
+                    module("pkg/core.py", "pkg.core", "def fast(value): return value\n"),
+                    module("pkg/mod.py", "pkg.mod", &source),
+                    module("main.py", "main", "from pkg.mod import use\nuse()\n"),
+                ],
+                &[],
+            );
+            assert_eq!(
+                report.issues.is_empty(),
+                complete,
+                "{source}\n{:?}",
+                report.issues
+            );
+            if complete {
+                assert!(
+                    names(&report, Category::Import).is_empty(),
+                    "{source}\n{:?}",
+                    report.findings
+                );
+                assert!(
+                    report
+                        .evidence
+                        .iter()
+                        .any(|edge| edge.full_name == "pkg.core.fast"
+                            && edge.kind == "direct_call"
+                            && edge.certainty == "possible")
+                );
+                assert!(
+                    report
+                        .evidence
+                        .iter()
+                        .any(|edge| edge.full_name == "pkg.mod.fast"
+                            && edge.kind == "direct_call"
+                            && edge.certainty == "possible")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_provider_replacement_remains_an_unmodeled_write() {
+        let report = analyze_phase03(
+            &[module(
+                "main.py",
+                "main",
+                "import importlib\ndef substitute(name): return None\nimportlib.import_module = substitute\n",
+            )],
+            &[],
+        );
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == "unresolved_attribute_write"),
+            "{:?}",
+            report.issues
+        );
+    }
+
+    #[test]
+    fn quoted_annotations_keep_type_imports_without_reading_metadata_or_executing_calls() {
+        let source = r#"from typing import Annotated as Meta, Literal as Choice, Optional, TYPE_CHECKING
+if TYPE_CHECKING:
+    from types_local import Context, Parameter
+from types_local import Metadata, Option, Numeric, Tagged, create
+
+def use(nested: "Optional['Parameter']", direct: Meta["Context", "Metadata"],
+        choice: Choice["Option"], unevaluated: "create()",
+        numeric: "Meta[Numeric, 1]", tagged: "Meta[Tagged, create(Metadata)]"):
+    return nested, direct, choice, unevaluated, numeric, tagged
+
+use(None, None, None, None, None, None)
+"#;
+        for future in ["", "from __future__ import annotations\n"] {
+            let code = format!("{future}{source}");
+            let mut app = module("app.py", "app", "");
+            app.facts = skarmory_python::phase02::extract_with_project_wildcards(&code).unwrap();
+            let result = analyze_phase03(
+                &[
+                    app,
+                    module(
+                        "types_local.py",
+                        "types_local",
+                        "class Context: pass\nclass Parameter: pass\nclass Metadata: pass\nclass Option: pass\nclass Numeric: pass\nclass Tagged: pass\ndef create(value): return 3\n",
+                    ),
+                ],
+                &[],
+            );
+            assert!(result.issues.is_empty(), "{:?}", result.issues);
+            assert_eq!(
+                names(&result, Category::Import),
+                ["Metadata", "Option", "create"]
+            );
+            assert!(names(&result, Category::Function).contains(&"create"));
+        }
+    }
+
+    #[test]
+    fn quoted_annotations_keep_each_feasible_import_binding() {
+        let source = r#"import os
+from models import Unreachable as Payload
+if os.getenv('FIRST'):
+    from models import First as Payload
+else:
+    from models import Second as Payload
+if os.getenv('REPLACE'):
+    from models import Kept as Item
+else:
+    Item = int
+
+def endpoint(value: 'Payload', optional: 'Item'):
+    return value, optional
+"#;
+        let files = [
+            module("app.py", "app", source),
+            module(
+                "models.py",
+                "models",
+                "class Unreachable: pass\nclass First: pass\nclass Second: pass\nclass Kept: pass\n",
+            ),
+        ];
+        let result = analyze_phase03(&files, &[]);
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
+        let unused: Vec<_> = result
+            .findings
+            .iter()
+            .filter_map(|finding| {
+                (finding.category == Category::Import).then_some(finding.full_name.as_str())
+            })
+            .collect();
+        assert_eq!(unused, ["models.Unreachable"]);
     }
 
     #[test]
@@ -14491,6 +24688,101 @@ _entry(True)
     }
 
     #[test]
+    fn phase03_current_frame_local_mapping_observes_only_the_current_scope() {
+        let readers = [
+            (
+                "from inspect import currentframe as frame",
+                "frame().f_locals[source]",
+            ),
+            (
+                "import inspect as frame_tools",
+                "frame_tools.currentframe().f_locals[source]",
+            ),
+            (
+                "from sys import _getframe as frame",
+                "frame().f_locals.get(source)",
+            ),
+            (
+                "import sys as runtime",
+                "runtime._getframe().f_locals[source]",
+            ),
+        ];
+        for (import, read) in readers {
+            let source = format!(
+                "{import}\ndef exported(source):\n    retained_value = object()\n    return {read}\n"
+            );
+            let report = analyze_phase03(&[module("pkg/__init__.py", "pkg", &source)], &[]);
+            assert!(report.issues.is_empty(), "{source}: {:?}", report.issues);
+            assert!(
+                !report
+                    .findings
+                    .iter()
+                    .any(|finding| { finding.full_name == "pkg.exported.retained_value" }),
+                "{source}: {:?}",
+                report.findings
+            );
+        }
+
+        let lookalike = "def frame():\n    return None\ndef exported():\n    quiet_value = object()\n    return frame().f_locals\n";
+        let report = analyze_phase03(&[module("pkg/__init__.py", "pkg", lookalike)], &[]);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| { finding.full_name == "pkg.exported.quiet_value" })
+        );
+
+        let conditional = "import os\nchoice = os.getenv('CHOICE')\nfrom inspect import currentframe as frame\nif choice:\n    frame = lambda: None\ndef exported(key):\n    quiet_value = object()\n    return frame().f_locals[key]\n";
+        let report = analyze_phase03(&[module("pkg/__init__.py", "pkg", conditional)], &[]);
+        assert!(report.issues.is_empty(), "issues: {:?}", report.issues);
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|finding| { finding.full_name == "pkg.exported.quiet_value" })
+        );
+
+        let local_conditional = "def exported(choice, key):\n    if choice:\n        from inspect import currentframe as frame\n    else:\n        frame = lambda: None\n    quiet_value = object()\n    return frame().f_locals[key]\n";
+        let report = analyze_phase03(&[module("pkg/__init__.py", "pkg", local_conditional)], &[]);
+        assert!(report.issues.is_empty(), "issues: {:?}", report.issues);
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|finding| { finding.full_name == "pkg.exported.quiet_value" })
+        );
+    }
+
+    #[test]
+    fn phase03_exported_module_and_class_data_are_public_roots() {
+        let source = r#"PUBLIC_SETTING = 3
+class Client:
+    public_setting = 3
+    def run(self):
+        forgotten_pipeline = object()
+        self.result = 4
+        return self.result
+"#;
+        let report = analyze_phase03(&[module("pkg/__init__.py", "pkg", source)], &[]);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| { finding.full_name == "pkg.Client.run.forgotten_pipeline" }),
+            "findings: {:?}; issues: {:?}",
+            report.findings,
+            report.issues
+        );
+        assert!(report.issues.is_empty(), "issues: {:?}", report.issues);
+        assert!(!report.findings.iter().any(|finding| {
+            matches!(
+                finding.full_name.as_str(),
+                "pkg.PUBLIC_SETTING" | "pkg.Client.public_setting" | "pkg.Client.result"
+            )
+        }));
+    }
+
+    #[test]
     fn escaping_local_namespace_retains_instance_calls_and_constructors() {
         let files = [module(
             "pkg/__init__.py",
@@ -14790,6 +25082,40 @@ async def unused():
                 && entry.kind == "local_namespace"
                 && entry.certainty == "possible"
         }));
+    }
+
+    #[test]
+    fn phase03_math_sqrt_requires_a_bounded_scalar_input() {
+        let scalar = [module(
+            "app.py",
+            "app",
+            "from math import sqrt as root\nRESULT = root(16)\n",
+        )];
+        let report = analyze_phase03(&scalar, &[]);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert_eq!(names(&report, Category::Variable), ["RESULT"]);
+
+        let custom = [module(
+            "app.py",
+            "app",
+            r#"import math
+
+class Custom:
+    def __float__(self):
+        return 16.0
+
+math.sqrt(Custom())
+"#,
+        )];
+        let report = analyze_phase03(&custom, &[]);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == "unresolved_call"),
+            "{:?}",
+            report.issues
+        );
     }
 
     #[test]
@@ -15118,6 +25444,18 @@ def explicit(source):
     }
 
     #[test]
+    fn same_name_module_alias_is_an_explicit_reexport() {
+        let files = [module(
+            "app.py",
+            "app",
+            "import json\nimport pathlib as pathlib\nfrom os import PathLike as PathLike\n",
+        )];
+        let result = analyze_phase03(&files, &[]);
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
+        assert_eq!(names(&result, Category::Import), ["json"]);
+    }
+
+    #[test]
     fn resolves_literal_lazy_import_with_real_loader_identity() {
         let package = |loader: &str, name: &str| {
             module(
@@ -15408,6 +25746,1025 @@ def explicit(source):
                 .unwrap()
                 .iter()
                 .any(|issue| issue["kind"] == "ambiguous_binding" && issue["line"] == call_line));
+        }
+    }
+
+    #[test]
+    fn phase03_final_local_closure_call_uses_the_binding_at_invocation() {
+        let source = r#"def early(): return 1
+def late(): return 2
+def outer():
+    target = early
+    def closure():
+        return target()
+    target = late
+    return closure()
+outer()
+"#;
+        let report = analyze_phase03(&[module("main.py", "main", source)], &[]);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert!(
+            report
+                .evidence
+                .iter()
+                .any(|edge| { edge.full_name == "main.late" && edge.kind == "direct_call" })
+        );
+        assert!(
+            !report
+                .evidence
+                .iter()
+                .any(|edge| { edge.full_name == "main.early" && edge.kind == "direct_call" })
+        );
+
+        let earlier_call = source.replace("    target = late", "    closure()\n    target = late");
+        let report = analyze_phase03(&[module("main.py", "main", &earlier_call)], &[]);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == "ambiguous_binding")
+        );
+    }
+
+    #[test]
+    fn phase03_nonlocal_setter_uses_the_active_alias_at_its_call() {
+        let scan = |source: &str| {
+            let file = AnalyzedFile {
+                path: "main.py".into(),
+                module: "main".into(),
+                is_package: false,
+                fastapi_router_mode: FastapiRouterMode::Auto,
+                facts: skarmory_python::phase02::extract_with_project_wildcards(source).unwrap(),
+            };
+            analyze_phase03(&[file], &[])
+        };
+        let reassigned = r#"def old(): return 1
+def selected(): return 2
+def configure():
+    replacement = old
+    active = replacement
+    def install():
+        nonlocal active
+        active = replacement
+    def invoke():
+        return active()
+    replacement = selected
+    install()
+    return invoke()
+configure()
+"#;
+        let private = r#"def old(): return 1
+def selected(): return 2
+class Service:
+    def configure(self):
+        active = old
+        __replacement = selected
+        def install():
+            nonlocal active
+            active = _Service__replacement
+        def invoke():
+            return active()
+        install()
+        return invoke()
+Service().configure()
+"#;
+        let private_unmangled = private.replace("_Service__replacement", "__replacement");
+        for source in [reassigned, private, &private_unmangled] {
+            let report = scan(source);
+            assert!(report.issues.is_empty(), "{:?}", report.issues);
+            assert!(
+                report.evidence.iter().any(|edge| {
+                    edge.full_name == "main.selected" && edge.kind == "direct_call"
+                })
+            );
+            assert!(names(&report, Category::Function).contains(&"old"));
+        }
+
+        let later_assignment = reassigned.replace(
+            "    replacement = selected\n    install()",
+            "    install()\n    replacement = selected",
+        );
+        let report = scan(&later_assignment);
+        assert!(report.issues.iter().any(|issue| {
+            issue.kind == "unsupported_construct"
+                && issue.message == "nonlocal assignment has no bounded closure call"
+        }));
+
+        let finalizing_overwrite = format!(
+            "def release(): pass\nclass Resource:\n    def __del__(self): release()\n{}",
+            reassigned.replace(
+                "    replacement = old\n    active = replacement",
+                "    replacement = Resource()\n    active = old",
+            )
+        );
+        let report = scan(&finalizing_overwrite);
+        assert!(report.issues.iter().any(|issue| {
+            issue.kind == "unsupported_construct"
+                && issue.message == "nonlocal assignment has no bounded closure call"
+        }));
+    }
+
+    #[test]
+    fn phase03_nonlocal_setter_requires_a_terminal_cell_read() {
+        let scan = |source: &str| {
+            let file = AnalyzedFile {
+                path: "main.py".into(),
+                module: "main".into(),
+                is_package: false,
+                fastapi_router_mode: FastapiRouterMode::Auto,
+                facts: skarmory_python::phase02::extract_with_project_wildcards(source).unwrap(),
+            };
+            analyze_phase03(&[file], &[])
+        };
+        let source = r#"def initial(): return 1
+def replacement(): return 2
+def final_task(): return 3
+def configure():
+    task = initial
+    def install():
+        nonlocal task
+        task = replacement
+    def invoke():
+        return task()
+    install()
+    return invoke()
+configure()
+"#;
+        let report = scan(source);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert!(
+            report
+                .evidence
+                .iter()
+                .any(|edge| { edge.full_name == "main.replacement" && edge.kind == "direct_call" })
+        );
+        assert!(names(&report, Category::Function).contains(&"initial"));
+
+        let intermediate_read = source.replace(
+            "    return invoke()",
+            "    saved = task\n    result = saved()\n    task = final_task\n    return invoke()",
+        );
+        let argument_read = source
+            .replace("def invoke():", "def invoke(result):")
+            .replace("    return invoke()", "    return invoke(task())");
+        for source in [intermediate_read, argument_read] {
+            let report = scan(&source);
+            assert!(
+                report.issues.iter().any(|issue| {
+                    issue.kind == "unsupported_construct"
+                        && issue.message == "nonlocal assignment has no bounded closure call"
+                }),
+                "{:?}",
+                report.issues
+            );
+        }
+    }
+
+    #[test]
+    fn phase03_closure_reads_the_rebound_receiver_at_the_terminal_call() {
+        let classes = "\
+class First:
+    def work(self): return 1
+class Second:
+    def work(self): return 2
+";
+        for (source, possible) in [
+            (
+                "
+def run():
+    selected = First()
+    def install():
+        nonlocal selected
+        selected = Second()
+    def execute():
+        return selected.work()
+    install()
+    return execute()
+run()
+",
+                false,
+            ),
+            (
+                "
+def run():
+    selected = First()
+    def install():
+        def write():
+            nonlocal selected
+            selected = Second()
+        write()
+    def execute():
+        return selected.work()
+    install()
+    return execute()
+run()
+",
+                false,
+            ),
+            (
+                "
+selected = First()
+def run():
+    def install():
+        global selected
+        selected = Second()
+    def execute():
+        return selected.work()
+    install()
+    return execute()
+run()
+",
+                false,
+            ),
+            (
+                "
+from external import dispatch
+def run():
+    selected = First()
+    def install():
+        nonlocal selected
+        selected = Second()
+    def execute():
+        return selected.work()
+    dispatch(install)
+    return execute()
+run()
+",
+                true,
+            ),
+            (
+                "
+from external import choose
+def run():
+    if choose():
+        selected = First()
+    else:
+        selected = Second()
+    def execute():
+        return selected.work()
+    return execute()
+run()
+",
+                true,
+            ),
+        ] {
+            let source = format!("{classes}{source}");
+            let main = AnalyzedFile {
+                path: "main.py".into(),
+                module: "main".into(),
+                is_package: false,
+                fastapi_router_mode: FastapiRouterMode::Auto,
+                facts: skarmory_python::phase02::extract_with_project_wildcards(&source).unwrap(),
+            };
+            let external = module(
+                "external.py",
+                "external",
+                "def dispatch(callback):\n    if __debug__:\n        callback()\n\ndef choose():\n    return __debug__\n",
+            );
+            let files = if possible {
+                vec![main, external]
+            } else {
+                vec![main]
+            };
+            let result = analyze_phase03(&files, &[]);
+            assert!(result.issues.is_empty(), "{source}\n{:?}", result.issues);
+            let called = |name, certainty| {
+                result.evidence.iter().any(|edge| {
+                    edge.full_name == name
+                        && edge.kind == "direct_call"
+                        && edge.certainty == certainty
+                })
+            };
+            assert!(
+                called(
+                    "main.Second.work",
+                    if possible { "possible" } else { "certain" }
+                ),
+                "{source}"
+            );
+            assert_eq!(called("main.First.work", "possible"), possible, "{source}");
+            assert!(!called("main.First.work", "certain"), "{source}");
+        }
+    }
+
+    #[test]
+    fn phase03_factory_dispatch_proves_only_the_methods_for_finite_call_inputs() {
+        let providers = "class First:\n    def run(self, value): return value\n\
+                         class Second:\n    @staticmethod\n    def run(value): return value\n\
+                         class Unrelated:\n    def run(self, value): return value\n\
+                         def build(kind):\n    if kind == 'first': return First()\n    return Second()\n";
+        let report = |receiver: &str, selector: &str, providers: &str| {
+            let source = format!(
+                "from providers import build\ndef dispatch(kind):\n{receiver}\ndispatch({selector})\n"
+            );
+            analyze_phase03(
+                &[
+                    module("app.py", "app", &source),
+                    module("providers.py", "providers", providers),
+                ],
+                &[],
+            )
+        };
+        let rescued = |report: &Analysis, class: &str, certainty| {
+            report.evidence.iter().any(|event| {
+                event.full_name == format!("providers.{class}.run")
+                    && event.kind == SOURCE_FACTORY_METHOD
+                    && event.certainty == certainty
+            })
+        };
+        for receiver in [
+            "    provider = build(kind)\n    return provider.run(kind)",
+            "    return build(kind).run(kind)",
+        ] {
+            let alternatives = report(receiver, "'first' if __debug__ else 'second'", providers);
+            assert!(alternatives.issues.is_empty(), "{:?}", alternatives.issues);
+            assert!(rescued(&alternatives, "First", "possible"));
+            assert!(rescued(&alternatives, "Second", "possible"));
+            assert!(!rescued(&alternatives, "Unrelated", "possible"));
+
+            let selected = report(receiver, "'first'", providers);
+            assert!(selected.issues.is_empty(), "{:?}", selected.issues);
+            assert!(rescued(&selected, "First", "certain"));
+            assert!(
+                selected
+                    .findings
+                    .iter()
+                    .any(|finding| finding.full_name == "providers.Second.run")
+            );
+
+            let opaque = report(receiver, "'first' if __debug__ else object()", providers);
+            assert!(
+                opaque
+                    .issues
+                    .iter()
+                    .any(|issue| issue.kind == "unresolved_call")
+            );
+
+            let shadowed = format!("def staticmethod(value): return value\n{providers}");
+            let unknown = report(receiver, "'second'", &shadowed);
+            assert!(
+                unknown
+                    .issues
+                    .iter()
+                    .any(|issue| issue.kind == "unresolved_call")
+            );
+        }
+    }
+
+    #[test]
+    fn phase03_global_cell_replay_requires_the_only_invocation_to_be_last() {
+        let source = r#"
+class First:
+    def work(self): return 1
+    def extra(self): return 3
+class Second:
+    def work(self): return 2
+    def extra(self): return 4
+
+selected = First()
+
+def run():
+    def install():
+        global selected
+        selected = Second()
+    def execute():
+        return selected.work()
+    install()
+    return execute()
+
+run()
+selected.extra()
+run()
+"#;
+        let file = AnalyzedFile {
+            path: "main.py".into(),
+            module: "main".into(),
+            is_package: false,
+            fastapi_router_mode: FastapiRouterMode::Auto,
+            facts: skarmory_python::phase02::extract_with_project_wildcards(source).unwrap(),
+        };
+        let report = analyze_phase03(&[file], &[]);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == "unsupported_construct"),
+            "{:?}",
+            report.issues
+        );
+    }
+
+    #[test]
+    fn phase03_recursive_closure_does_not_reuse_its_initial_receiver() {
+        let source = r#"class Primary:
+    def run(self): return 1
+class Fallback:
+    def run(self): return 2
+depth = 1
+def outer():
+    def invoke(worker, budget):
+        return worker.run()
+    return invoke(Primary(), depth)
+outer()
+"#;
+        let report = analyze_phase03(&[module("main.py", "main", source)], &[]);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert!(
+            report
+                .evidence
+                .iter()
+                .any(|edge| { edge.full_name == "main.Primary.run" && edge.kind == "direct_call" })
+        );
+
+        for recursive_branch in [
+            "        if budget:\n            return invoke(Fallback(), 0)\n",
+            "        if budget:\n            again = invoke\n            return again(Fallback(), 0)\n",
+        ] {
+            let source = source.replace(
+                "        return worker.run()",
+                &format!("{recursive_branch}        return worker.run()"),
+            );
+            let report = analyze_phase03(&[module("main.py", "main", &source)], &[]);
+            assert!(
+                report
+                    .issues
+                    .iter()
+                    .any(|issue| issue.kind == "unresolved_call"),
+                "{:?}",
+                report.issues
+            );
+            assert!(!report.evidence.iter().any(|edge| {
+                edge.full_name == "main.Primary.run" && edge.kind == "direct_call"
+            }));
+        }
+    }
+
+    #[test]
+    fn phase03_returned_closure_requires_the_factory_to_be_reached() {
+        let source = r#"def leaf(): return 1
+def factory():
+    def callback():
+        return leaf()
+    return callback
+"#;
+        let dormant = analyze_phase03(&[module("main.py", "main", source)], &[]);
+        assert!(dormant.issues.is_empty(), "{:?}", dormant.issues);
+        assert!(names(&dormant, Category::Function).contains(&"leaf"));
+
+        let source = format!("{source}handler = factory()\nhandler()\n");
+        let active = analyze_phase03(&[module("main.py", "main", &source)], &[]);
+        assert!(active.issues.is_empty(), "{:?}", active.issues);
+        assert!(active.evidence.iter().any(|edge| {
+            edge.full_name == "main.factory.callback" && edge.kind == "direct_call"
+        }));
+        assert!(!names(&active, Category::Function).contains(&"leaf"));
+    }
+
+    #[test]
+    fn phase03_exported_comprehension_exposes_only_allocated_receivers() {
+        let source = r#"class Worker:
+    def start(self):
+        return self.finish()
+    def finish(self):
+        return 1
+class Unrelated:
+    def start(self):
+        return 0
+def factory():
+    return [Worker() for item in (1,)]
+"#;
+        let exported = format!("{source}__all__ = ['factory']\n");
+        let report = analyze_phase03(&[module("main.py", "main", &exported)], &[]);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert!(
+            report.evidence.iter().any(|edge| {
+                edge.full_name == "main.Worker.start" && edge.kind == "public_export"
+            })
+        );
+        assert!(!report.evidence.iter().any(|edge| {
+            edge.full_name == "main.Unrelated.start" && edge.kind == "public_export"
+        }));
+
+        for inactive in [
+            exported.replace("(1,)", "()"),
+            format!("{source}factory()\n"),
+        ] {
+            let report = analyze_phase03(&[module("main.py", "main", &inactive)], &[]);
+            assert!(report.issues.is_empty(), "{:?}", report.issues);
+            assert!(!report.evidence.iter().any(|edge| {
+                edge.full_name == "main.Worker.start" && edge.kind == "public_export"
+            }));
+        }
+
+        let opaque = exported.replace("(1,)", "(1,) if item");
+        let report = analyze_phase03(&[module("main.py", "main", &opaque)], &[]);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == "unsupported_construct")
+        );
+    }
+
+    #[test]
+    fn phase03_comprehension_elements_require_default_protocols() {
+        let inherited_repr = r#"def label(): return "ran the helper"
+class Base:
+    def __repr__(self): return label()
+class Worker(Base): pass
+workers = [Worker() for item in (1,)]
+print(workers)
+"#;
+        let exported_iterator = r#"__all__ = ["build"]
+def open_cursor(): return iter(())
+class Worker:
+    def __iter__(self): return open_cursor()
+def build():
+    return [Worker() for item in (1,)]
+"#;
+        for (source, line) in [(inherited_repr, 6), (exported_iterator, 6)] {
+            let report = analyze_phase03(&[module("main.py", "main", source)], &[]);
+            assert!(
+                report.issues.iter().any(|issue| {
+                    issue.kind == "unsupported_construct" && issue.line == Some(line)
+                }),
+                "{:?}",
+                report.issues
+            );
+        }
+
+        // No instances carrying the iterator hook escape through the empty list.
+        let empty = exported_iterator.replace("(1,)", "()");
+        let report = analyze_phase03(&[module("main.py", "main", &empty)], &[]);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert!(!report.evidence.iter().any(|edge| {
+            edge.full_name == "main.Worker.__iter__" || edge.full_name == "main.open_cursor"
+        }));
+    }
+
+    #[test]
+    fn phase03_comprehension_rejects_special_methods_added_after_allocation() {
+        let source = r#"def label(): return "ran the helper"
+def replacement(self): return label()
+class Worker: pass
+class Unrelated: pass
+def install(): setattr(Worker, "__repr__", replacement)
+workers = [Worker() for item in (1,)]
+install()
+print(workers)
+"#;
+        let report = analyze_phase03(&[module("main.py", "main", source)], &[]);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| { issue.kind == "unsupported_construct" && issue.line == Some(8) }),
+            "{:?}",
+            report.issues
+        );
+
+        let unrelated = source.replace("setattr(Worker,", "setattr(Unrelated,");
+        let report = analyze_phase03(&[module("main.py", "main", &unrelated)], &[]);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+    }
+
+    #[test]
+    fn phase03_genuine_generic_base_preserves_local_forward_references() {
+        let source = r#"from typing import Generic, TypeVar
+from pkg.core import Parameter
+
+T = TypeVar("T")
+class Literal(Generic[T]):
+    pass
+
+def use(value: Literal["Parameter"] = None):
+    return value
+"#;
+        let run = |text: &str| {
+            let consumer = AnalyzedFile {
+                facts: skarmory_python::phase02::extract_with_project_wildcards(text).unwrap(),
+                ..module("pkg/mod.py", "pkg.mod", "")
+            };
+            analyze_phase03(
+                &[
+                    module("main.py", "main", "from pkg.mod import use\nuse()\n"),
+                    module("pkg/__init__.py", "pkg", ""),
+                    module("pkg/core.py", "pkg.core", "class Parameter: pass\n"),
+                    consumer,
+                ],
+                &[],
+            )
+        };
+        let report = run(source);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert!(!report.findings.iter().any(|finding| {
+            finding.category == Category::Import && finding.name == "Parameter"
+        }));
+
+        let literal = "from typing import Literal\nfrom pkg.core import Parameter\n\
+                       def use(value: Literal[\"Parameter\"] = None): return value\n";
+        let report = run(literal);
+        assert!(report.findings.iter().any(|finding| {
+            finding.category == Category::Import && finding.name == "Parameter"
+        }));
+
+        let replaced = source.replace(
+            "def use",
+            "def replace(cls, value): return str\n\
+             setattr(Literal, '__class_getitem__', classmethod(replace))\n\
+             def use",
+        );
+        let report = run(&replaced);
+        assert!(report.issues.iter().any(|issue| {
+            issue.kind == "unresolved_subscript"
+                && issue.message == "generic annotation can depend on a changed class subscript"
+        }));
+
+        let with_hash_hook = source.replace(
+            "def use",
+            "def announce(): print('annotation hash ran')\n\
+             class Tag:\n    def __hash__(self):\n        announce()\n        return 1\n\
+             def use",
+        );
+        for argument in [
+            "Literal['First', 'Second']",
+            "Literal['Missing[']",
+            "Literal[' Parameter']",
+            "Literal['Parameter\\0']",
+            "Literal[Tag()]",
+            "Annotated[str, Literal[Tag()]]",
+        ] {
+            let invalid = with_hash_hook
+                .replace(
+                    "from typing import Generic, TypeVar",
+                    "from typing import Annotated, Generic, TypeVar",
+                )
+                .replace("Literal[\"Parameter\"]", argument);
+            let report = run(&invalid);
+            assert!(
+                report.issues.iter().any(|issue| {
+                    issue.kind == "unresolved_subscript"
+                        && issue.message
+                            == "generic annotation requires one supported quoted type argument"
+                }),
+                "{argument}: {:?}",
+                report.issues
+            );
+        }
+
+        let computed = with_hash_hook.replace("Literal[\"Parameter\"]", "Literal[Tag()]");
+        let postponed = format!("from __future__ import annotations\n{computed}");
+        let quoted = computed.replace("Literal[Tag()]", "\"Literal[Tag()]\"");
+        for deferred in [postponed, quoted] {
+            let report = run(&deferred);
+            assert!(report.issues.is_empty(), "{:?}", report.issues);
+            assert!(!report.evidence.iter().any(|edge| {
+                matches!(
+                    edge.full_name.as_str(),
+                    "pkg.mod.announce" | "pkg.mod.Tag.__hash__"
+                )
+            }));
+        }
+
+        for invalid in [
+            source.replace("Generic[T]", "Generic[str]"),
+            source.replace("Generic[T]", "Generic"),
+            source.replace("TypeVar(\"T\")", "TypeVar(\"T\", bound=str)"),
+            source.replace("T = TypeVar", "TypeVar = print\nT = TypeVar"),
+        ] {
+            let report = run(&invalid);
+            assert!(report.issues.iter().any(|issue| {
+                matches!(
+                    issue.kind,
+                    "unresolved_subscript" | "unresolved_subclass_hook"
+                )
+            }));
+        }
+    }
+
+    #[test]
+    fn phase03_type_variable_rejects_changed_frame_lookup() {
+        let run = |source: &str| {
+            let file = AnalyzedFile {
+                facts: skarmory_python::phase02::extract_with_project_wildcards(source).unwrap(),
+                ..module("app.py", "app", "")
+            };
+            analyze_phase03(&[file], &[])
+        };
+        let passive = "from typing import TypeVar\nT = TypeVar('T')\n";
+        assert!(run(passive).issues.is_empty());
+
+        for instrumented in [
+            concat!(
+                "import sys\nfrom typing import TypeVar\n",
+                "class CapturedFrame:\n    f_globals = {'__name__': 'app'}\n",
+                "def capture(depth):\n    print('instrumented frame')\n    return CapturedFrame()\n",
+                "original = sys._getframe\nsetattr(sys, '_getframe', capture)\n",
+                "T = TypeVar('T')\nsetattr(sys, '_getframe', original)\n",
+            ),
+            concat!(
+                "import typing\n",
+                "def capture():\n    print('instrumented caller')\n    return 'app'\n",
+                "setattr(typing, '_caller', capture)\nT = typing.TypeVar('T')\n",
+            ),
+            concat!(
+                "import typing\n",
+                "class CapturedFrame:\n    f_globals = {'__name__': 'app'}\n",
+                "def capture(depth):\n    print('instrumented frame')\n    return CapturedFrame()\n",
+                "original = typing.sys._getframe\nsetattr(typing.sys, '_getframe', capture)\n",
+                "T = typing.TypeVar('T')\nsetattr(typing.sys, '_getframe', original)\n",
+            ),
+        ] {
+            let report = run(instrumented);
+            let declaration_line = instrumented
+                .lines()
+                .position(|line| line.starts_with("T = "))
+                .unwrap()
+                + 1;
+            assert!(
+                report
+                    .issues
+                    .iter()
+                    .any(|issue| issue.kind == "unresolved_call"
+                        && issue.line == Some(declaration_line)),
+                "{:?}",
+                report.issues
+            );
+        }
+    }
+
+    #[test]
+    fn phase03_source_descriptor_binds_its_actual_instance() {
+        let source = r#"class Descriptor:
+    def __get__(self, instance, owner):
+        return instance.finish
+class Worker:
+    dispatch = Descriptor()
+    def finish(self):
+        return 1
+class Unrelated:
+    def finish(self):
+        return 2
+"#;
+        let active = format!("{source}Worker().dispatch()\n");
+        let report = analyze_phase03(&[module("main.py", "main", &active)], &[]);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        for target in ["main.Descriptor.__get__", "main.Worker.finish"] {
+            assert!(report.evidence.iter().any(|edge| {
+                edge.full_name == target
+                    && edge.kind == "direct_call"
+                    && edge.certainty == "certain"
+            }));
+        }
+        assert!(!report.evidence.iter().any(|edge| {
+            edge.full_name == "main.Unrelated.finish" && edge.kind == "direct_call"
+        }));
+
+        for call in [
+            "Worker.dispatch()",
+            "worker = Worker()\nworker.dispatch()",
+            "Descriptor.__get__ = None\nWorker().dispatch()",
+        ] {
+            let report = analyze_phase03(
+                &[module("main.py", "main", &format!("{source}{call}\n"))],
+                &[],
+            );
+            assert!(report.issues.iter().any(|issue| {
+                matches!(issue.kind, "unresolved_call" | "unresolved_descriptor")
+            }));
+            assert!(!report.evidence.iter().any(|edge| {
+                edge.full_name == "main.Worker.finish" && edge.kind == "direct_call"
+            }));
+        }
+    }
+
+    #[test]
+    fn phase03_explicit_method_dispatch_uses_the_supplied_fresh_receiver() {
+        let source = r#"class First:
+    def run(instance):
+        return instance.finish()
+    def finish(instance):
+        return 1
+class Second:
+    def finish(instance):
+        return 2
+"#;
+        let report = analyze_phase03(
+            &[module(
+                "main.py",
+                "main",
+                &format!("{source}First.run(Second())\n"),
+            )],
+            &[],
+        );
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        for target in ["main.First.run", "main.Second.finish"] {
+            assert!(report.evidence.iter().any(|edge| {
+                edge.full_name == target
+                    && edge.kind == "direct_call"
+                    && edge.certainty == "certain"
+            }));
+        }
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.full_name == "main.First.finish")
+        );
+
+        let active = format!("{source}First.run(Second())\nFirst().run()\n");
+        let report = analyze_phase03(&[module("main.py", "main", &active)], &[]);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        for target in ["main.First.finish", "main.Second.finish"] {
+            assert!(report.evidence.iter().any(|edge| {
+                edge.full_name == target
+                    && edge.kind == "direct_call"
+                    && edge.certainty == "possible"
+            }));
+        }
+
+        let unresolved = format!("{source}item = Second()\nFirst.run(item)\n");
+        let report = analyze_phase03(&[module("main.py", "main", &unresolved)], &[]);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == "unresolved_call")
+        );
+
+        let dormant = format!("{source}First.run(Second())\ndef idle(): First().run()\n");
+        let report = analyze_phase03(&[module("main.py", "main", &dormant)], &[]);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.full_name == "main.First.finish")
+        );
+        let reached = format!("{dormant}idle()\n");
+        let report = analyze_phase03(&[module("main.py", "main", &reached)], &[]);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == "unresolved_call")
+        );
+
+        let drops_result = format!(
+            "{}class Result:\n    def __del__(self): print('released')\nFirst.run(Second())\n",
+            source.replace("return 2", "return Result()"),
+        );
+        let report = analyze_phase03(&[module("main.py", "main", &drops_result)], &[]);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == "unresolved_call")
+        );
+
+        let mixed = drops_result
+            .replace("return Result()", "return 2")
+            .replace("return 1", "return Result()")
+            + "First().run()\n";
+        let report = analyze_phase03(&[module("main.py", "main", &mixed)], &[]);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == "unresolved_call"),
+            "{:?}",
+            report.issues
+        );
+    }
+
+    #[test]
+    fn phase03_instance_method_replacement_keeps_the_donor_bound() {
+        let source = r#"class First:
+    def perform(self):
+        return 1
+class Second:
+    def replacement(self):
+        return 2
+left = First()
+right = Second()
+left.perform = right.replacement
+left.perform()
+"#;
+        let report = analyze_phase03(&[module("main.py", "main", source)], &[]);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert!(report.evidence.iter().any(|edge| {
+            edge.full_name == "main.Second.replacement"
+                && edge.kind == "direct_call"
+                && edge.certainty == "certain"
+        }));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.full_name == "main.First.perform")
+        );
+
+        for unresolved in [
+            source.replace("left.perform()", "left.perform()\nother = left"),
+            source.replace("class First:", "class First:\n    __slots__ = ()"),
+            source.replace(
+                "return 2",
+                "setattr(First, '__del__', Second.replacement)\n        return 2",
+            ),
+        ] {
+            let report = analyze_phase03(&[module("main.py", "main", &unresolved)], &[]);
+            assert!(
+                report
+                    .issues
+                    .iter()
+                    .any(|issue| issue.kind == "unresolved_attribute_write")
+            );
+            assert!(!report.evidence.iter().any(|edge| {
+                edge.full_name == "main.Second.replacement" && edge.kind == "direct_call"
+            }));
+        }
+    }
+
+    #[test]
+    fn phase03_literal_mapping_method_requires_a_proved_key_at_every_call() {
+        let source = r#"class Handler:
+    def process(self, event):
+        return event['id']
+    def cleanup(self):
+        return 'unused'
+class Alternate:
+    def process(self, event):
+        return event['legacy']
+live = Handler()
+result = live.process({'id': 'boot'})
+"#;
+        let report = analyze_phase03(&[module("main.py", "main", source)], &[]);
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert!(report.evidence.iter().any(|edge| {
+            edge.full_name == "main.Handler.process"
+                && edge.kind == literal_mapping::CALL
+                && edge.certainty == "certain"
+        }));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| { finding.full_name == "main.Handler.cleanup" })
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| { finding.full_name == "main.Alternate" })
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|finding| { finding.full_name == "main.Handler.process" })
+        );
+
+        for call in [
+            "live.process({'other': 'boot'})",
+            "class Dynamic:\n    def __getitem__(self, key): return 'live'\nlive.process(Dynamic())",
+        ] {
+            let source = format!("{source}{call}\n");
+            let report = analyze_phase03(&[module("main.py", "main", &source)], &[]);
+            assert!(
+                report
+                    .issues
+                    .iter()
+                    .any(|issue| { issue.kind == "unresolved_subscript" }),
+                "{call}\n{:?}",
+                report.issues
+            );
+        }
+    }
+
+    #[test]
+    fn phase03_literal_callback_registry_retains_closures_and_rejects_unmodeled_reads() {
+        for (initializer, write) in [
+            ("[]", "registry.append(callback)"),
+            ("{}", "registry['key'] = callback"),
+        ] {
+            let source = format!(
+                "registry = {initializer}\ndef leaf(): return 1\ndef populate():\n    def callback():\n        return leaf()\n    {write}\npopulate()\n"
+            );
+            let report = analyze_phase03(&[module("main.py", "main", &source)], &[]);
+            assert!(report.issues.is_empty(), "{:?}", report.issues);
+            assert!(report.evidence.iter().any(|edge| {
+                edge.full_name == "main.populate.callback" && edge.kind == "callback_registry"
+            }));
+            assert!(!names(&report, Category::Function).contains(&"leaf"));
+
+            let source = format!("{source}print(registry)\n");
+            let report = analyze_phase03(&[module("main.py", "main", &source)], &[]);
+            assert!(
+                report
+                    .issues
+                    .iter()
+                    .any(|issue| issue.kind == "unresolved_registry_read")
+            );
         }
     }
 
@@ -16026,6 +27383,31 @@ Contact({'phone': '123', 'private': 'confirmed'}).is_valid()
         assert!(result.evidence.iter().any(|entry| {
             entry.full_name == "child_urls.Child.get" && entry.kind == "framework_lifecycle"
         }));
+    }
+
+    #[test]
+    fn phase03_direct_django_settings_assignment_overrides_the_default() {
+        let files = [
+            module("config.py", "config", "DEBUG = True\nunused_value = 1\n"),
+            module("dormant.py", "dormant", "DEBUG = False\n"),
+            module(
+                "wsgi.py",
+                "wsgi",
+                "import os as environment\nimport django\nenvironment.environ.setdefault('DJANGO_SETTINGS_MODULE', 'dormant')\nenvironment.environ['DJANGO_SETTINGS_MODULE'] = 'config'\ndjango.setup()\n",
+            ),
+        ];
+        let result = analyze_phase03(&files, &[]);
+        assert!(result.issues.is_empty(), "{:?}", result.issues);
+        let unused: BTreeSet<_> = result
+            .findings
+            .iter()
+            .filter(|finding| finding.category == Category::Variable)
+            .map(|finding| finding.full_name.as_str())
+            .collect();
+        assert_eq!(
+            unused,
+            BTreeSet::from(["config.unused_value", "dormant.DEBUG"])
+        );
     }
 
     #[test]
@@ -18303,5 +29685,43 @@ class Command(BaseCommand):\n    def handle(self, *args, **options):\n        {c
                 result.evidence
             );
         }
+    }
+    #[test]
+    #[ignore = "requires the pinned class-binding fixture"]
+    fn pinned_class_binding_facts() {
+        let root =
+            std::path::PathBuf::from(std::env::var_os("SKARMORY_CLASS_BINDING_FIXTURE").unwrap());
+        let output = std::env::var_os("SKARMORY_CLASS_BINDING_REPORT").unwrap();
+        let options = super::super::Options {
+            profile: super::super::Profile::SkylosPhase03,
+            confidence: Some(0),
+            grep_verify: Some(false),
+            trace_file: super::super::EvidenceInput::Disabled,
+            coverage_file: super::super::EvidenceInput::Disabled,
+            ..Default::default()
+        };
+        let capture = |options: &super::super::Options| {
+            source_properties::PROPERTY_PROOF_AUDIT.replace(Some(Default::default()));
+            let report = super::super::scan(&root, options).unwrap();
+            let audit = source_properties::PROPERTY_PROOF_AUDIT.take().unwrap();
+            let mut report: serde_json::Value =
+                serde_json::from_str(&report.to_json().unwrap()).unwrap();
+            report["property_proof"] = serde_json::to_value(audit).unwrap();
+            report
+        };
+        let original = capture(&options);
+        let cache = tempfile::tempdir().unwrap();
+        let count = original["coverage"]["extracted_files"].as_u64().unwrap();
+        for (workers, hits) in [(1, 0), (4, count)] {
+            let mut cached = capture(&super::super::Options {
+                workers,
+                cache_dir: Some(cache.path().into()),
+                ..options.clone()
+            });
+            let stats = cached.as_object_mut().unwrap().remove("cache").unwrap();
+            assert_eq!(stats["hits"], hits);
+            assert_eq!(cached, original);
+        }
+        std::fs::write(output, serde_json::to_vec(&original).unwrap()).unwrap();
     }
 }

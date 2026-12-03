@@ -50,3 +50,229 @@ build_tool = "maturin 1.16.0"
 rust = "1.96.0"
 disabled = "Block the optional skylos_fast import before importing Skylos."
 enabled = "Load the source-built skylos_fast module and require successful native discovery."
+
+[phase03_reference]
+git_revision = "979a52c28b3e5df2927b8715d252db31ba49a86b"
+patch = "skylos-5.7.0-phase03-fixtures.patch"
+patch_sha256 = "a54443afa65bc9972491ce91f2c1437cd2b638a4458c90e85e1be9ce9511d4f0"
+fixture_license = "skylos-5.7.0-LICENSE.txt"
+
+[[phase03_reference.inline_corrections]]
+path = "test/test_fastapi_truth_cycles.py"
+function = "test_cyclic_truth_alias_is_uncertain_registration"
+parameter = "assignments"
+runtime = "FastAPI 0.141.1 with FASTAPI_ROUTE set to on and off"
+
+[[phase03_reference.inline_corrections]]
+path = "test/test_flask_callback_providers.py"
+function = "test_lookalike_replaced_and_patched_login_providers_do_not_prove_callbacks"
+parameter = "provider"
+runtime = "Flask 3.1.3 and Flask-Login 0.6.3 with a bound replacement"
+
+[[phase03_reference.inline_corrections]]
+path = "test/test_flask_callback_providers.py"
+function = "test_unknown_mixed_and_replaced_factory_results_do_not_prove_shell_hooks"
+parameter = "factory"
+runtime = "Flask 3.1.3 with the factory bound to a local replacement"
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_closure_reachability.py"
+lines = [100, 101, 111, 288, 315, 399, 443]
+parametrized_fixture_columns = { test_mutable_or_conditional_bindings_keep_possible_live_targets = ["source"] }
+runtime = "CPython 3.11 exercises atexit registration, live list and dictionary callback registries, asyncio.run, and opposite captured branches in normal and optimized interpreter modes."
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_closure_reachability_safety.py"
+lines = [11, 327]
+runtime = "CPython 3.11 imports the local external provider. Normal and optimized runs exercise dispatch with and without invoking the callback, and both choose branches."
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_method_reachability.py"
+lines = [191, 192, 193, 252, 253, 254, 255]
+runtime = "CPython 3.11 imports the same chooser used by the closure safety fixtures. Normal and optimized interpreter runs exercise NorthernCodec and SouthernCodec for each original branch expression. CPython publishes the exact PacketWorker instance or bound method to the source-owned public registry. The metaclass records the actual class namespace before delegating to type.__new__. CPython retains the exact functions in the public list and constructs the class instance."
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_method_reachability_safety.py"
+lines = [183, 184, 370, 371, 372, 373, 374, 375, 376, 398, 399, 400, 467, 468]
+runtime = "CPython 3.11 invokes Local.accept during module initialization and Remote.accept through the supplied atexit.register re-export at normal shutdown. A forced exit skips the registered callback. CPython publishes the exact Worker values or class to the public registry, including eager consumption of the generator. Normal and optimized runs select opposite arms of the conditional argument. A source-backed function installed on the class receives the original instance as its descriptor receiver and publishes that instance. A real functools.partial returned by the source descriptor captures the original instance and publishes it through the provider list."
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_provider_method_precision.py"
+lines = [40, 82, 83, 84, 85, 86, 87, 88, 231, 277, 398, 399, 400]
+runtime = "CPython 3.11 preserves the original factory targets on a normal run. An optimized run executes the second factory target and the static wireless method. The supplied chooser also exercises the opposite arms of the original conditional call across normal and optimized runs. CPython imports the real append-only publisher from a provider with a sole explicit export. Both original module entry paths publish the exact bound Worker instance and execute the independent method; the direct and wrapper calls remain distinct. Genuine weakref.proxy forwards to one of two source instances with strong lifetime bindings. Normal and optimized CPython both execute the original call and resolve different referents."
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_dead_code_proof_regressions.py"
+lines = [83, 166]
+runtime = "CPython 3.11 runs an observable configuration effect before the warning and defines the original candidate afterwards. The frozen fixture raises NameError before the warning. The CPython 3.11 fixture uses the locked genuine typing_extensions PEP 702 backport because the identical stdlib decorator was introduced in CPython 3.13. The original collected argument and both confidence assertions are preserved."
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_fastapi_nested_projects.py"
+lines = [111, 115, 123, 130]
+runtime = "FastAPI 0.141.1 serves the root package and resolves the backend's own dependency"
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_fastapi_evidence_boundaries.py"
+lines = [94, 95, 96, 97, 98]
+runtime = "CPython 3.11 and FastAPI 0.141.1 import the local plugin and retain the unrelated callback for interpreter shutdown"
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_framework_class_attr_providers.py"
+lines = [56, 82, 95]
+runtime = "Celery 5.5.3, Django 5.2.12 and django-storages 1.14.6 with declared subclasses"
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_framework_class_attr_liveness.py"
+lines = [78, 79, 93, 106, 107, 120, 133, 134, 140]
+runtime = "CPython 3.11 selects each fixture package, fails to import its absent child, and loads the plain local fallback class"
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_dead_code_framework_overrides.py"
+lines = [149, 214, 215, 263, 265, 270, 284, 287, 312, 320]
+runtime = "CPython 3.11 resolves an absent child to its local fallback; Traitlets 5.14.3 constructs the original configurable and uses both defaults on first access; DRF 3.16.1 and Guardian 3.2.0 load a configured Django application and real registered model"
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_django_admin_stubs.py"
+lines = [70, 71, 72, 73]
+runtime = "CPython 3.11 selects the local Django provider from the explicit source layout"
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_django_historical_consumer_controls.py"
+lines = [7, 51, 77]
+runtime = "CPython 3.11 executes the selected provider and loads the processor through its declared registry"
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_django_wagtail_conventions.py"
+lines = [39, 72, 85, 89, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181]
+runtime = "Wagtail 7.2 registers the genuine snippet model and consumes its viewset options. Django 5.2.1 starts the importable signature fixture and executes the selected checks, views, admin, widgets, context, signals, ORM and locale lookups."
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_django_quiet_dead_code.py"
+lines = [52, 56, 59, 75, 77, 83, 84, 85, 165, 171, 172, 173, 174, 175, 176, 177, 178, 179, 241, 245, 251, 257, 258, 259, 260, 261]
+runtime = "Django 5.2.1 starts the Pontoon-shaped project with its development settings selected, required contrib apps and real mounted view. The alternate production setting keeps its development-only names unbound. The launcher-free fixture uses explicit settings selection."
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_django_autoreload_precision.py"
+lines = [30, 31, 135, 199, 331]
+runtime = "Django 5.2.1 management-command dispatch with an installed local app preserves bound callback capture order"
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_django_app_repro_liveness.py"
+lines = [179, 180, 181, 435, 436]
+runtime = "Django 5.2.1 dispatches the installed management command with the declared parser options and starts the original callback. The literal NCAA invocation is paired with a real NJCAA invocation, and CPython selects the expected method and result for each provider."
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_django_signal_liveness.py"
+lines = [199, 200, 210, 225, 521, 676, 678]
+runtime = "CPython 3.11 and Django 5.2.1 exercise finite signal sources, deferred external decorators, and a source-owned handler before an optional inherited member"
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_django_auth_backend_liveness.py"
+lines = [233]
+runtime = "Django 5.2.1 selects the earlier provider or later fallback based on target runtime configuration"
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_flask_blueprint_exports.py"
+lines = [18, 21]
+runtime = "Flask 3.1.3 selects inert local registration for the rebound and lookalike blueprint exports"
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_flask_callback_providers.py"
+lines = [79, 80]
+runtime = "CPython 3.11 executes the active peer import cycle after both peers publish the same local login lookalike"
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_django_celery_entrypoints.py"
+lines = [137, 216, 217, 226, 243, 297, 298, 304, 314]
+runtime = "Django 5.2.1 and Celery 5.5.3 with local lookalikes and a callable task router"
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_django_hook_provenance.py"
+lines = [2, 3, 4, 5, 6, 7, 46, 47, 50, 51, 54, 55, 60, 61, 157, 167, 170, 185, 195, 555, 556, 575, 576, 579, 583, 584]
+runtime = "Django 5.2.1 with command dispatch, model registration and saving, QuerySet deletion, manager dispatch, and bound ModelForm validation and saving"
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_django_management_command_reachability.py"
+lines = [13, 16, 17, 43, 51, 61, 67, 73, 81, 107, 133, 149, 221, 338, 362, 380]
+parametrized_fixture_columns = { test_discovered_handle_roots_only_its_called_helpers = ["body", "helpers"] }
+runtime = "Django 5.2.1 selects audit and observes the source-owned installer replacements"
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_logging_config_liveness.py"
+lines = [275, 278]
+runtime = "CPython 3.11 selects an explicit local PathLike provider and applies the bounded formatter configuration mutation"
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_django_named_setting_imports.py"
+lines = [212]
+runtime = "CPython 3.11 logging.config.dictConfig with the required schema version"
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_settings_without_django_import.py"
+lines = [49]
+runtime = "CPython 3.11 logging.config.dictConfig with the required schema version"
+
+[[phase03_reference.corrections]]
+id = "starlette-add-route"
+upstream_pr = "https://github.com/duriantaco/skylos/pull/1300"
+upstream_head = "164a259d1785ab66425a324e2dac9b6e549ef5be"
+
+[[phase03_reference.corrections]]
+id = "python-unittest-lifecycle"
+upstream_pr = "https://github.com/duriantaco/skylos/pull/1301"
+upstream_head = "1805017533aea29892a1a908d42c792172b77c9a"
+
+[[phase03_reference.corrections]]
+id = "django-urlpatterns"
+upstream_pr = "https://github.com/duriantaco/skylos/pull/1302"
+upstream_head = "e8a4b34d9542f97ebe721df06b3448c7b8fb36d7"
+
+[[phase03_reference.corrections]]
+id = "django-class-based-view"
+upstream_pr = "https://github.com/duriantaco/skylos/pull/1302"
+upstream_head = "e8a4b34d9542f97ebe721df06b3448c7b8fb36d7"
+
+[[phase03_reference.corrections]]
+id = "django-management-command"
+upstream_pr = "https://github.com/duriantaco/skylos/pull/1302"
+upstream_head = "e8a4b34d9542f97ebe721df06b3448c7b8fb36d7"
+
+[[phase03_reference.corrections]]
+id = "django-signal-receiver"
+upstream_pr = "https://github.com/duriantaco/skylos/pull/1302"
+upstream_head = "e8a4b34d9542f97ebe721df06b3448c7b8fb36d7"
+
+[[phase03_reference.corrections]]
+id = "django-appconfig-ready"
+upstream_pr = "https://github.com/duriantaco/skylos/pull/1302"
+upstream_head = "e8a4b34d9542f97ebe721df06b3448c7b8fb36d7"
+
+[[phase03_reference.corrections]]
+id = "django-error-handlers"
+upstream_pr = "https://github.com/duriantaco/skylos/pull/1302"
+upstream_head = "e8a4b34d9542f97ebe721df06b3448c7b8fb36d7"
+
+[[phase03_reference.corrections]]
+id = "python-decorator-factory-registration"
+upstream_pr = "https://github.com/duriantaco/skylos/pull/1304"
+upstream_head = "c4baca58beec0e78ea2ced5c92596eaf96cc85fe"
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_analyzer.py"
+lines = [3806, 3819]
+runtime = "CPython 3.11 uses genuine typing_extensions.override through both direct and qualified imports. Both decorated methods retain their declared signature and override marker, and the undecorated method has no marker."
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_django_function_view_roots.py"
+lines = [106, 107, 108, 109, 110, 111, 112]
+runtime = "Django 5.2.1 serves the mounted synchronous bridge, which creates an unawaited coroutine. The async body and provider stay dormant. The original mounted async view and a synchronous invocation independently reach the provider."
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_dead_code_import_evidence.py"
+lines = [78, 234, 235]
+runtime = "The named launcher imports the original mod.py unchanged under CPython 3.11 with the locked CPU PyTorch provider. Both eager wrappers execute and return a CPU tensor and JSON text. A direct script run fails at the unbound Torch name. The registry fixture supplies the genuine functools.cache re-export. CPython executes the original list callback, stores the set and SQLite callbacks, and calls the SQLite callback only through a separate explicit apply control."
+
+[[phase03_reference.fixture_setup_corrections]]
+path = "test/test_dead_code_local_bindings.py"
+lines = [415, 418, 419, 420, 423, 444, 449, 458, 459, 460, 461, 462, 463, 464, 465, 467, 468, 469, 470, 471, 472, 473, 474, 475, 476, 477, 478, 479, 480, 481, 483, 484, 485, 487, 488, 489, 490, 496]
+runtime = "CPython configures the actual Django application, loads real model Options, reads the Celery broker through the stock configuration object, and prints the real Shape subclass field alongside the original settings and receiver reads. Normal and optimized runs produce the same values."

@@ -68,12 +68,23 @@ impl<'a> Graph<'a> {
         pending: &mut VecDeque<Edge>,
     ) {
         reach.closed_class_call_sites.clear();
-        let wrappers: BTreeSet<_> = self
+        let mut wrappers: BTreeSet<_> = self
             .static_parameter_calls
             .iter()
             .filter(|site| reach.scopes.contains(&site.scope))
             .map(|site| site.scope)
             .collect();
+        wrappers.extend(self.direct_arguments.iter().filter_map(|(&owner, calls)| {
+            if !calls.iter().any(|call| {
+                call.fresh_scalar_receiver.is_some() && reach.scopes.contains(&call.caller)
+            }) {
+                return None;
+            }
+            let Binding::Definition(_, scope) = self.symbols[owner].binding else {
+                return None;
+            };
+            reach.scopes.contains(&scope).then_some(scope)
+        }));
         if wrappers.is_empty() {
             return;
         }
@@ -114,6 +125,8 @@ impl<'a> Graph<'a> {
                 (
                     call.arguments_bound && !call.implicit_receiver,
                     call.values.clone(),
+                    call.fresh_scalar_receiver
+                        .map(|class| (call.caller, call.at, class)),
                 )
             })
             .collect();
@@ -122,10 +135,15 @@ impl<'a> Graph<'a> {
         }
         let mut proved: Option<BTreeSet<Site>> = None;
         let mut complete = !self.reached_independently(reach, owner, "direct_call");
-        for (bound, arguments) in direct {
-            let Some(proof) =
-                self.prove_closed_wrapper(owner, definition, replaced, bound, arguments)
-            else {
+        for (bound, arguments, scalar_receiver) in direct {
+            let Some(proof) = self.prove_closed_wrapper(
+                owner,
+                definition,
+                replaced,
+                bound,
+                arguments,
+                scalar_receiver,
+            ) else {
                 complete = false;
                 continue;
             };
@@ -182,9 +200,40 @@ impl<'a> Graph<'a> {
         replaced: &BTreeSet<SymbolId>,
         bound: bool,
         arguments: BTreeMap<String, Value>,
+        scalar_receiver: Option<(ScopeId, Location, SymbolId)>,
     ) -> Option<Proof> {
         if !bound || arguments.len() != definition.parameters.len() {
             return None;
+        }
+        if let Some((caller, at, class)) = scalar_receiver {
+            if self.class_argument_consumers.contains_key(&class) {
+                return None;
+            }
+            let Binding::Definition(_, scope) = self.symbols[owner].binding else {
+                return None;
+            };
+            let previous = std::mem::replace(&mut self.probing_identity, true);
+            let mut execution = ClosedExecution {
+                graph: self,
+                replaced,
+                proof: Proof::default(),
+            };
+            let result = execution
+                .allocate(caller, class, &[], at, at)
+                .and_then(|receiver| {
+                    let [parameter] = definition.parameters.as_slice() else {
+                        return None;
+                    };
+                    execution.body(
+                        scope,
+                        definition,
+                        BTreeMap::from([(parameter.text.clone(), receiver)]),
+                    )
+                });
+            execution.graph.probing_identity = previous;
+            return result
+                .filter(LocalValue::plain_scalar)
+                .map(|_| execution.proof);
         }
         let mut class_seen = false;
         for value in arguments.values() {
@@ -338,13 +387,29 @@ impl<'a> ClosedExecution<'_, 'a> {
                     {
                         Some(LocalValue::Core(value))
                     }
-                    _ => None,
+                    _ => self.imported_integer(scope, name, before),
                 }
             }
             ExpressionKind::Text(text) => Some(LocalValue::Core(Value::Text(text.clone()))),
             ExpressionKind::Scalar(Some(number)) => Some(LocalValue::Core(Value::Integer(*number))),
             ExpressionKind::Bool(value) => Some(LocalValue::Core(Value::Bool(*value))),
             ExpressionKind::None => Some(LocalValue::Core(Value::None)),
+            ExpressionKind::Addition(values) => {
+                let [left, right] = values.as_slice() else {
+                    return None;
+                };
+                let LocalValue::Core(Value::Integer(left)) =
+                    self.expression(scope, locals, left, before)?
+                else {
+                    return None;
+                };
+                let LocalValue::Core(Value::Integer(right)) =
+                    self.expression(scope, locals, right, before)?
+                else {
+                    return None;
+                };
+                Some(LocalValue::Core(Value::Integer(left.checked_add(right)?)))
+            }
             ExpressionKind::Member(base, name) => {
                 match self.expression(scope, locals, base, before)? {
                     LocalValue::FreshInstance { fields, .. } => fields.get(name).cloned(),
@@ -388,6 +453,85 @@ impl<'a> ClosedExecution<'_, 'a> {
             }
             _ => None,
         }
+    }
+
+    fn imported_integer(
+        &mut self,
+        scope: ScopeId,
+        name: &str,
+        before: Location,
+    ) -> Option<LocalValue> {
+        let alias = self.graph.lexical(scope, name, before)?;
+        let Binding::Import(import) = self.graph.symbols[alias].binding else {
+            return None;
+        };
+        let file = self.graph.scopes[scope].file;
+        let member = import.member.as_deref()?;
+        let module = self.graph.import_module(file, import)?;
+        let &provider = self.graph.modules.get(module.as_str())?;
+        let owner = self.graph.scopes[scope].owner?;
+        if self.graph.symbols[alias].scope != file
+            || position(self.graph.symbols[alias].name.at)
+                >= position(self.graph.symbols[owner].name.at)
+            || self.graph.scopes[file].names.get(name)?.len() != 1
+            || self.graph.conditional.contains_key(&alias)
+            || self.graph.has_module_binding_write(file, name)
+            || self
+                .graph
+                .imported_module_write(&module, (scope, before))
+                .is_some()
+            || self
+                .graph
+                .module_member_write(&module, member, (scope, before))
+                .is_some()
+        {
+            return None;
+        }
+        if let Some((package, leaf)) = module.rsplit_once('.') {
+            if !self.graph.discovery?.package_source_unambiguous(
+                package,
+                leaf,
+                Some(&self.graph.files[provider].path),
+            ) {
+                return None;
+            }
+            for (end, _) in module.match_indices('.') {
+                self.graph.lazy_import_parent(&module, end)?;
+            }
+        } else if !self
+            .graph
+            .discovery?
+            .root_flat_module_unambiguous(&self.graph.files[provider].path, &module)
+        {
+            return None;
+        }
+        if !self.graph.scopes[provider]
+            .body
+            .iter()
+            .all(|statement| match &statement.kind {
+                StatementKind::Assign {
+                    value: Some(value),
+                    annotation: None,
+                    ..
+                } => closures::inert_default(value),
+                _ => module_import_timing::passive_module_statement(statement),
+            })
+        {
+            return None;
+        }
+        let id = self.graph.local(provider, member, END)?;
+        let Binding::Variable(
+            Some(Expression {
+                kind: ExpressionKind::Scalar(Some(number)),
+                ..
+            }),
+            _,
+        ) = self.graph.symbols[id].binding
+        else {
+            return None;
+        };
+        self.proof.reads.extend([alias, id]);
+        Some(LocalValue::Core(Value::Integer(*number)))
     }
 
     fn call(
@@ -466,6 +610,35 @@ impl<'a> ClosedExecution<'_, 'a> {
                 )?;
                 self.invoke(target, &arguments, "direct_call")?
             }
+            (receiver @ LocalValue::FreshInstance { class, .. }, member, [])
+                if !member.starts_with('_') =>
+            {
+                let LocalValue::FreshInstance { fields, .. } = &receiver else {
+                    unreachable!()
+                };
+                if fields.contains_key(member) {
+                    return None;
+                }
+                let Value::Callable(invocation) =
+                    self.graph
+                        .class_member_at(class, member, 0, Some((scope, before)))?
+                else {
+                    return None;
+                };
+                let Binding::Definition(method, _) = self.graph.symbols[invocation.target].binding
+                else {
+                    return None;
+                };
+                if !field_dispatch::plain_method(method, 1)
+                    || !matches!(body_without_docstring(method), [Statement {
+                        kind: StatementKind::Return(Some(Expression { kind: ExpressionKind::Member(base, field), .. })), ..
+                    }] if matches!(&base.kind, ExpressionKind::Name(name) if name == &method.parameters[0].text)
+                        && fields.get(field).is_some_and(LocalValue::plain_scalar))
+                {
+                    return None;
+                }
+                self.invoke(invocation.target, &[receiver], "direct_call")?
+            }
             _ => return None,
         };
         self.proof.site(scope, at, "unresolved_call");
@@ -530,13 +703,19 @@ impl<'a> ClosedExecution<'_, 'a> {
             else {
                 return None;
             };
-            let ExpressionKind::Name(name) = &value.kind else {
-                return None;
+            let field = match &value.kind {
+                ExpressionKind::Name(name) => {
+                    let argument = definition.parameters[1..]
+                        .iter()
+                        .position(|parameter| &parameter.text == name)?;
+                    arguments[argument].clone()
+                }
+                _ if closures::inert_default(value) => {
+                    self.expression(scope, &Arguments::new(), value, before)?
+                }
+                _ => return None,
             };
-            let argument = definition.parameters[1..]
-                .iter()
-                .position(|parameter| &parameter.text == name)?;
-            fields.insert(member.clone(), arguments[argument].clone());
+            fields.insert(member.clone(), field);
         }
         self.proof.calls.insert((initializer.target, "constructor"));
         Some(LocalValue::FreshInstance { class, fields })

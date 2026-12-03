@@ -16,6 +16,12 @@ must be isolated from the Python release gate and default Python scan scope.
 
 Track release conformance in issue [#41](https://github.com/eddiethedean/skarmory/issues/41).
 
+The [release gate implementation](phase-03-gate.md) checks a candidate against
+the [reviewed inventory](../tests/conformance/phase03-inventory.toml). The
+[inventory audit](phase-03-inventory-audit.md) records the census and open
+review. The inventory remains incomplete while the case audit and ports are in progress.
+The gate blocks publication until the inventory and required evidence pass.
+
 ### Discover and review cases
 
 Audit the entire pinned checkout. Classify at the case level by what the
@@ -62,6 +68,10 @@ to track implementation:
 - **Port mapping** identifies the Skarmory test or adapter and the fields that
   carry the asserted behavior. Use the engine for semantic facts and the native
   CLI or installed SDK for public interface assertions.
+- **Reviewed runtime correction** records the original disagreement, evidence
+  of the runtime behavior, and corrected assertions on the same fixture.
+  Each correction must identify its case and variant and preserve unaffected
+  controls and fixture prerequisites.
 
 ### Execute and account for every required variant
 
@@ -76,13 +86,19 @@ to track implementation:
    a divergent reference result under the
    [difference policy](compatibility.md#difference-policy).
    [Pinned expected-failure example](https://github.com/duriantaco/skylos/blob/87978e69adf91b3811e97b00c40aa39d7937cd94/test/test_package_local_exports.py#L60-L81)
-2. Give pass credit when a required case and variant executes against Skarmory
-   and all mapped assertions run and pass. Check fixture prerequisites
-   explicitly and record setup failures or early returns as blocking outcomes.
+2. Give release credit when a required case and variant executes against
+   Skarmory and all applicable assertions run and pass. A named replacement
+   accepted under issue #41 must retain the frozen outcome and pass its
+   candidate diagnostics, scope, and independent controls. Report replacement
+   passes separately from original assertion passes. Record reviewed
+   runtime controls alongside the original results for the release preview.
+   Check fixture prerequisites explicitly and record setup failures or early
+   returns as blocking outcomes.
    For example, verify symlink creation before running the legacy trace symlink
    control. A missing prerequisite, collection error, skip, deselection, xfail,
    xpass, or absent implementation blocks that case. An upstream-only run,
-   mocked analysis result, or reviewed difference earns zero credit.
+   mocked analysis result, or reviewed runtime correction earns zero release
+   credit on its own.
    [Pinned symlink control](https://github.com/duriantaco/skylos/blob/87978e69adf91b3811e97b00c40aa39d7937cd94/test/test_trace_file_analyzer.py#L90-L103)
 3. Require the aggregated Python-scoped suite to pass before publication in
    the [release workflow](../.github/workflows/release.yml). Join expected and
@@ -112,6 +128,9 @@ unsupported or incomplete JavaScript/TypeScript sources. The Python findings
 and coverage must agree. An explicitly requested experimental frontend must
 report its own scope and incomplete coverage where applicable. This condition
 and deferred-case gate validation are tracked in [#41](https://github.com/eddiethedean/skarmory/issues/41).
+The bounded JS/TS preview is available with `--experimental-javascript` or
+`analyze(..., profile="skylos-0.3", experimental_javascript=True)`. Its
+scope and limits are recorded in the [language plan](language-frontends.md#existing-javascript-and-typescript-preview-in-main).
 
 ## Scope and acceptance
 
@@ -125,14 +144,180 @@ and deferred-case gate validation are tracked in [#41](https://github.com/eddiet
 | Git diff, baselines, and gates | Build findings from the full selected head snapshot before changed-line filtering. Compare complete base and head analyses for impact mode, including changes to unchanged code. Add versioned baselines and a configurable dead-code gate. | Remove a caller while leaving its callee unchanged. Check stable identity across line shifts, already-dead symbols, incomplete base and head snapshots, and stale baselines. Test strict and non-strict verdicts independently of scan coverage. | [#49](https://github.com/eddiethedean/skarmory/issues/49) |
 | Dead-code cleanup | Produce a review queue and read-only patch previews for eligible findings. Implement explicitly requested edit application and rollback where required by upstream tests. Define effects and applicability per transformation and attach a source fingerprint to each preview. | Cover a safe preview, an import or definition with observable effects, and source changes after the scan. Revalidate the fingerprint before applying a patch. Exercise pinned Python cleanup assertions; defer TypeScript-specific cases to Phase 0.7. | [#50](https://github.com/eddiethedean/skarmory/issues/50) |
 
+### Unreachable Python statements
+
+`--quality` and the SDK's `enable_quality=True` also check for statements
+that follow an explicit `return`, `raise`, `break`, or `continue` in the
+same Python suite. The bounded `SKY-UC001` check reports the first such
+statement at its original location. A decorated definition uses the line of
+its `def`, `async def`, or `class` header, where an inline Skylos ignore also
+applies. The check respects configured rule ignores.
+
+### Project wildcard imports
+
+The Python resolver follows selected source providers through direct,
+relative, and chained imports. It expands a proven public namespace or
+literal `__all__` and selects supported static guards in execution order.
+Reads from reachable consumers can retain the exact original import through a
+chain of re-exports. The report records that evidence as
+`wildcard_binding_read`. Closed package initializers can expose their own
+public functions, with each function's calls analyzed independently.
+
+Ambiguous source identity, cyclic provider initialization, opaque exports, and
+unresolved writes keep coverage incomplete. Dynamic execution of arbitrary
+input through `exec` or `eval` remains unscored in the
+`python-exec-namespace` corpus case.
+
+### Rendered documentation and public API evidence
+
+Phase 0.3 treats supported Sphinx autodoc directives, MyST Python roles and
+directives, and mkdocstrings module selections as possible external API use.
+The report keeps the resolved symbol identity and lists the rendered page in
+`dead_code_evidence.symbols[].documentation_sources`. Only selected public
+members are retained; explicit exclusions, private names, unrendered neighbors,
+literal markup, and changelog references remain controls. This evidence is
+separate from source declaration locations and does not imply that the callable
+was executed.
+
+### Python type parameters
+
+The Phase 0.3 dead-code profile recognizes Python 3.12 type aliases and
+generic classes and functions, and Python 3.13 type parameter defaults.
+Its native parser uses the Python 3.13 source grammar on every supported
+SDK interpreter and in the standalone CLI. The Phase 0.2 profile keeps
+its Python 3.11 grammar.
+
+Type parameter names belong to their declaration. Bounds, type parameter
+defaults, annotations, and generic class bases use that scope. Decorators
+and ordinary function defaults use the surrounding scope. The release
+inventory separately qualifies a default injected into the original
+CPython 3.12 AST and a default written in Python 3.13 source.
+
+Reading a type alias's value can execute its deferred expression. Bounded
+calls reached this way are attributed to the reader. Type metadata read
+from another module uses the declaration module's completed bindings.
+With the pinned Skylos revision, a bound name rebound after the declaration
+can leave the new import marked unused even though CPython reads it. The
+native profile retains the new import in this case.
+
+### Python stubs and windowed scripts
+
+The preview selects `.pyi` and `.pyw` files alongside `.py`, including
+explicit file targets, and accounts for each selected file in coverage.
+Stub declarations keep their source locations and lexical bindings. The
+unused checks omit module and class declarations with annotation-only or
+literal annotated values, ellipsis assignments, functions with ellipsis
+bodies, and classes made up of declaration-only suites. This includes
+conditional class declarations guarded by static expressions. Concrete stub
+implementations and their local bindings retain the ordinary checks. Runtime
+`.py` and `.pyw` sources use the same rules for placeholder bodies and
+annotation-only bindings. Reads of a module binding also count for its
+annotation-only declaration. Windowed scripts retain the names in their
+own explicit `__all__`.
+
+Runtime and stub siblings have distinct source identities. Runtime imports
+use the implementation when present, while imports within stubs can resolve
+declarations in selected stub modules. References in stub guards count as
+possible uses. Normalized file facts preserve
+declaration policy across cache states and worker counts, and one leading
+UTF-8 byte-order mark is removed before parsing.
+
+### Core Python reachability qualification
+
+The core source replay runs the pinned recursion, cross-module aliases,
+definition-time calls, explicit exports, wildcard reads, and parse-failure
+assertions against Rust reports. The installed SDK replay includes the
+original package-name controls and preserves the distinction between positive
+package entry-point evidence and negative reachability evidence.
+For a complete source graph, the engine records when a package call has no
+reachable caller alongside any evidence that retains the declaration.
+Opaque callbacks and lookups on known modules or instances retain their
+finite callable targets with uncertainty evidence. An independently proven
+call still establishes liveness. The ledger records live and uncertain
+evidence counts separately. An unresolved call keeps its coverage diagnostic
+at the source location. An opaque `__all__` keeps possible exports and their
+possible callees without supplying a certain execution path.
+An unresolved module `__getattr__` that returns one unshadowed source
+function retains that function as a possible callback. A bounded package
+initializer can export public functions declared by its own wildcard-imported submodules.
+The replay checks recursive references and same-name attributes against the
+source graph, including unresolved calls through shadowed or conditional aliases.
+
+Native discovery also agrees with both pinned backends for the empty
+directory, single Python source, nested exclusions, and frozen package
+controls. The mixed-extension control admits the exact Python, Go,
+TypeScript and TSX allowlist without invoking language analysis.
+Directory scans in a Git worktree retain tracked sources and account for
+ignored untracked sources as exclusions. Explicit file targets and configured
+force-includes can still select an ignored Python source. The pinned source
+admission replay exercises the exact byte limit, excess bytes, and symlinks
+through the native snapshot reader.
+
+Complete project scans report the number of unused parameters hidden by the
+confidence filter when a signature-capped finding would otherwise be listed.
+Lowering the threshold to 50 restores those findings, with the signature
+confidence factor recorded separately from their findings classification.
+
+Complete directory scans expose a static import graph summary under
+`analysis_summary.static_import_graph`. The summary records conventional
+entry modules, modules from static package metadata, and modules disconnected
+from those roots through the selected import graph. These observations are
+separate from unused-file findings and runtime reachability. The gate also
+replays the original synthetic module graph inputs against the native model.
+Phase 0.3 reports also group listed findings under `analysis_summary.by_directory`.
+Each row counts findings and distinct files after listing and workflow filters.
+Rendered reStructuredText calls on known module instances retain the resolved
+public method with possible-use evidence and the admitted documentation path.
+
+The standalone smoke replay stages the six original files and checks complete
+native coverage at each original confidence threshold across cache states
+and worker counts. Its findings cover basic unused code, test and magic
+methods, and public functions and imports in a bounded package initializer.
+The pinned
+package-service-layers benchmark exercises a standard-library UUID call
+and a dictionary read whose reachable callers all supply fresh literals.
+The frozen Skylos
+package diagnostic records coverage and findings from the accelerator and
+Python fallback independently, along with hashes of the exact package
+inputs. The two reference backends agreed on the original mixed-language
+finding comparison and its Python projection. The frozen Linux reference
+build supplies the pinned Skylos Go engine to both reference backends.
+The local native replay selected all 1,065 Python sources and extracted
+251. The frontend lowers bounded set literals and models a single builtin
+exception handler around a bounded statement. List and tuple displays can
+expand fresh builtin sequences, stable tuples, and exact strings. When an
+operand or item count exceeds the model, the report locates the expansion.
+The frontend also lowers explicit f-string conversions and bounded literal
+format specifications. The analyzer resolves `__str__` and `__repr__`
+for selected source receivers and reports formatting it cannot model at
+the original operand.
+The analyzer resolves bounded builtin slices with Python index ordering and
+dictionary unpacking with fresh literal dictionaries and exact string keys.
+Chained ordering, identity, and equality comparisons preserve operand order
+and short-circuit after a proven false comparison. Unresolved operands and
+dispatch retain source-located coverage errors.
+Optional top-level provider imports paired with the same fallback binding preserve both
+possible reads under a builtin `ImportError` handler. A reached local
+fallback call contributes possible-use evidence. Selected sources and shadowed
+handlers are checked before that evidence is accepted.
+Python syntax failures retain the native message and source location in
+`coverage.issues`. SDK scans of the full reporting scope use the Skylos syntax
+error fields in `analysis_errors`, including the interpreter version and absolute source
+path. Changed-file and Git diff reports keep project-relative diagnostics.
+An incomplete scan records why a grade is unavailable.
+A resolved standard-library `TypedDict` accepts a literal `total` flag and
+retains its declared fields. A fresh annotated local dictionary preserves an
+adjacent store with a literal string key and scalar value.
+Unsupported constructs in the other 814 sources still block candidate
+finding parity.
+
 ### Unused Python dependencies
 
 Enable Python `SKY-U005` with `skarmory --profile skylos-0.3 --quality .`,
 `--select SKY-U005`, or the CLI configuration key `quality_enabled = true`.
 The SDK uses `analyze(path, profile="skylos-0.3", enable_quality=True)`.
 `--quality` adds this rule to the Python dead-code scan. `--select SKY-U005`
-runs the dependency rule on its own. The Phase 0.3 quality selection currently
-covers this Python rule.
+runs the dependency rule on its own.
 
 The declaration inventory reads PEP 621 runtime dependencies, conventional
 requirements inputs, `setup.cfg` and static `setup.py`. Requirements includes
@@ -160,12 +345,14 @@ or network resolution are outside this scope.
 
 JSON reports findings in `quality`, positive references in
 `dependency_usage_evidence`, and rule coverage in
-`analysis_summary.unused_dependency_analysis`. Reported declarations keep
-their manifest line. For a declaration above the report directory, the
-finding uses the report directory and line zero. SARIF omits the location
-for this fallback. The rule abstains when a source, include or dynamic import
-prevents a reliable absence claim. Ambiguous providers only block the
-affected distributions. Explicit single-file scans and scans without
+`analysis_summary.unused_dependency_analysis`. When the rule runs,
+`declarations` in that summary records the normalized runtime dependency names
+and the project name when available. The outcome and reasons describe coverage.
+Reported findings keep their manifest line. For a declaration above the
+report directory, the finding uses the report directory and line zero. SARIF
+omits the location for this fallback. The rule abstains when a source, include
+or dynamic import prevents a reliable absence claim. Ambiguous providers only
+block the affected distributions. Explicit single-file scans and scans without
 eligible Python sources record that the rule did not run. These limits
 affect aggregate coverage and strict exit status. A rule ignored in project
 configuration is outside the requested coverage.
@@ -665,8 +852,12 @@ and declared fields through a resolved SQLAlchemy or SQLModel base, including
 SQLModel's literal `table` class option. It recognizes Pydantic model hooks,
 unittest tests and lifecycle methods through effective class bindings, and pytest
 hooks and fixtures through selected conftest modules or literal `pytest_plugins`
-declarations. In a conventional unselected plugin module, a bounded hook
-signature and a resolved pytest import can contribute possible-use evidence.
+declarations. For an imported unittest case with runnable tests, unittest module
+hooks follow the case's defining module. An explicitly overridden class
+`__module__` leaves unittest module hook coverage incomplete. pytest can run
+xUnit module hooks in the test file that collects an imported case.
+In a conventional unselected plugin module, a bounded hook signature and a
+resolved pytest import can contribute possible-use evidence.
 pytest autouse fixtures also apply to unittest cases collected by pytest. A reachable eager Pydantic
 model declaration can execute its core-schema hook during class creation.
 A resolved model dump can invoke the selected Pydantic serializers and computed
@@ -716,7 +907,9 @@ evidence intact and creates no call or registration evidence.
 [Pinned path classification](https://github.com/duriantaco/skylos/blob/87978e69adf91b3811e97b00c40aa39d7937cd94/skylos/constants.py#L165-L211)
 
 The Starlette preview records possible HTTP route use through the supported
-`add_route` call on a resolved conventional ASGI application. The aiohttp
+`add_route` call on a resolved conventional ASGI application. A resolved
+`starlette.responses.PlainTextResponse` call with known text or `None` content
+and default response options stays within the analysis model. The aiohttp
 preview records the callback captured by a genuine route table decorator.
 Mounting and serving an aiohttp table requires a separate activation proof.
 Recognized Gunicorn config files contribute possible-use evidence for supported
@@ -844,6 +1037,10 @@ non-use. The verifier bounds directory entries, configuration files and bytes,
 and the number of references and evidence records. A verification limit
 produces a coverage issue and an incomplete scan.
 
+An SDK scan with `changed_files=[]` still resolves supported calls in the
+selected Python sources. It skips grep verification for the empty findings
+report unless a baseline needs the verified project findings.
+
 The Phase 0.3 SDK accepts the pinned `grep_cache` flag. Skarmory uses the
 explicit `cache_dir` option for persistent file-local facts, and rebuilds
 verification and reachability from the current scan inputs even with a warm
@@ -929,13 +1126,15 @@ skarmory . --profile skylos-0.3 --baseline-ref origin/main --gate --require-comp
   base of `REF` and `HEAD`. This covers committed, staged, unstaged, and
   non-ignored untracked sources. Omitted `REF` uses `GITHUB_BASE_REF` on
   `origin`, then the `origin/HEAD` symbolic ref, then `origin/main`.
-- `--diff-mode impact` also reports newly unused symbols on unchanged lines.
+- `--diff-mode impact` also reports newly unused symbols and newly unreachable
+  `SKY-UC001` statements on unchanged lines when their rules are enabled.
   Both scans use policy from the base tree, including nested configuration, the
   same explicit operator configuration and flags, and the same expiry date.
-  An unchanged finding is matched by rule, relative path, and scoped binding
-  identity. A move to a different path can be introduced. Impact uses static
-  analysis and disables implicit runtime artifacts on both sides. Supplying
-  an explicit runtime artifact with impact is an invocation error.
+  An unchanged symbol finding is matched by rule, relative path, and scoped
+  binding identity. The statement rule matches the terminator and column on
+  corresponding unchanged lines. A move to a different path can be introduced.
+  Impact uses static analysis and disables implicit runtime artifacts on both
+  sides. Supplying an explicit runtime artifact with impact is an invocation error.
 - `analysis_summary.pr_impact` reports base and head coverage independently.
   Either incomplete snapshot prevents introduced annotations. Git paths
   must be portable, UTF-8 paths. Impact accepts internal relative symlinks

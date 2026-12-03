@@ -13,6 +13,40 @@ const MAX_FILES: usize = 20_000;
 const MAX_BLOB_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SNAPSHOT_BYTES: usize = 128 * 1024 * 1024;
 
+pub(crate) fn source_visibility(path: &Path) -> Result<Option<BTreeSet<PathBuf>>, ConfigError> {
+    if !path
+        .ancestors()
+        .any(|ancestor| fs::symlink_metadata(ancestor.join(".git")).is_ok())
+    {
+        return Ok(None);
+    }
+    let bytes = output(
+        path,
+        &[
+            "-c",
+            "core.fsmonitor=false",
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            ".",
+        ],
+        MAX_TREE_BYTES,
+    )?;
+    let visible = bytes
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+        .map(|record| {
+            std::str::from_utf8(record)
+                .map(PathBuf::from)
+                .map_err(ConfigError::new)
+        })
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    Ok(Some(visible))
+}
+
 pub(super) struct Repository {
     pub(super) root: PathBuf,
 }

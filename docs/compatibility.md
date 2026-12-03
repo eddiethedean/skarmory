@@ -202,6 +202,14 @@ Do not blindly preserve upstream bugs in the native policy. Do not silently
 change the contract of a strict compatibility profile. Keep a documented
 distinction where those goals diverge.
 
+Phase 0.3 receipts can include reviewed runtime controls for a pinned case.
+The release preview reports those controls alongside the original test
+outcomes. A named replacement accepted under issue #41 can earn release
+credit by passing its independently verified expectations. Its frozen
+assertions and their outcomes remain in the receipt, and it counts separately
+from original assertion passes. A runtime preview control alone carries no
+release credit.
+
 ## Acceptance gates
 
 For each declared surface:
@@ -217,8 +225,8 @@ For each declared surface:
 6. User documentation names the unsupported and experimental cases.
 
 Phase 0.3 adds the [Python-scoped upstream dead-code test gate](phase-03.md#required-upstream-test-gate)
-to these requirements. A recorded difference cannot waive a failed upstream
-dead-code assertion for that release.
+to these requirements. Differences that have no accepted replacement stay
+blocking for that release.
 
 See [conformance methodology](../tests/conformance/README.md),
 [benchmark methodology](../benchmarks/README.md), and the [roadmap](roadmap.md).

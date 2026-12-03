@@ -102,6 +102,13 @@ fn parse(source: &str) -> Result<(ModModule, Lines), FrontendError> {
 }
 
 fn parse_source(source: &str) -> Result<(ruff_python_parser::Parsed<Mod>, Lines), FrontendError> {
+    parse_source_for_version(source, PythonVersion::PY311)
+}
+
+fn parse_source_for_version(
+    source: &str,
+    target: PythonVersion,
+) -> Result<(ruff_python_parser::Parsed<Mod>, Lines), FrontendError> {
     let lines = Lines(
         std::iter::once(0)
             .chain(source.match_indices('\n').map(|(index, _)| index + 1))
@@ -114,7 +121,7 @@ fn parse_source(source: &str) -> Result<(ruff_python_parser::Parsed<Mod>, Lines)
             location: lines.locate(offset),
         });
     }
-    let options = ParseOptions::from(Mode::Module).with_target_version(PythonVersion::PY311);
+    let options = ParseOptions::from(Mode::Module).with_target_version(target);
     let parsed = parse_unchecked(source, options);
     if let Some(error) = parsed.errors().first() {
         return Err(FrontendError {

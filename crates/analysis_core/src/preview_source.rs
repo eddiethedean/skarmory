@@ -15,6 +15,10 @@ use crate::{Issue, source};
 
 const MAX_SELECTED_FILES: usize = 16_384;
 const MAX_SNAPSHOT_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_DISCOVERY_ENTRIES: usize = 50_000;
+pub(super) const MAX_PUBLIC_API_FILES: usize = 4_096;
+const MAX_PUBLIC_API_FILE_BYTES: u64 = 1_000_000;
+pub(super) const MAX_PUBLIC_API_TOTAL_BYTES: u64 = 12_000_000;
 static RESERVED_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) enum FileEntry<'a> {
@@ -29,6 +33,8 @@ pub(super) struct Exclusion {
     pub(super) reason: &'static str,
 }
 
+const CONVENTIONAL_PYTHON_ROOTS: &[&str] = &["src", "lib", "python"];
+
 pub(super) struct Project {
     pub files: Vec<SourceFile>,
     pub roots: Vec<String>,
@@ -40,8 +46,13 @@ pub(super) struct Project {
     search: Vec<PathBuf>,
     files_by_path: BTreeMap<PathBuf, usize>,
     directories: BTreeMap<PathBuf, DirectoryEntries>,
+    git_visibility: Option<BTreeSet<PathBuf>>,
     ambiguous: BTreeSet<usize>,
     include_javascript: bool,
+    extended_python: bool,
+    selected_package: bool,
+    package_reference_roots: Vec<PathBuf>,
+    public_api_files: Vec<PublicApiFile>,
 }
 
 pub(super) struct SourceFile {
@@ -50,6 +61,26 @@ pub(super) struct SourceFile {
     pub loose_name: bool,
     path: PathBuf,
     discovered: Option<Stamp>,
+}
+
+struct PublicApiFile {
+    label: String,
+    path: PathBuf,
+    kind: PublicApiFileKind,
+    discovered: Stamp,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PublicApiFileKind {
+    Documentation,
+    Stub,
+}
+
+pub(super) struct PublicApiSource {
+    pub(super) label: String,
+    pub(super) module: Option<String>,
+    pub(super) kind: PublicApiFileKind,
+    pub(super) text: String,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -97,6 +128,7 @@ enum SeenEntry {
     OtherSource,
     OpaquePythonModule,
     JavaScriptContext,
+    PublicApiEvidence,
 }
 
 impl Stamp {
@@ -133,7 +165,7 @@ pub(super) fn discover_filtered(
     entry: FileEntry<'_>,
     selection: Option<&Selection>,
 ) -> Project {
-    discover_sources(path, roots, entry, selection, false)
+    discover_sources(path, roots, entry, selection, false, false)
 }
 
 pub(super) fn discover_sources(
@@ -142,6 +174,44 @@ pub(super) fn discover_sources(
     entry: FileEntry<'_>,
     selection: Option<&Selection>,
     include_javascript: bool,
+    phase03: bool,
+) -> Project {
+    discover_selected(
+        path,
+        roots,
+        entry,
+        selection,
+        include_javascript,
+        phase03,
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn discover_extensions(
+    path: &Path,
+    selection: &Selection,
+    extensions: &[String],
+) -> Project {
+    discover_selected(
+        path,
+        &[],
+        FileEntry::None,
+        Some(selection),
+        false,
+        false,
+        Some(extensions),
+    )
+}
+
+fn discover_selected(
+    path: &Path,
+    roots: &[PathBuf],
+    entry: FileEntry<'_>,
+    selection: Option<&Selection>,
+    include_javascript: bool,
+    phase03: bool,
+    extensions: Option<&[String]>,
 ) -> Project {
     let mut project = Project {
         files: Vec::new(),
@@ -154,8 +224,13 @@ pub(super) fn discover_sources(
         search: Vec::new(),
         files_by_path: BTreeMap::new(),
         directories: BTreeMap::new(),
+        git_visibility: None,
         ambiguous: BTreeSet::new(),
         include_javascript,
+        extended_python: phase03,
+        selected_package: false,
+        package_reference_roots: Vec::new(),
+        public_api_files: Vec::new(),
     };
     let path = normalized(path);
     let (input, metadata) = match checked_path(&path) {
@@ -170,13 +245,15 @@ pub(super) fn discover_sources(
     let input_file = metadata.is_file()
         && input
             .file_name()
-            .is_some_and(|name| project.is_source(name));
+            .is_some_and(|name| project.admits_source(name, extensions));
     if !input_file && !metadata.is_dir() {
         project.issues.push(Issue::new(
             "discovery_error",
             &display(&path),
             if include_javascript {
                 "expected a directory or a regular Python, JavaScript, or TypeScript file"
+            } else if phase03 {
+                "expected a directory or a regular .py, .pyi, or .pyw file"
             } else {
                 "expected a directory or a regular .py file"
             },
@@ -188,6 +265,14 @@ pub(super) fn discover_sources(
     } else {
         input.clone()
     };
+    if phase03 && !input_file {
+        match project.git_visible_sources() {
+            Ok(paths) => project.git_visibility = paths,
+            Err(error) => project
+                .issues
+                .push(Issue::new("git_source_discovery_error", ".", error)),
+        }
+    }
 
     let entry_path = project.entry_path(input_file.then_some(&input), entry);
     let mut search = Vec::new();
@@ -243,7 +328,7 @@ pub(super) fn discover_sources(
     }
     if !input_file || !roots.is_empty() {
         for root in &selected_roots {
-            project.walk(root, &mut selected, selection);
+            project.walk(root, &mut selected, selection, extensions);
             if selected.len() > MAX_SELECTED_FILES {
                 break;
             }
@@ -270,7 +355,47 @@ pub(super) fn discover_sources(
             discovered,
         });
     }
-    project.identify_files(&selected_roots, entry_path.as_deref(), selection.is_some());
+    project
+        .exclusions
+        .sort_by(|left, right| left.path.cmp(&right.path));
+    project
+        .exclusions
+        .dedup_by(|left, right| left.path == right.path);
+    if extensions.is_some() {
+        // Explicit extensions select paths without assigning language module identities.
+        if project.files.len() > MAX_SELECTED_FILES {
+            project.issues.push(Issue::new(
+                "analysis_limit",
+                ".",
+                format!("source discovery exceeded {MAX_SELECTED_FILES} selected files"),
+            ));
+        }
+        return project;
+    }
+    if phase03
+        && !input_file
+        && ["__init__.py", "__init__.pyi"]
+            .iter()
+            .any(|name| project.files_by_path.contains_key(&project.base.join(name)))
+        && project
+            .base
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(skarmory_python::simple_name)
+        && let Some(parent) = project.base.parent()
+    {
+        // The enclosing directory supplies the import prefix only. Keep the
+        // scan and all labels relative to the selected package directory.
+        project.search = vec![parent.to_owned()];
+        project.import_roots = vec![project.label(parent)];
+        project.selected_package = true;
+        project.identify_files(&[], None, selection.is_some());
+    } else if phase03 && !input_file {
+        project.infer_python_source_roots();
+        project.identify_files(&[], None, selection.is_some());
+    } else {
+        project.identify_files(&selected_roots, entry_path.as_deref(), selection.is_some());
+    }
     if let Some(path) = entry_path {
         project.script = project.files_by_path.get(&path).copied();
         if project.script.is_none() {
@@ -282,15 +407,68 @@ pub(super) fn discover_sources(
         }
     }
     project
-        .exclusions
-        .sort_by(|left, right| left.path.cmp(&right.path));
-    project
-        .exclusions
-        .dedup_by(|left, right| left.path == right.path);
-    project
 }
 
 impl Project {
+    fn infer_python_source_roots(&mut self) {
+        // Keep the established src layout. A conventional lib or python
+        // directory can supply package references within its own boundary,
+        // while its files keep their existing project-qualified identities.
+        let mut roots = Vec::new();
+        for name in CONVENTIONAL_PYTHON_ROOTS {
+            let directory = self.base.join(name);
+            let Some(entries) = self.directories.get(&directory) else {
+                continue;
+            };
+            if entries.iter().any(|(name, _)| name == "__init__.py") {
+                continue;
+            }
+            if *name != "src"
+                && (!entries.iter().any(|(name, kind)| {
+                    *kind == SeenEntry::Directory
+                        && self
+                            .files_by_path
+                            .contains_key(&directory.join(name).join("__init__.py"))
+                }) || entries.iter().any(|(entry, kind)| {
+                    let Some(module) = entry_module_name(entry, *kind) else {
+                        return true;
+                    };
+                    skarmory_python::simple_name(module)
+                        && self
+                            .search
+                            .iter()
+                            .chain(&roots)
+                            .any(|root| !self.import_name_absent(root, module))
+                }))
+            {
+                continue;
+            }
+            if *name == "src" {
+                roots.push(directory.clone());
+            }
+            self.package_reference_roots.push(PathBuf::from(name));
+        }
+        roots.append(&mut self.search);
+        self.import_roots = roots.iter().map(|root| self.label(root)).collect();
+        self.search = roots;
+    }
+
+    pub(super) fn package_reference_boundary(&self, path: &str) -> bool {
+        self.selected_package
+            || self
+                .package_reference_roots
+                .iter()
+                .any(|root| Path::new(path).starts_with(root))
+    }
+
+    pub(super) fn selected_package_prefix(&self) -> Option<&str> {
+        if self.selected_package {
+            self.base.file_name()?.to_str()
+        } else {
+            None
+        }
+    }
+
     fn entry_path(&mut self, input: Option<&PathBuf>, entry: FileEntry<'_>) -> Option<PathBuf> {
         let candidate = match entry {
             FileEntry::None => return None,
@@ -323,13 +501,24 @@ impl Project {
         root: &Path,
         selected: &mut BTreeMap<PathBuf, Option<Stamp>>,
         selection: Option<&Selection>,
+        extensions: Option<&[String]>,
     ) {
         let mut walk = WalkDir::new(root)
             .follow_links(false)
             .follow_root_links(false)
             .sort_by_file_name()
             .into_iter();
+        let mut visited = 0;
         while let Some(entry) = walk.next() {
+            visited += 1;
+            if visited > MAX_DISCOVERY_ENTRIES {
+                self.issues.push(Issue::new(
+                    "analysis_limit",
+                    &self.label(root),
+                    format!("project discovery exceeded {MAX_DISCOVERY_ENTRIES} entries"),
+                ));
+                break;
+            }
             if selected.len() > MAX_SELECTED_FILES {
                 break;
             }
@@ -346,7 +535,7 @@ impl Project {
             };
             let path = entry.path();
             let kind = entry.file_type();
-            let seen = seen_entry(path, kind, self.include_javascript);
+            let seen = seen_entry(path, kind, self.include_javascript, self.extended_python);
             if entry.depth() > 0
                 && let Some(seen) = seen
                 && let Some(parent) = path
@@ -359,7 +548,7 @@ impl Project {
                 && let Some(selection) = selection
                 && let label = self.label(path)
                 && let Some(reason) = selection.exclusion(&label)
-                && (kind.is_dir() || self.is_source(entry.file_name()))
+                && (kind.is_dir() || self.admits_source(entry.file_name(), extensions))
                 && (!kind.is_dir() || !selection.may_include_children(&label))
             {
                 self.exclusions.push(Exclusion {
@@ -370,6 +559,22 @@ impl Project {
                     walk.skip_current_dir();
                 }
                 continue;
+            }
+            if !kind.is_dir()
+                && self.admits_source(entry.file_name(), extensions)
+                && let Some(visible) = &self.git_visibility
+                && path
+                    .strip_prefix(&self.base)
+                    .is_ok_and(|relative| !visible.contains(relative))
+            {
+                let label = self.label(path);
+                if !selection.is_some_and(|selection| selection.explicitly_includes(&label)) {
+                    self.exclusions.push(Exclusion {
+                        path: label,
+                        reason: "gitignore",
+                    });
+                    continue;
+                }
             }
             if kind.is_symlink() {
                 if entry.depth() == 0 {
@@ -385,7 +590,7 @@ impl Project {
                         path: self.label(path),
                         reason: "symlink_directory",
                     });
-                } else if self.is_source(entry.file_name()) {
+                } else if self.admits_source(entry.file_name(), extensions) {
                     let stamp = entry.metadata().ok().map(|metadata| Stamp::new(&metadata));
                     selected.insert(path.to_owned(), stamp);
                 }
@@ -406,7 +611,16 @@ impl Project {
                     continue;
                 }
                 self.directories.entry(path.to_owned()).or_default();
-            } else if self.is_source(entry.file_name()) {
+            } else {
+                let selected_source = self.admits_source(entry.file_name(), extensions);
+                let api_kind = kind
+                    .is_file()
+                    .then(|| public_api_file_kind(entry.file_name()))
+                    .flatten()
+                    .filter(|&api_kind| public_api_path_allowed(path, api_kind));
+                if !selected_source && api_kind.is_none() {
+                    continue;
+                }
                 let stamp = match entry.metadata() {
                     Ok(metadata) => Some(Stamp::new(&metadata)),
                     Err(error) => {
@@ -415,7 +629,19 @@ impl Project {
                         None
                     }
                 };
-                selected.entry(path.to_owned()).or_insert(stamp);
+                if selected_source {
+                    selected
+                        .entry(path.to_owned())
+                        .or_insert_with(|| stamp.clone());
+                }
+                if let (Some(api_kind), Some(discovered)) = (api_kind, stamp) {
+                    self.public_api_files.push(PublicApiFile {
+                        label: self.label(path),
+                        path: path.to_owned(),
+                        kind: api_kind,
+                        discovered,
+                    });
+                }
             }
         }
     }
@@ -429,11 +655,7 @@ impl Project {
             .collect::<Vec<_>>();
         for index in 0..self.files.len() {
             let file = &self.files[index];
-            if file
-                .path
-                .file_name()
-                .is_some_and(|name| !source::is_python(name))
-            {
+            if file.is_javascript() {
                 continue;
             }
             let mut namespace = false;
@@ -462,11 +684,8 @@ impl Project {
                 None if loose_files => {
                     // A standalone source under a test or script directory
                     // still needs a stable identity without declaring a package.
-                    self.files[index].name = file
-                        .label
-                        .strip_suffix(".py")
-                        .unwrap_or(&file.label)
-                        .replace('/', ".");
+                    let (stem, _) = file.label.rsplit_once('.').expect("selected Python suffix");
+                    self.files[index].name = stem.replace('/', ".");
                     self.files[index].loose_name = true;
                 }
                 None => self.issues.push(if namespace {
@@ -637,6 +856,17 @@ impl Project {
 
     pub(super) fn verify(&self, stamps: impl IntoIterator<Item = Option<Stamp>>) -> Vec<Issue> {
         let mut issues = Vec::new();
+        if let Some(visible) = &self.git_visibility
+            && !self
+                .git_visible_sources()
+                .is_ok_and(|current| current.as_ref() == Some(visible))
+        {
+            issues.push(Issue::new(
+                "source_changed",
+                ".",
+                "Git source selection changed during analysis",
+            ));
+        }
         for (file, stamp) in self.files.iter().zip(stamps) {
             if let Some(stamp) = stamp
                 && !fs::symlink_metadata(&file.path)
@@ -650,7 +880,7 @@ impl Project {
             }
         }
         for (directory, entries) in &self.directories {
-            if !read_directory_entries(directory, self.include_javascript)
+            if !read_directory_entries(directory, self.include_javascript, self.extended_python)
                 .is_ok_and(|current| current == *entries)
             {
                 issues.push(Issue::new(
@@ -660,11 +890,291 @@ impl Project {
                 ));
             }
         }
+        for file in &self.public_api_files {
+            if !fs::symlink_metadata(&file.path).is_ok_and(|metadata| {
+                metadata.is_file() && Stamp::new(&metadata) == file.discovered
+            }) {
+                issues.push(Issue::new(
+                    "source_changed",
+                    &file.label,
+                    "public API evidence changed after discovery",
+                ));
+            }
+        }
         issues
+    }
+
+    pub(super) fn public_api_sources(&self) -> (Vec<PublicApiSource>, Vec<Issue>) {
+        let mut sources = Vec::new();
+        let mut issues = Vec::new();
+        let mut counts = [0_usize; 2];
+        let mut totals = [0_u64; 2];
+        let mut exceeded = [false; 2];
+        for file in &self.public_api_files {
+            let slot = match file.kind {
+                PublicApiFileKind::Documentation => 0,
+                PublicApiFileKind::Stub => 1,
+            };
+            if counts[slot] >= MAX_PUBLIC_API_FILES {
+                if !exceeded[slot] {
+                    issues.push(Issue::new(
+                        "analysis_limit",
+                        &file.label,
+                        format!("public API evidence exceeded {MAX_PUBLIC_API_FILES} files"),
+                    ));
+                    exceeded[slot] = true;
+                }
+                continue;
+            }
+            if exceeded[slot] {
+                continue;
+            }
+            counts[slot] += 1;
+            if file.discovered.len > MAX_PUBLIC_API_FILE_BYTES {
+                if file.kind == PublicApiFileKind::Documentation {
+                    let next_total = totals[slot].saturating_add(file.discovered.len);
+                    if next_total > MAX_PUBLIC_API_TOTAL_BYTES {
+                        issues.push(Issue::new(
+                            "analysis_limit",
+                            &file.label,
+                            "public API evidence exceeds the 12 MB per-kind budget",
+                        ));
+                        exceeded[slot] = true;
+                        continue;
+                    }
+                    let (contains_reference, _) = match inspect_snapshot(
+                        &file.path,
+                        &file.label,
+                        Some(&file.discovered),
+                        |source, length| {
+                            let mut bytes = Vec::with_capacity(length as usize);
+                            source
+                                .take(length)
+                                .read_to_end(&mut bytes)
+                                .map_err(|error| Issue::new("read_error", &file.label, error))?;
+                            if bytes.len() as u64 != length {
+                                return Err(Issue::new(
+                                    "source_changed",
+                                    &file.label,
+                                    "source changed during read",
+                                ));
+                            }
+                            Ok(documentation_may_reference_api(&bytes))
+                        },
+                    ) {
+                        Ok(snapshot) => snapshot,
+                        Err(issue) => {
+                            issues.push(issue);
+                            continue;
+                        }
+                    };
+                    totals[slot] = next_total;
+                    if !contains_reference {
+                        continue;
+                    }
+                }
+                issues.push(Issue::new(
+                    "analysis_limit",
+                    &file.label,
+                    "public API evidence file exceeds 1 MB",
+                ));
+                continue;
+            }
+            let (bytes, _) = match read_snapshot(&file.path, &file.label, Some(&file.discovered)) {
+                Ok(snapshot) => snapshot,
+                Err(issue) => {
+                    issues.push(issue);
+                    continue;
+                }
+            };
+            if bytes.len() as u64 > MAX_PUBLIC_API_FILE_BYTES {
+                issues.push(Issue::new(
+                    "analysis_limit",
+                    &file.label,
+                    "public API evidence file exceeds 1 MB",
+                ));
+                continue;
+            }
+            let next_total = totals[slot].saturating_add(bytes.len() as u64);
+            if next_total > MAX_PUBLIC_API_TOTAL_BYTES {
+                issues.push(Issue::new(
+                    "analysis_limit",
+                    &file.label,
+                    "public API evidence exceeds the 12 MB per-kind budget",
+                ));
+                exceeded[slot] = true;
+                continue;
+            }
+            totals[slot] = next_total;
+            match String::from_utf8(bytes) {
+                Ok(text) => sources.push(PublicApiSource {
+                    label: file.label.clone(),
+                    module: if file.kind == PublicApiFileKind::Stub {
+                        let mut implementation = file.path.clone();
+                        implementation.set_extension("py");
+                        self.files_by_path.get(&implementation).map(|&index| {
+                            self.files[index]
+                                .name
+                                .strip_suffix(".__init__")
+                                .unwrap_or(&self.files[index].name)
+                                .to_owned()
+                        })
+                    } else {
+                        None
+                    },
+                    kind: file.kind,
+                    text,
+                }),
+                Err(error) => issues.push(Issue::new(
+                    "source_encoding",
+                    &file.label,
+                    format!("public API evidence is not UTF-8: {error}"),
+                )),
+            }
+        }
+        (sources, issues)
+    }
+
+    pub(super) fn public_api_source_text(&self, label: &str) -> Result<String, Issue> {
+        let Some(file) = self.files.iter().find(|file| file.label == label) else {
+            return Err(Issue::new(
+                "source_changed",
+                label,
+                "public API source is no longer selected",
+            ));
+        };
+        if file
+            .discovered
+            .as_ref()
+            .is_some_and(|stamp| stamp.len > MAX_PUBLIC_API_FILE_BYTES)
+        {
+            return Err(Issue::new(
+                "analysis_limit",
+                label,
+                "public API source file exceeds 1 MB",
+            ));
+        }
+        let (bytes, _) = file.read()?;
+        if bytes.len() as u64 > MAX_PUBLIC_API_FILE_BYTES {
+            return Err(Issue::new(
+                "analysis_limit",
+                label,
+                "public API source file exceeds 1 MB",
+            ));
+        }
+        source::decode(bytes, label)
+    }
+
+    pub(super) fn public_api_stub_source(
+        &self,
+        module: &str,
+    ) -> Result<Option<PublicApiSource>, Issue> {
+        for file in &self.public_api_files {
+            if file.kind != PublicApiFileKind::Stub {
+                continue;
+            }
+            let mut implementation = file.path.clone();
+            implementation.set_extension("py");
+            let owner = self.files_by_path.get(&implementation).map(|&index| {
+                self.files[index]
+                    .name
+                    .strip_suffix(".__init__")
+                    .unwrap_or(&self.files[index].name)
+            });
+            if owner != Some(module) {
+                continue;
+            }
+            if file.discovered.len > MAX_PUBLIC_API_FILE_BYTES {
+                return Err(Issue::new(
+                    "analysis_limit",
+                    &file.label,
+                    "public API source file exceeds 1 MB",
+                ));
+            }
+            let (bytes, _) = read_snapshot(&file.path, &file.label, Some(&file.discovered))?;
+            if bytes.len() as u64 > MAX_PUBLIC_API_FILE_BYTES {
+                return Err(Issue::new(
+                    "analysis_limit",
+                    &file.label,
+                    "public API source file exceeds 1 MB",
+                ));
+            }
+            let text = String::from_utf8(bytes).map_err(|error| {
+                Issue::new(
+                    "source_encoding",
+                    &file.label,
+                    format!("public API evidence is not UTF-8: {error}"),
+                )
+            })?;
+            return Ok(Some(PublicApiSource {
+                label: file.label.clone(),
+                module: Some(module.to_owned()),
+                kind: PublicApiFileKind::Stub,
+                text,
+            }));
+        }
+        Ok(None)
     }
 
     pub(super) fn verification_directories(&self) -> impl Iterator<Item = &PathBuf> {
         self.directories.keys()
+    }
+
+    pub(super) fn closed_registry_root(&self, packages: &BTreeSet<&str>) -> bool {
+        fn cached_fact(name: &OsStr) -> bool {
+            name.to_str()
+                .and_then(|name| name.strip_prefix("skarmory-fact-"))
+                .and_then(|name| name.strip_suffix(".bin"))
+                .is_some_and(|key| {
+                    key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+        }
+        fn directory_is_closed(
+            project: &Project,
+            packages: &BTreeSet<&str>,
+            path: &Path,
+            prefix: &str,
+        ) -> bool {
+            std::fs::read_dir(path).is_ok_and(|mut entries| {
+                entries.all(|entry| {
+                    entry.is_ok_and(|entry| {
+                        entry.file_type().is_ok_and(|kind| {
+                            let path = entry.path();
+                            let name = entry.file_name();
+                            if kind.is_file() {
+                                return project.files_by_path.contains_key(&path)
+                                    || cached_fact(&name);
+                            }
+                            if !kind.is_dir() {
+                                return false;
+                            }
+                            if prefix.is_empty() && name == ".git" {
+                                return true;
+                            }
+                            if let Some(name) = name.to_str() {
+                                let dotted = if prefix.is_empty() {
+                                    name.to_owned()
+                                } else {
+                                    format!("{prefix}.{name}")
+                                };
+                                if packages.contains(dotted.as_str()) {
+                                    return directory_is_closed(project, packages, &path, &dotted);
+                                }
+                            }
+                            std::fs::read_dir(path).is_ok_and(|mut children| {
+                                children.all(|child| {
+                                    child.is_ok_and(|child| {
+                                        child.file_type().is_ok_and(|kind| kind.is_file())
+                                            && cached_fact(&child.file_name())
+                                    })
+                                })
+                            })
+                        })
+                    })
+                })
+            })
+        }
+        directory_is_closed(self, packages, &self.base, "")
     }
 
     pub(super) fn direct_submodule_absent(
@@ -705,7 +1215,9 @@ impl Project {
             return false;
         };
         package.components().count() == 1
-            && self.search.iter().all(|root| root == &self.base)
+            && package
+                .to_str()
+                .is_some_and(|name| self.no_other_import_root_supplies(name))
             && self.package_submodule_absent(package, module)
     }
 
@@ -727,7 +1239,10 @@ impl Project {
         module: &str,
         source: Option<&str>,
     ) -> bool {
-        if self.search.iter().any(|root| root != &self.base)
+        if !package
+            .split('.')
+            .next()
+            .is_some_and(|name| self.no_other_import_root_supplies(name))
             || !skarmory_python::simple_name(module)
         {
             return false;
@@ -771,7 +1286,7 @@ impl Project {
         Path::new(source)
             .parent()
             .is_some_and(|parent| parent.as_os_str().is_empty())
-            && self.search.iter().all(|root| root == &self.base)
+            && self.no_other_import_root_supplies(module)
             && self.directories.get(&self.base).is_some_and(|entries| {
                 !entries.iter().any(|(name, kind)| {
                     name != OsStr::new(source) && entry_may_supply_module(name, *kind, module)
@@ -780,12 +1295,78 @@ impl Project {
     }
 
     pub(super) fn top_level_module_absent(&self, module: &str) -> bool {
-        std::iter::once(&self.base).chain(&self.search).all(|root| {
-            self.directories.get(root).is_some_and(|entries| {
-                !entries
-                    .iter()
-                    .any(|(name, kind)| entry_may_supply_module(name, *kind, module))
-            })
+        std::iter::once(&self.base)
+            .chain(&self.search)
+            .all(|root| self.import_name_absent(root, module))
+    }
+
+    pub(super) fn explicit_file_absent_providers<'a>(
+        &self,
+        modules: &[&'a str],
+    ) -> BTreeSet<&'a str> {
+        // An explicit-file scan does not discover sibling sources. Inspect
+        // only import names beside the selected file, with no new scan inputs.
+        let Ok(entries) = fs::read_dir(&self.base) else {
+            return BTreeSet::new();
+        };
+        let mut absent: BTreeSet<_> = modules.iter().copied().collect();
+        for (index, entry) in entries.enumerate() {
+            let Ok(entry) = entry else {
+                return BTreeSet::new();
+            };
+            let Ok(kind) = entry.file_type() else {
+                return BTreeSet::new();
+            };
+            if index >= MAX_SELECTED_FILES {
+                return BTreeSet::new();
+            }
+            if let Some(kind) = seen_entry(&entry.path(), kind, false, self.extended_python) {
+                absent.retain(|module| !entry_may_supply_module(&entry.file_name(), kind, module));
+            }
+        }
+        absent
+    }
+
+    pub(super) fn unambiguous_sibling_module(
+        &self,
+        document: &Path,
+        module: &str,
+    ) -> Option<String> {
+        let directory = document.parent()?;
+        let name = format!("{module}.py");
+        let source = directory.join(&name);
+        if !self.files_by_path.contains_key(&source)
+            || self
+                .directories
+                .get(directory)?
+                .iter()
+                .any(|(entry, kind)| {
+                    entry != OsStr::new(&name) && entry_may_supply_module(entry, *kind, module)
+                })
+            || std::iter::once(&self.base)
+                .chain(&self.search)
+                .filter(|root| root.as_path() != directory)
+                .any(|root| !self.import_name_absent(root, module))
+        {
+            return None;
+        }
+        Some(self.label(&source))
+    }
+
+    fn no_other_import_root_supplies(&self, module: &str) -> bool {
+        self.search.contains(&self.base)
+            && self
+                .search
+                .iter()
+                .filter(|root| *root != &self.base)
+                .all(|root| self.import_name_absent(root, module))
+    }
+
+    fn import_name_absent(&self, root: &Path, module: &str) -> bool {
+        self.directories.get(root).is_some_and(|entries| {
+            !entries
+                .iter()
+                .any(|(name, kind)| entry_may_supply_module(name, *kind, module))
         })
     }
 
@@ -808,8 +1389,31 @@ impl Project {
     pub(super) fn label(&self, path: &Path) -> String {
         display(path.strip_prefix(&self.base).unwrap_or(path))
     }
-    fn is_source(&self, name: &OsStr) -> bool {
-        is_source(name, self.include_javascript)
+    fn admits_source(&self, name: &OsStr, extensions: Option<&[String]>) -> bool {
+        extensions.map_or_else(
+            || is_source(name, self.include_javascript, self.extended_python),
+            |extensions| {
+                Path::new(name).extension().is_some_and(|suffix| {
+                    extensions
+                        .iter()
+                        .any(|extension| suffix.eq_ignore_ascii_case(extension))
+                })
+            },
+        )
+    }
+
+    fn git_visible_sources(
+        &self,
+    ) -> Result<Option<BTreeSet<PathBuf>>, crate::phase02::ConfigError> {
+        crate::phase02::workflow::git::source_visibility(&self.base).map(|visible| {
+            visible.map(|mut paths| {
+                paths.retain(|path| {
+                    path.file_name()
+                        .is_some_and(|name| self.admits_source(name, None))
+                });
+                paths
+            })
+        })
     }
 
     pub(super) fn javascript_context(&self) -> impl Iterator<Item = PathBuf> + '_ {
@@ -841,8 +1445,10 @@ impl Project {
     }
 }
 
-fn is_source(name: &OsStr, include_javascript: bool) -> bool {
-    source::is_python(name) || (include_javascript && javascript_extension(name).is_some())
+fn is_source(name: &OsStr, include_javascript: bool, extended_python: bool) -> bool {
+    source::is_python(name)
+        || extended_python && source::is_extended_python(name)
+        || include_javascript && javascript_extension(name).is_some()
 }
 
 pub(super) fn javascript_extension(name: &OsStr) -> Option<&'static str> {
@@ -883,20 +1489,28 @@ pub(super) fn is_javascript_context(name: &OsStr) -> bool {
     })
 }
 
-fn entry_may_supply_module(name: &OsStr, kind: SeenEntry, module: &str) -> bool {
-    name.to_str().is_none_or(|name| {
-        let candidate = match kind {
-            SeenEntry::Directory | SeenEntry::LinkedDirectory => name,
-            _ => name.split('.').next().unwrap_or(name),
-        };
-        candidate.eq_ignore_ascii_case(module)
+fn entry_module_name(name: &OsStr, kind: SeenEntry) -> Option<&str> {
+    let name = name.to_str()?;
+    Some(match kind {
+        SeenEntry::Directory | SeenEntry::LinkedDirectory => name,
+        _ => name.split('.').next().unwrap_or(name),
     })
 }
 
+fn entry_may_supply_module(name: &OsStr, kind: SeenEntry, module: &str) -> bool {
+    !source::is_stub(Path::new(name))
+        && entry_module_name(name, kind).is_none_or(|name| name.eq_ignore_ascii_case(module))
+}
+
 /// Record entries that can affect source selection or module resolution.
-fn seen_entry(path: &Path, kind: FileType, include_javascript: bool) -> Option<SeenEntry> {
+fn seen_entry(
+    path: &Path,
+    kind: FileType,
+    include_javascript: bool,
+    extended_python: bool,
+) -> Option<SeenEntry> {
     let name = path.file_name()?;
-    let is_source = is_source(name, include_javascript);
+    let is_source = is_source(name, include_javascript, extended_python);
     if !kind.is_dir() && include_javascript && is_javascript_context(name) {
         return Some(SeenEntry::JavaScriptContext);
     }
@@ -904,7 +1518,9 @@ fn seen_entry(path: &Path, kind: FileType, include_javascript: bool) -> Option<S
         if fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
             Some(SeenEntry::LinkedDirectory)
         } else {
-            if is_source {
+            if windowed_python_script(path) {
+                Some(SeenEntry::OpaquePythonModule)
+            } else if is_source || public_api_file_kind(name).is_some() {
                 Some(SeenEntry::LinkedSource)
             } else {
                 opaque_python_module(path).then_some(SeenEntry::OpaquePythonModule)
@@ -912,12 +1528,169 @@ fn seen_entry(path: &Path, kind: FileType, include_javascript: bool) -> Option<S
         }
     } else if kind.is_dir() {
         Some(SeenEntry::Directory)
+    } else if windowed_python_script(path) {
+        // A selected windowed script is analyzable but remains an opaque
+        // runtime import competitor, as before source admission.
+        Some(SeenEntry::OpaquePythonModule)
+    } else if kind.is_file() && !is_source && public_api_file_kind(name).is_some() {
+        Some(SeenEntry::PublicApiEvidence)
     } else if !is_source {
         opaque_python_module(path).then_some(SeenEntry::OpaquePythonModule)
     } else if kind.is_file() {
         Some(SeenEntry::SourceFile)
     } else {
         Some(SeenEntry::OtherSource)
+    }
+}
+
+fn windowed_python_script(path: &Path) -> bool {
+    path.extension() == Some(OsStr::new("pyw"))
+}
+
+fn documentation_may_reference_api(source: &[u8]) -> bool {
+    const MARKERS: &[&[u8]] = &[
+        b".. autoclass::",
+        b".. autoattribute::",
+        b".. attribute::",
+        b".. autodata::",
+        b".. autodecorator::",
+        b".. autoexception::",
+        b".. autofunction::",
+        b".. automethod::",
+        b".. autoproperty::",
+        b".. automodule::",
+        b".. autosummary::",
+        b".. class::",
+        b".. decorator::",
+        b".. exception::",
+        b".. function::",
+        b".. method::",
+        b".. property::",
+        b".. data::",
+        b".. currentmodule::",
+        b".. module::",
+        b":::",
+        b":func:",
+        b":function:",
+        b":class:",
+        b":data:",
+        b":const:",
+        b":obj:",
+        b":exc:",
+        b":attr:",
+        b":meth:",
+        b":property:",
+        b"{func}",
+        b"{function}",
+        b"{class}",
+        b"{data}",
+        b"{const}",
+        b"{obj}",
+        b"{exc}",
+        b"{attr}",
+        b"{meth}",
+        b"{property}",
+        b"{autoclass}",
+        b"{autoattribute}",
+        b"{attribute}",
+        b"{autodata}",
+        b"{autodecorator}",
+        b"{autoexception}",
+        b"{autofunction}",
+        b"{automethod}",
+        b"{autoproperty}",
+        b"{automodule}",
+        b"{autosummary}",
+        b"{decorator}",
+        b"{exception}",
+        b"{currentmodule}",
+        b"{module}",
+        b"{py:",
+    ];
+    MARKERS
+        .iter()
+        .any(|marker| source.windows(marker.len()).any(|window| window == *marker))
+}
+
+fn public_api_file_kind(name: &OsStr) -> Option<PublicApiFileKind> {
+    match Path::new(name).extension()?.to_str()? {
+        "pyi" => Some(PublicApiFileKind::Stub),
+        "rst" | "md" | "txt" => Some(PublicApiFileKind::Documentation),
+        _ => None,
+    }
+}
+
+fn public_api_path_allowed(path: &Path, kind: PublicApiFileKind) -> bool {
+    let components: Vec<_> = path
+        .components()
+        .filter_map(|component| component.as_os_str().to_str())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let ignored = [
+        ".git",
+        ".hg",
+        ".nox",
+        ".tox",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "_build",
+        "build",
+        "dist",
+        "node_modules",
+        "site-packages",
+        "test",
+        "tests",
+        "testing",
+    ];
+    if components
+        .iter()
+        .any(|component| ignored.contains(&component.as_str()))
+    {
+        return false;
+    }
+    if kind == PublicApiFileKind::Stub
+        && components.iter().any(|component| {
+            matches!(
+                component.as_str(),
+                "script"
+                    | "scripts"
+                    | "tools"
+                    | "benchmark"
+                    | "benchmarks"
+                    | "example"
+                    | "examples"
+                    | "demo"
+                    | "demos"
+            )
+        })
+    {
+        return false;
+    }
+    let Some(file) = components.last() else {
+        return false;
+    };
+    let stem = Path::new(file)
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .unwrap_or(file);
+    if kind == PublicApiFileKind::Documentation {
+        ![
+            "changelog",
+            "changes",
+            "history",
+            "news",
+            "release",
+            "whatsnew",
+            "whats_new",
+            "whats-new",
+            "upgrading",
+            "migration",
+        ]
+        .iter()
+        .any(|prefix| stem.starts_with(prefix))
+    } else {
+        stem != "conftest" && !stem.starts_with("test_") && !stem.ends_with("_test")
     }
 }
 
@@ -934,6 +1707,7 @@ pub(super) fn opaque_python_module(path: &Path) -> bool {
 fn read_directory_entries(
     directory: &Path,
     include_javascript: bool,
+    extended_python: bool,
 ) -> std::io::Result<DirectoryEntries> {
     // Directory timestamps can settle after enumeration on Windows. Verify the
     // source universe by comparing entry names and kinds without rereading sources.
@@ -953,7 +1727,12 @@ fn read_directory_entries(
     let mut entries = DirectoryEntries::new();
     for child in fs::read_dir(directory)? {
         let child = child?;
-        if let Some(kind) = seen_entry(&child.path(), child.file_type()?, include_javascript) {
+        if let Some(kind) = seen_entry(
+            &child.path(),
+            child.file_type()?,
+            include_javascript,
+            extended_python,
+        ) {
             entries.insert((child.file_name(), kind));
         }
     }
@@ -1034,6 +1813,45 @@ pub(super) fn read_snapshot(
     label: &str,
     discovered: Option<&Stamp>,
 ) -> Result<(Vec<u8>, Stamp), Issue> {
+    read_snapshot_bounded(path, label, discovered, source::MAX_SOURCE_BYTES)
+}
+
+pub(super) fn read_snapshot_bounded(
+    path: &Path,
+    label: &str,
+    discovered: Option<&Stamp>,
+    limit: u64,
+) -> Result<(Vec<u8>, Stamp), Issue> {
+    inspect_snapshot(path, label, discovered, |file, length| {
+        let mut bytes = Vec::new();
+        file.take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|error| Issue::new("read_error", label, error))?;
+        if bytes.len() as u64 > limit {
+            let message = if limit == source::MAX_SOURCE_BYTES {
+                "source exceeds 1 MiB".to_owned()
+            } else {
+                format!("source exceeds {limit} bytes")
+            };
+            return Err(Issue::new("source_limit", label, message));
+        }
+        if bytes.len() as u64 != length {
+            return Err(Issue::new(
+                "source_changed",
+                label,
+                "source changed during read",
+            ));
+        }
+        Ok(bytes)
+    })
+}
+
+pub(super) fn inspect_snapshot<T>(
+    path: &Path,
+    label: &str,
+    discovered: Option<&Stamp>,
+    inspect: impl FnOnce(&mut File, u64) -> Result<T, Issue>,
+) -> Result<(T, Stamp), Issue> {
     let failure = |error: std::io::Error| Issue::new("read_error", label, error);
     let changed = || Issue::new("source_changed", label, "source changed during read");
     let before = fs::symlink_metadata(path).map_err(failure)?;
@@ -1052,24 +1870,13 @@ pub(super) fn read_snapshot(
     if Stamp::new(&file.metadata().map_err(failure)?) != stamp {
         return Err(changed());
     }
-    let mut bytes = Vec::new();
-    (&mut file)
-        .take(source::MAX_SOURCE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(failure)?;
-    if bytes.len() as u64 > source::MAX_SOURCE_BYTES {
-        return Err(Issue::new("source_limit", label, "source exceeds 1 MiB"));
-    }
+    let result = inspect(&mut file, before.len())?;
     let after = file.metadata().map_err(failure)?;
     let live = fs::symlink_metadata(path).map_err(failure)?;
-    if !live.is_file()
-        || after.len() != bytes.len() as u64
-        || Stamp::new(&after) != stamp
-        || Stamp::new(&live) != stamp
-    {
+    if !live.is_file() || Stamp::new(&after) != stamp || Stamp::new(&live) != stamp {
         return Err(changed());
     }
-    Ok((bytes, stamp))
+    Ok((result, stamp))
 }
 
 fn module_name(
@@ -1092,7 +1899,9 @@ fn module_name(
             return Err(LookupError::Ambiguous);
         }
         directory.push(name);
-        if !files.contains_key(&directory.join("__init__.py")) {
+        if !files.contains_key(&directory.join("__init__.py"))
+            && !(source::is_stub(file) && files.contains_key(&directory.join("__init__.pyi")))
+        {
             return Err(LookupError::Namespace);
         }
         parts.push(name);
@@ -1198,6 +2007,51 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "invoked by the pinned Phase 0.3 BOM source adapter"]
+    fn pinned_bom_source_uses_normalized_facts_cache() {
+        use crate::fact_cache::FactCache;
+        use skarmory_python::phase02::{StatementKind, extract_with_project_wildcards};
+
+        let input = PathBuf::from(std::env::var_os("SKARMORY_BOM_INPUT").unwrap());
+        let output = PathBuf::from(std::env::var_os("SKARMORY_BOM_OUTPUT").unwrap());
+        assert!(fs::read(&input).unwrap().starts_with(b"\xef\xbb\xbf"));
+        let project = discover_sources(&input, &[], FileEntry::None, None, false, true);
+        assert!(project.issues.is_empty(), "{:?}", project.issues);
+        assert_eq!(project.files.len(), 1);
+        assert_eq!(project.files[0].label, "mod.py");
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let read = |workers, extract: fn(&str) -> _| {
+            let cache = FactCache::new(cache_dir.path(), "pinned-bom-source");
+            let [work]: [FileWork<_>; 1] = project
+                .map_files(workers, |source| {
+                    let facts = cache.get_or_extract(source, extract).unwrap();
+                    (source.to_owned(), serde_json::to_value(facts).unwrap())
+                })
+                .unwrap()
+                .try_into()
+                .ok()
+                .unwrap();
+            assert!(project.verify([work.stamp]).is_empty());
+            (work.result.unwrap(), cache.stats())
+        };
+        let ((source, cold), stats) = read(1, extract_with_project_wildcards);
+        assert_eq!((stats.hits, stats.misses, stats.writes), (0, 1, 1));
+        let (warm, stats) = read(4, |_| panic!("the normalized facts were not cached"));
+        assert_eq!(warm, (source.clone(), cold.clone()));
+        assert_eq!((stats.hits, stats.misses), (1, 0));
+        let facts: skarmory_python::phase02::ModuleFacts = serde_json::from_value(cold).unwrap();
+        let [statement] = facts.body.as_slice() else {
+            panic!("expected the pinned one-statement module");
+        };
+        assert!(
+            matches!(&statement.kind, StatementKind::Assign { names, .. }
+                if matches!(names.as_slice(), [name] if name.text == "VALUE" && name.at.column == 1))
+        );
+        fs::write(output, serde_json::to_vec(&source).unwrap()).unwrap();
+    }
+
+    #[test]
     fn ordered_roots_and_package_lookup_use_selected_paths() {
         let root = Fixture::new();
         for path in [
@@ -1279,7 +2133,7 @@ mod tests {
     }
 
     #[test]
-    fn directory_verification_tracks_the_python_source_universe() {
+    fn directory_verification_tracks_python_and_public_api_sources() {
         let root = Fixture::new();
         root.write("main.py", "pass\n");
         root.write("pkg/__init__.py", "pass\n");
@@ -1295,7 +2149,10 @@ mod tests {
             .collect();
 
         root.write("pkg/notes.txt", "unrelated to source selection\n");
-        assert!(project.verify(stamps.clone()).is_empty());
+        let issues = project.verify(stamps.clone());
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].kind, "source_changed");
+        assert_eq!(issues[0].path, "pkg");
 
         fs::rename(root.0.join("pkg/notes.txt"), root.0.join("pkg/new.py")).unwrap();
         let issues = project.verify(stamps);

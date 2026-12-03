@@ -55,10 +55,13 @@ impl Snapshot {
         if let Some(source) = snapshot.read_metadata(root, "setup.cfg") {
             snapshot.read_setup_cfg(&source);
         }
-        let local_setuptools = files.iter().any(|file| file.module == "setuptools");
-        let local_distutils = files
+        let local_setuptools = files
             .iter()
-            .any(|file| matches!(file.module.as_str(), "distutils" | "distutils.core"));
+            .any(|file| file.module == "setuptools" && file.is_runtime_module());
+        let local_distutils = files.iter().any(|file| {
+            file.is_runtime_module()
+                && matches!(file.module.as_str(), "distutils" | "distutils.core")
+        });
         if let Some(setup) = files.iter().find(|file| file.path == "setup.py") {
             // This input is already subject to the source snapshot verification.
             snapshot.read_setup_py(&setup.facts, local_setuptools, local_distutils);

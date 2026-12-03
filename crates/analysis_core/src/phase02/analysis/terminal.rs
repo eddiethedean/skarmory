@@ -16,7 +16,8 @@ impl Graph<'_> {
         {
             return false;
         }
-        if self.terminal_failed_flask_provider(scope, statement)
+        if self.terminal_literal_module_lookup(scope, statement)
+            || self.terminal_failed_flask_provider(scope, statement)
             || self.terminal_fastapi_shadowed_import(scope, statement)
             || self.terminal_django_url_assignment(scope, statement)
             || self.terminal_django_url_initializer(scope, statement)
@@ -46,6 +47,9 @@ impl Graph<'_> {
         };
         if !std::ptr::eq(last, statement) {
             return false;
+        }
+        if self.phase03 && self.terminal_missing_object_argument(scope, statement) {
+            return true;
         }
         let before = statement.at;
         match &statement.kind {
@@ -90,6 +94,144 @@ impl Graph<'_> {
             }
             _ => false,
         }
+    }
+
+    fn terminal_missing_object_argument(&mut self, scope: ScopeId, statement: &Statement) -> bool {
+        let StatementKind::Evaluate(Expression {
+            kind:
+                ExpressionKind::Call {
+                    function,
+                    arguments,
+                    keywords,
+                },
+            ..
+        }) = &statement.kind
+        else {
+            return false;
+        };
+        let at = statement.at;
+        if !self.full_phase03_sources
+            || !keywords.is_empty()
+            || self.scopes[scope].names.contains_key("__builtins__")
+            || ["print", "object"].iter().any(|name| {
+                self.module_member_write("builtins", name, (scope, at))
+                    .is_some()
+            })
+            || !matches!(self.probe_identity(scope, function, at),
+                Value::Provider(name) if name == "builtins.print")
+        {
+            return false;
+        }
+        for (index, argument) in arguments.iter().enumerate() {
+            if self.read_from_plain_object_fails(scope, argument, at) {
+                self.walk(scope, function, at);
+                for evaluated in &arguments[..=index] {
+                    self.walk(scope, evaluated, at);
+                }
+                return true;
+            }
+            if !closures::inert_default(argument)
+                && !self.quiet_literal_module_argument(scope, argument, at)
+            {
+                return false;
+            }
+        }
+        false
+    }
+
+    fn read_from_plain_object_fails(
+        &mut self,
+        scope: ScopeId,
+        argument: &Expression,
+        at: Location,
+    ) -> bool {
+        let ExpressionKind::Call {
+            function,
+            arguments,
+            keywords,
+        } = &argument.kind
+        else {
+            return false;
+        };
+        let [
+            Expression {
+                kind:
+                    ExpressionKind::Call {
+                        function: constructor,
+                        arguments,
+                        keywords: options,
+                    },
+                ..
+            },
+        ] = arguments.as_slice()
+        else {
+            return false;
+        };
+        if !keywords.is_empty()
+            || !arguments.is_empty()
+            || !options.is_empty()
+            || !matches!(self.probe_identity(scope, constructor, at),
+                Value::Provider(name) if name == "builtins.object")
+        {
+            return false;
+        }
+        let Value::Callable(callee) = self.probe_identity(scope, function, at) else {
+            return false;
+        };
+        let Binding::Definition(definition, _) = self.symbols[callee.target].binding else {
+            return false;
+        };
+        !callee.verified
+            && matches!(callee.receiver, Receiver::Ordinary)
+            && self.symbols[callee.target].scope == scope
+            && matches!(&function.kind, ExpressionKind::Name(name)
+                if !self.has_module_binding_write(scope, name))
+            && field_dispatch::plain_method(definition, 1)
+            && matches!(body_without_docstring(definition), [Statement {
+                kind: StatementKind::Return(Some(Expression {
+                    kind: ExpressionKind::Member(receiver, member), ..
+                })), ..
+            }] if !member.starts_with('_') && matches!(&receiver.kind, ExpressionKind::Name(name)
+                if name == &definition.parameters[0].text))
+            && !self.field_callback_replacements().contains(&callee.target)
+    }
+
+    fn quiet_literal_module_argument(
+        &mut self,
+        scope: ScopeId,
+        expression: &Expression,
+        at: Location,
+    ) -> bool {
+        let ExpressionKind::Member(receiver, member) = &expression.kind else {
+            return false;
+        };
+        if member.starts_with('_') || !matches!(receiver.kind, ExpressionKind::Name(_)) {
+            return false;
+        }
+        let Value::Module(module) = self.probe_identity(scope, receiver, at) else {
+            return false;
+        };
+        self.imported_module_write(&self.files[module].module, (scope, at))
+            .is_none()
+            && self
+                .module_member_write(&self.files[module].module, member, (scope, at))
+                .is_none()
+            && self.local(module, member, END).is_some_and(|id| {
+                matches!(self.symbols[id].binding, Binding::Variable(Some(value), _)
+                    if closures::inert_default(value))
+                    && !self.binding_depends_on_branch(id, END)
+            })
+            && self.scopes[module]
+                .body
+                .iter()
+                .all(|statement| match &statement.kind {
+                    StatementKind::Assign {
+                        value: Some(value),
+                        annotation: None,
+                        ..
+                    } => closures::inert_default(value),
+                    _ => module_import_timing::passive_module_statement(statement),
+                })
     }
 
     fn terminal_django_application_initializer(
@@ -411,6 +553,42 @@ impl Graph<'_> {
                 self.lexical_binding(scope, name, before, true),
                 LexicalBinding::Missing
             )
+    }
+
+    pub(super) fn literal_assertion_raise(
+        &self,
+        scope: ScopeId,
+        exception: &Expression,
+        before: Location,
+    ) -> bool {
+        let ExpressionKind::Call {
+            function,
+            arguments,
+            keywords,
+        } = &exception.kind
+        else {
+            return false;
+        };
+        let file = self.scopes[scope].file;
+        self.full_phase03_sources
+            && matches!(&function.kind, ExpressionKind::Name(name) if name == "AssertionError")
+            && keywords.is_empty()
+            && matches!(
+                arguments.as_slice(),
+                [] | [Expression {
+                    kind: ExpressionKind::Text(_),
+                    ..
+                }]
+            )
+            && !self.scopes[file].open_wildcard
+            && self.local(file, "__builtins__", END).is_none()
+            && matches!(
+                self.lexical_binding(scope, "AssertionError", before, true),
+                LexicalBinding::Missing
+            )
+            && self
+                .module_member_write("builtins", "AssertionError", (scope, before))
+                .is_none()
     }
 
     pub(super) fn report_failed_terminal_module_consumers(&mut self) {

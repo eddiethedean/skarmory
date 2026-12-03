@@ -37,15 +37,21 @@ fn scan(project: &Path, cached: Option<&Path>) -> Value {
 }
 
 fn discovery(report: &Value, name: &str) -> bool {
+    certain_evidence(report, name, "unittest_discovery")
+}
+
+fn certain_evidence(report: &Value, name: &str, kind: &str) -> bool {
     report["dead_code_evidence"]["symbols"]
         .as_array()
         .unwrap()
         .iter()
         .any(|symbol| {
             symbol["qualified_name"] == name
-                && symbol["evidence"].as_array().unwrap().iter().any(|edge| {
-                    edge["kind"] == "unittest_discovery" && edge["certainty"] == "certain"
-                })
+                && symbol["evidence"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|edge| edge["kind"] == kind && edge["certainty"] == "certain")
         })
 }
 
@@ -266,6 +272,123 @@ class Empty(TestCase):
 }
 
 #[test]
+fn unittest_module_hooks_follow_the_discovered_case_to_its_defining_module() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fs::write(root.join(".skylos.toml"), "root = true\n").unwrap();
+    fs::write(
+        root.join("service_cases.py"),
+        r#"from unittest import TestCase
+
+def prepare(): return seed()
+def seed(): return 1
+setUpModule = prepare
+def tearDownModule(): return 2
+
+class ServiceCase(TestCase):
+    def test_service(self): return 1
+"#,
+    )
+    .unwrap();
+    let loader = root.join("tests.py");
+    let source = r#"from service_cases import ServiceCase as ImportedCase
+
+def setUpModule(): return 3
+def tearDownModule(): return 4
+"#;
+    fs::write(&loader, source).unwrap();
+
+    let report = scan(root, None);
+    for name in ["service_cases.prepare", "service_cases.tearDownModule"] {
+        assert!(discovery(&report, name), "{name}");
+    }
+    assert!(!unused(&report, "unused_functions", "service_cases.seed"));
+    for name in ["tests.setUpModule", "tests.tearDownModule"] {
+        assert!(unused(&report, "unused_functions", name), "{name}");
+    }
+
+    let cache = tempfile::tempdir().unwrap();
+    for _ in 0..2 {
+        let mut cached = scan(root, Some(cache.path()));
+        cached.as_object_mut().unwrap().remove("cache");
+        assert_eq!(cached, report);
+    }
+
+    let pytest_loader = root.join("test_service.py");
+    fs::rename(&loader, &pytest_loader).unwrap();
+    let report = scan(root, None);
+    assert!(discovery(&report, "service_cases.prepare"));
+    for name in ["test_service.setUpModule", "test_service.tearDownModule"] {
+        assert!(!discovery(&report, name), "{name}");
+        assert!(
+            certain_evidence(&report, name, "pytest_xunit_fixture"),
+            "{name}"
+        );
+        assert!(!unused(&report, "unused_functions", name), "{name}");
+        assert!(
+            !test_only_whitelisted(&report, "test_service.py", name),
+            "{name}"
+        );
+    }
+
+    fs::write(&pytest_loader, format!("{source}\nImportedCase = None\n")).unwrap();
+    let report = scan(root, None);
+    for name in [
+        "service_cases.prepare",
+        "service_cases.seed",
+        "service_cases.tearDownModule",
+    ] {
+        assert!(unused(&report, "unused_functions", name), "{name}");
+    }
+    for name in ["test_service.setUpModule", "test_service.tearDownModule"] {
+        assert!(!unused(&report, "unused_functions", name), "{name}");
+        assert!(!discovery(&report, name), "{name}");
+        assert!(
+            !certain_evidence(&report, name, "pytest_xunit_fixture"),
+            "{name}"
+        );
+        assert!(
+            test_only_whitelisted(&report, "test_service.py", name),
+            "{report}"
+        );
+    }
+    let mut cached = scan(root, Some(cache.path()));
+    cached.as_object_mut().unwrap().remove("cache");
+    assert_eq!(cached, report);
+}
+
+#[test]
+fn unittest_module_hooks_report_an_overridden_class_module() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fs::write(root.join(".skylos.toml"), "root = true\n").unwrap();
+    fs::write(
+        root.join("tests.py"),
+        r#"from unittest import TestCase
+
+def setUpModule(): return 1
+
+class ServiceCase(TestCase):
+    __module__ = "other"
+    def test_service(self): return 2
+"#,
+    )
+    .unwrap();
+
+    let report = scan_with_status(root, None, 2);
+    assert_eq!(report["coverage"]["status"], "incomplete");
+    assert!(discovery(&report, "tests.ServiceCase.test_service"));
+    assert!(!discovery(&report, "tests.setUpModule"));
+    assert!(
+        report["analysis_errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|error| error["kind"] == "unresolved_unittest_fixture_module")
+    );
+}
+
+#[test]
 fn runner_flavors_preserve_callable_lifecycle_and_ignore_unexecuted_bodies() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
@@ -408,6 +531,58 @@ del ActiveCase.testRemoved
 }
 
 #[test]
+fn inherited_short_description_reads_the_concrete_instances_callback() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let app = root.join("app.py");
+    let classes = "\
+from unittest import TestCase
+
+class Parent(TestCase):
+    runTest = staticmethod(lambda: None)
+
+class Child(Parent):
+    runTest = staticmethod(lambda: None)
+";
+    fs::write(
+        &app,
+        format!("{classes}\nprint(Child().shortDescription())\n"),
+    )
+    .unwrap();
+    let report = scan(root, None);
+    assert!(certain_evidence(
+        &report,
+        "app.Child.runTest",
+        "callback_metadata_read"
+    ));
+    assert!(!certain_evidence(
+        &report,
+        "app.Parent.runTest",
+        "callback_metadata_read"
+    ));
+    assert!(unused(&report, "unused_variables", "app.Parent.runTest"));
+    for _ in 0..2 {
+        let mut cached = scan(root, Some(cache.path()));
+        cached.as_object_mut().unwrap().remove("cache");
+        assert_eq!(cached, report);
+    }
+
+    fs::write(&app, format!("{classes}\nChild.shortDescription()\n")).unwrap();
+    let unbound = scan_with_status(root, Some(cache.path()), 2);
+    assert!(!certain_evidence(
+        &unbound,
+        "app.Child.runTest",
+        "callback_metadata_read"
+    ));
+    assert!(!certain_evidence(
+        &unbound,
+        "app.Parent.runTest",
+        "callback_metadata_read"
+    ));
+}
+
+#[test]
 fn unrelated_attributes_and_dynamic_assertion_operands_stay_incomplete() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
@@ -471,5 +646,52 @@ fn competing_initializers_do_not_prove_the_local_unittest_replacement() {
         &report,
         "unused_functions",
         "patch.replacement_helper"
+    ));
+}
+
+#[test]
+fn short_description_uses_the_constructed_method_without_calling_it() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let app = root.join("app.py");
+    let source = r#"from unittest import TestCase
+
+def dormant_body():
+    return 1
+
+class Parent(TestCase):
+    runTest = staticmethod(lambda: None)
+
+    def selected(self):
+        """Selected description."""
+        return dormant_body()
+
+class Record(Parent):
+    pass
+
+trial = Record(methodName="selected")
+alias = trial
+print(alias.shortDescription())
+"#;
+    fs::write(&app, source).unwrap();
+    let report = scan(root, None);
+    assert!(certain_evidence(
+        &report,
+        "app.Parent.selected",
+        "callback_metadata_read"
+    ));
+    assert!(unused(&report, "unused_variables", "app.Parent.runTest"));
+    assert!(unused(&report, "unused_functions", "app.dormant_body"));
+
+    fs::write(
+        &app,
+        source.replace("methodName=\"selected\"", "methodName=input()"),
+    )
+    .unwrap();
+    let report = scan_with_status(root, None, 2);
+    assert!(!certain_evidence(
+        &report,
+        "app.Parent.runTest",
+        "callback_metadata_read"
     ));
 }

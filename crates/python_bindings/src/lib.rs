@@ -27,6 +27,8 @@ struct Options {
 struct SkylosOptions {
     phase03: bool,
     #[pyo3(default)]
+    experimental_javascript: bool,
+    #[pyo3(default)]
     enable_quality: bool,
     #[pyo3(default)]
     dependency_search_paths: Vec<PathBuf>,
@@ -50,6 +52,8 @@ struct SkylosOptions {
 #[derive(FromPyObject)]
 #[pyo3(from_item_all)]
 struct WorkflowOptions {
+    #[pyo3(default)]
+    changed_files: Option<Vec<PathBuf>>,
     diff: Option<String>,
     diff_mode: String,
     baseline: Option<PathBuf>,
@@ -92,6 +96,7 @@ impl WorkflowOptions {
             .transpose()
             .map_err(|error| PyValueError::new_err(error.to_string()))?;
         Ok(workflow::Settings {
+            changed_files: self.changed_files,
             diff: self.diff,
             diff_mode,
             baseline,
@@ -168,12 +173,21 @@ fn scan_skylos(py: Python<'_>, path: PathBuf, options: SkylosOptions) -> PyResul
         .workflow
         .map(WorkflowOptions::settings)
         .transpose()?;
+    let sdk_version = (phase03
+        && settings
+            .as_ref()
+            .is_none_or(|settings| settings.changed_files.is_none() && settings.diff.is_none()))
+    .then(|| {
+        let version = py.version_info();
+        format!("{}.{}.{}", version.major, version.minor, version.patch)
+    });
     let options = phase02::Options {
         profile: if phase03 {
             phase02::Profile::SkylosPhase03
         } else {
             phase02::Profile::SkylosPhase02
         },
+        experimental_javascript: options.experimental_javascript,
         config_file: options.config_file,
         dependency_search_paths: options.dependency_search_paths,
         excludes: options.exclude_folders,
@@ -197,6 +211,9 @@ fn scan_skylos(py: Python<'_>, path: PathBuf, options: SkylosOptions) -> PyResul
             phase02::scan(&path, &options)
         }
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        if let Some(version) = &sdk_version {
+            report.format_sdk_syntax_errors(version);
+        }
         let json = if compact {
             report.to_json_ci()
         } else {

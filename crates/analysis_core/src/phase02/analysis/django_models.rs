@@ -3,6 +3,90 @@
 use super::*;
 
 impl Graph<'_> {
+    pub(super) fn record_django_model_ordering(
+        &mut self,
+        scope: ScopeId,
+        class: SymbolId,
+        definition: &Definition,
+        at: Location,
+    ) {
+        let [base] = definition.bases.as_slice() else {
+            return;
+        };
+        let access = (scope, at);
+        if scope != self.scopes[scope].file
+            || definition.has_class_keywords()
+            || !self.full_phase03_sources
+            || !definition.decorators.is_empty()
+            || self.has_unmodeled_class_write(class)
+            || !matches!(self.probe_identity(scope, base, at), Value::Provider(name)
+                if framework_class_provider(&name) == Some(FrameworkClassRole::DjangoModel))
+            || self
+                .module_member_write("django.db.models.options", "Options", access)
+                .is_some()
+            || self
+                .module_member_write("django.db.models.options", "DEFAULT_NAMES", access)
+                .is_some()
+            || self
+                .module_member_write("django.db.models.base", "ModelBase", access)
+                .is_some()
+        {
+            return;
+        }
+        let Binding::Definition(_, class_body) = self.symbols[class].binding else {
+            return;
+        };
+        let [
+            Statement {
+                kind: StatementKind::Define(meta),
+                ..
+            },
+        ] = body_without_docstring(definition)
+        else {
+            return;
+        };
+        if meta.name.text != "Meta"
+            || meta.kind != DefinitionKind::Class
+            || meta.has_class_keywords()
+            || !meta.bases.is_empty()
+            || !meta.decorators.is_empty()
+        {
+            return;
+        }
+        let [
+            Statement {
+                kind:
+                    StatementKind::Assign {
+                        names,
+                        value: Some(value),
+                        annotation: None,
+                    },
+                ..
+            },
+        ] = body_without_docstring(meta)
+        else {
+            return;
+        };
+        if !matches!(names.as_slice(), [name] if name.text == "ordering")
+            || !matches!(&value.kind, ExpressionKind::Sequence { items, .. }
+                if items.iter().all(|value| matches!(value.kind, ExpressionKind::Text(_))))
+        {
+            return;
+        }
+        let Some(meta) = self.local(class_body, "Meta", END) else {
+            return;
+        };
+        let Binding::Definition(_, meta_body) = self.symbols[meta].binding else {
+            return;
+        };
+        if let Some(ordering) = self.local(meta_body, "ordering", END) {
+            // ModelBase constructs Options from the declared Meta, before any
+            // query or instance construction is needed to read this binding.
+            self.edge(scope, meta, "django_model_meta", "possible");
+            self.edge(scope, ordering, "django_model_ordering", "possible");
+        }
+    }
+
     pub(super) fn bounded_django_model_constructor(
         &mut self,
         class: SymbolId,

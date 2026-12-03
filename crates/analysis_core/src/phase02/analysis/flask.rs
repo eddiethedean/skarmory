@@ -438,6 +438,7 @@ impl Graph<'_> {
             receiver: Receiver::Ordinary,
             implicit_descriptor_receiver: false,
             verified: false,
+            ..
         }) = found
         else {
             return None;

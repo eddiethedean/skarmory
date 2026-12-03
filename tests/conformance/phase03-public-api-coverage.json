@@ -1,0 +1,873 @@
+{
+  "schema_version": 1,
+  "inventory_reference_revision": "979a52c28b3e5df2927b8715d252db31ba49a86b",
+  "purpose": "Exact expected incomplete-coverage evidence for pinned negative and bounded-out public API engine controls.",
+  "expected_incomplete_cases": {
+    "test/test_public_api_lazy_precision.py::test_lazy_provider_in_project_is_not_the_external_lazy_loader": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 23,
+              "kind": "opaque_exports",
+              "line": 2,
+              "message": "runtime __all__ may be mutated or escape bounded analysis",
+              "path": "lib/__init__.py"
+            },
+            {
+              "column": 1,
+              "kind": "unresolved_unpack",
+              "line": 2,
+              "message": "assignment unpacking requires a bounded list or tuple value",
+              "path": "lib/__init__.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_lazy_precision.py::test_lookalike_lazy_patterns_do_not_declare_a_target_public[import fake_loader as lazy\\n__getattr__, __dir__, __all__ = lazy.attach(__name__, submod_attrs={'impl': ['candidate']})\\n]": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 23,
+              "kind": "opaque_exports",
+              "line": 2,
+              "message": "runtime __all__ may be mutated or escape bounded analysis",
+              "path": "lib/__init__.py"
+            },
+            {
+              "column": 33,
+              "kind": "unresolved_call",
+              "line": 2,
+              "message": "call target is outside the bounded model",
+              "path": "lib/__init__.py"
+            },
+            {
+              "column": 1,
+              "kind": "unresolved_unpack",
+              "line": 2,
+              "message": "assignment unpacking requires a bounded list or tuple value",
+              "path": "lib/__init__.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_lazy_precision.py::test_lookalike_lazy_patterns_do_not_declare_a_target_public[import importlib\\n_EXPORTS = {\"candidate\": \".impl\"}\\n\\ndef __getattr__(name):\\n    if name in _EXPORTS:\\n        return getattr(importlib.import_module(_EXPORTS[name], __name__), name)\\n    raise AttributeError(name)\\n__getattr__.__code__ = replacement\\n]": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 1,
+              "kind": "unresolved_attribute_write",
+              "line": 8,
+              "message": "attribute mutation is outside the bounded framework model",
+              "path": "lib/__init__.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_lazy_precision.py::test_lookalike_lazy_patterns_do_not_declare_a_target_public[import importlib\\n_EXPORTS = {\"candidate\": \".impl\"}\\n\\ndef __getattr__(name):\\n    if name in _EXPORTS:\\n        return getattr(importlib.import_module(_EXPORTS[name], __name__), name)\\n    raise AttributeError(name)\\nimport sys\\nsys.modules[__name__] = object()\\n]": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 1,
+              "kind": "unresolved_attribute_write",
+              "line": 9,
+              "message": "computed mutation requires a fresh dictionary and a bounded key",
+              "path": "lib/__init__.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_lazy_precision.py::test_lookalike_lazy_patterns_do_not_declare_a_target_public[import importlib\\n_EXPORTS = {\"candidate\": \".impl\"}\\n_ALIAS = (_EXPORTS,)\\nmutate(_ALIAS)\\n\\ndef __getattr__(name):\\n    if name in _EXPORTS:\\n        return getattr(importlib.import_module(_EXPORTS[name], __name__), name)\\n    raise AttributeError(name)\\n]": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 1,
+              "kind": "unresolved_call",
+              "line": 4,
+              "message": "call target is outside the bounded model",
+              "path": "lib/__init__.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_lazy_precision.py::test_lookalike_lazy_patterns_do_not_declare_a_target_public[import importlib\\n_EXPORTS = {\"candidate\": \".impl\"}\\n_ALIAS = _EXPORTS\\nmutate(_ALIAS)\\n\\ndef __getattr__(name):\\n    if name in _EXPORTS:\\n        return getattr(importlib.import_module(_EXPORTS[name], __name__), name)\\n    raise AttributeError(name)\\n]": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 1,
+              "kind": "unresolved_call",
+              "line": 4,
+              "message": "call target is outside the bounded model",
+              "path": "lib/__init__.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_lazy_precision.py::test_lookalike_lazy_patterns_do_not_declare_a_target_public[import importlib\\n_EXPORTS = {\"candidate\": \".impl\"}\\n_ALIAS = _EXPORTS\\nmutate(_ALIAS)\\n_ALIAS = []\\n\\ndef __getattr__(name):\\n    if name in _EXPORTS:\\n        return getattr(importlib.import_module(_EXPORTS[name], __name__), name)\\n    raise AttributeError(name)\\n]": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 1,
+              "kind": "unresolved_call",
+              "line": 4,
+              "message": "call target is outside the bounded model",
+              "path": "lib/__init__.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_lazy_precision.py::test_lookalike_lazy_patterns_do_not_declare_a_target_public[import importlib\\n_EXPORTS = {\"candidate\": \".impl\"}\\n_EXPORTS['candidate'] = '.real'\\n\\ndef __getattr__(name):\\n    if name in _EXPORTS:\\n        return getattr(importlib.import_module(_EXPORTS[name], __name__), name)\\n    raise AttributeError(name)\\n]": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 1,
+              "kind": "unresolved_attribute_write",
+              "line": 3,
+              "message": "attribute mutation is outside the bounded framework model",
+              "path": "lib/__init__.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_lazy_precision.py::test_lookalike_lazy_patterns_do_not_declare_a_target_public[import importlib\\n_EXPORTS = {\"candidate\": \".impl\"}\\nfrom other import *\\n\\ndef __getattr__(name):\\n    if name in _EXPORTS:\\n        return getattr(importlib.import_module(_EXPORTS[name], __name__), name)\\n    raise AttributeError(name)\\n]": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 19,
+              "kind": "unsupported_construct",
+              "line": 3,
+              "message": "star imports cannot resolve finite bindings at this location",
+              "path": "lib/__init__.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_lazy_precision.py::test_lookalike_lazy_patterns_do_not_declare_a_target_public[import importlib\\n_EXPORTS = {\"candidate\": \".impl\"}\\nimportlib.import_module = lambda *args: None\\n\\ndef __getattr__(name):\\n    if name in _EXPORTS:\\n        return getattr(importlib.import_module(_EXPORTS[name], __name__), name)\\n    raise AttributeError(name)\\n]": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 1,
+              "kind": "unresolved_attribute_write",
+              "line": 3,
+              "message": "attribute mutation is outside the bounded framework model",
+              "path": "lib/__init__.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_lazy_precision.py::test_lookalike_lazy_patterns_do_not_declare_a_target_public[import lazy_loader as lazy\\n__dir__, __getattr__, __all__ = lazy.attach(__name__, submod_attrs={'impl': ['candidate']})\\n]": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 23,
+              "kind": "opaque_exports",
+              "line": 2,
+              "message": "runtime __all__ may be mutated or escape bounded analysis",
+              "path": "lib/__init__.py"
+            },
+            {
+              "column": 33,
+              "kind": "unresolved_call",
+              "line": 2,
+              "message": "call target is outside the bounded model",
+              "path": "lib/__init__.py"
+            },
+            {
+              "column": 1,
+              "kind": "unresolved_unpack",
+              "line": 2,
+              "message": "assignment unpacking requires a bounded list or tuple value",
+              "path": "lib/__init__.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_lazy_precision.py::test_lookalike_lazy_patterns_do_not_declare_a_target_public[import lazy_loader as lazy\\n__getattr__, __dir__, __all__ = lazy.attach(__name__, submod_attrs={'impl': ['candidate']})\\n_ALIAS = __all__\\nmutate(_ALIAS)\\n]": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 23,
+              "kind": "opaque_exports",
+              "line": 2,
+              "message": "runtime __all__ may be mutated or escape bounded analysis",
+              "path": "lib/__init__.py"
+            },
+            {
+              "column": 33,
+              "kind": "unresolved_call",
+              "line": 2,
+              "message": "call target is outside the bounded model",
+              "path": "lib/__init__.py"
+            },
+            {
+              "column": 1,
+              "kind": "unresolved_call",
+              "line": 4,
+              "message": "call target is outside the bounded model",
+              "path": "lib/__init__.py"
+            },
+            {
+              "column": 1,
+              "kind": "unresolved_unpack",
+              "line": 2,
+              "message": "assignment unpacking requires a bounded list or tuple value",
+              "path": "lib/__init__.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_lazy_precision.py::test_lookalike_lazy_patterns_do_not_declare_a_target_public[import lazy_loader as lazy\\n__getattr__, __dir__, __all__ = lazy.attach(__name__, submod_attrs={'impl': ['candidate']})\\n_ALIAS = __getattr__\\n_ALIAS.__code__ = replacement\\n]": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 23,
+              "kind": "opaque_exports",
+              "line": 2,
+              "message": "runtime __all__ may be mutated or escape bounded analysis",
+              "path": "lib/__init__.py"
+            },
+            {
+              "column": 1,
+              "kind": "unresolved_attribute_write",
+              "line": 4,
+              "message": "attribute mutation is outside the bounded framework model",
+              "path": "lib/__init__.py"
+            },
+            {
+              "column": 33,
+              "kind": "unresolved_call",
+              "line": 2,
+              "message": "call target is outside the bounded model",
+              "path": "lib/__init__.py"
+            },
+            {
+              "column": 1,
+              "kind": "unresolved_unpack",
+              "line": 2,
+              "message": "assignment unpacking requires a bounded list or tuple value",
+              "path": "lib/__init__.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_lazy_precision.py::test_lookalike_lazy_patterns_do_not_declare_a_target_public[import lazy_loader as lazy\\n__getattr__, __dir__, __all__ = lazy.attach(__name__, submod_attrs={'impl': ['candidate']})\\n__all__.clear()\\n]": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 23,
+              "kind": "opaque_exports",
+              "line": 2,
+              "message": "runtime __all__ may be mutated or escape bounded analysis",
+              "path": "lib/__init__.py"
+            },
+            {
+              "column": 33,
+              "kind": "unresolved_call",
+              "line": 2,
+              "message": "call target is outside the bounded model",
+              "path": "lib/__init__.py"
+            },
+            {
+              "column": 1,
+              "kind": "unresolved_call",
+              "line": 3,
+              "message": "call target is outside the bounded model",
+              "path": "lib/__init__.py"
+            },
+            {
+              "column": 1,
+              "kind": "unresolved_unpack",
+              "line": 2,
+              "message": "assignment unpacking requires a bounded list or tuple value",
+              "path": "lib/__init__.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_lazy_precision.py::test_lookalike_lazy_patterns_do_not_declare_a_target_public[import lazy_loader as lazy\\n__getattr__, __dir__, __all__ = lazy.attach(__name__, submod_attrs={'impl': ['candidate']})\\n__getattr__ = lambda name: None\\n]": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 23,
+              "kind": "opaque_exports",
+              "line": 2,
+              "message": "runtime __all__ may be mutated or escape bounded analysis",
+              "path": "lib/__init__.py"
+            },
+            {
+              "column": 33,
+              "kind": "unresolved_call",
+              "line": 2,
+              "message": "call target is outside the bounded model",
+              "path": "lib/__init__.py"
+            },
+            {
+              "column": 1,
+              "kind": "unresolved_unpack",
+              "line": 2,
+              "message": "assignment unpacking requires a bounded list or tuple value",
+              "path": "lib/__init__.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_lazy_precision.py::test_lookalike_lazy_patterns_do_not_declare_a_target_public[import lazy_loader as lazy\\n__getattr__, __dir__, __all__ = lazy.attach(__name__, submod_attrs={'impl': ['candidate']}, bogus=True)\\n]": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 23,
+              "kind": "opaque_exports",
+              "line": 2,
+              "message": "runtime __all__ may be mutated or escape bounded analysis",
+              "path": "lib/__init__.py"
+            },
+            {
+              "column": 33,
+              "kind": "unresolved_call",
+              "line": 2,
+              "message": "call target is outside the bounded model",
+              "path": "lib/__init__.py"
+            },
+            {
+              "column": 1,
+              "kind": "unresolved_unpack",
+              "line": 2,
+              "message": "assignment unpacking requires a bounded list or tuple value",
+              "path": "lib/__init__.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_lazy_precision.py::test_mutated_set_alias_does_not_prove_a_lazy_export": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 1,
+              "kind": "unresolved_call",
+              "line": 4,
+              "message": "call target is outside the bounded model",
+              "path": "lib/__init__.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_lazy_precision.py::test_project_loader_cannot_attest_stub_reexports": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 23,
+              "kind": "opaque_exports",
+              "line": 2,
+              "message": "runtime __all__ may be mutated or escape bounded analysis",
+              "path": "lib/__init__.py"
+            },
+            {
+              "column": 1,
+              "kind": "unresolved_unpack",
+              "line": 2,
+              "message": "assignment unpacking requires a bounded list or tuple value",
+              "path": "lib/__init__.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_lazy_precision.py::test_project_loader_cannot_attest_unknown_all_for_docs": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 23,
+              "kind": "opaque_exports",
+              "line": 6,
+              "message": "runtime __all__ may be mutated or escape bounded analysis",
+              "path": "lib/__init__.py"
+            },
+            {
+              "column": 1,
+              "kind": "unresolved_unpack",
+              "line": 6,
+              "message": "assignment unpacking requires a bounded list or tuple value",
+              "path": "lib/__init__.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_lazy_precision.py::test_stub_factory_cannot_override_later_or_unrelated_all[_-__all__ = uncertain()\\n-False]": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 1,
+              "kind": "opaque_exports",
+              "line": 3,
+              "message": "runtime __all__ may be mutated or escape bounded analysis",
+              "path": "lib/__init__.py"
+            },
+            {
+              "column": 11,
+              "kind": "unresolved_call",
+              "line": 3,
+              "message": "call target is outside the bounded model",
+              "path": "lib/__init__.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_lazy_precision.py::test_stub_factory_cannot_override_later_or_unrelated_all[__all__-_ALIAS = __all__\\nmutate(_ALIAS)\\n-False]": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 23,
+              "kind": "opaque_exports",
+              "line": 2,
+              "message": "runtime __all__ may be mutated or escape bounded analysis",
+              "path": "lib/__init__.py"
+            },
+            {
+              "column": 33,
+              "kind": "unresolved_call",
+              "line": 2,
+              "message": "call target is outside the bounded model",
+              "path": "lib/__init__.py"
+            },
+            {
+              "column": 1,
+              "kind": "unresolved_call",
+              "line": 4,
+              "message": "call target is outside the bounded model",
+              "path": "lib/__init__.py"
+            },
+            {
+              "column": 1,
+              "kind": "unresolved_unpack",
+              "line": 2,
+              "message": "assignment unpacking requires a bounded list or tuple value",
+              "path": "lib/__init__.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_lazy_precision.py::test_stub_factory_cannot_override_later_or_unrelated_all[__all__-__all__.clear()\\n-False]": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 23,
+              "kind": "opaque_exports",
+              "line": 2,
+              "message": "runtime __all__ may be mutated or escape bounded analysis",
+              "path": "lib/__init__.py"
+            },
+            {
+              "column": 33,
+              "kind": "unresolved_call",
+              "line": 2,
+              "message": "call target is outside the bounded model",
+              "path": "lib/__init__.py"
+            },
+            {
+              "column": 1,
+              "kind": "unresolved_call",
+              "line": 3,
+              "message": "call target is outside the bounded model",
+              "path": "lib/__init__.py"
+            },
+            {
+              "column": 1,
+              "kind": "unresolved_unpack",
+              "line": 2,
+              "message": "assignment unpacking requires a bounded list or tuple value",
+              "path": "lib/__init__.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_lazy_precision.py::test_valid_set_membership_and_loader_metadata_still_export[import lazy_loader as lazy\\n__getattr__, __dir__, __all__ = lazy.attach(__name__, submodules={'submodule'}, submod_attrs={'impl': {'candidate'}})\\n]": {
+      "reason": "The proven attachment names a submodule absent from the selected fixture. Keep the independently resolved attribute export and report the missing submodule as incomplete coverage.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 1,
+              "kind": "unresolved_export",
+              "line": 2,
+              "message": "public export submodule could not be resolved",
+              "path": "lib/__init__.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_policy_precision.py::test_attach_stub_unsupported_import_invalidates_the_whole_factory_proof[from ..impl import other\\n]": {
+      "reason": "This pinned negative control gives attach_stub an unsupported or renamed import declaration. The generated export cannot be bounded, so the expected result is incomplete coverage without a guessed target.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 1,
+              "kind": "opaque_exports",
+              "line": 2,
+              "message": "lazy attachment exports could not be resolved from the selected stub",
+              "path": "lib/__init__.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_policy_precision.py::test_attach_stub_unsupported_import_invalidates_the_whole_factory_proof[from .impl import *\\n]": {
+      "reason": "This pinned negative control gives attach_stub an unsupported or renamed import declaration. The generated export cannot be bounded, so the expected result is incomplete coverage without a guessed target.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 1,
+              "kind": "opaque_exports",
+              "line": 2,
+              "message": "lazy attachment exports could not be resolved from the selected stub",
+              "path": "lib/__init__.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_policy_precision.py::test_attach_stub_unsupported_import_invalidates_the_whole_factory_proof[from .impl import other as renamed\\n]": {
+      "reason": "This pinned negative control gives attach_stub an unsupported or renamed import declaration. The generated export cannot be bounded, so the expected result is incomplete coverage without a guessed target.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 1,
+              "kind": "opaque_exports",
+              "line": 2,
+              "message": "lazy attachment exports could not be resolved from the selected stub",
+              "path": "lib/__init__.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_policy_precision.py::test_attach_stub_unsupported_import_invalidates_the_whole_factory_proof[from lib.impl import other\\n]": {
+      "reason": "This pinned negative control gives attach_stub an unsupported or renamed import declaration. The generated export cannot be bounded, so the expected result is incomplete coverage without a guessed target.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 1,
+              "kind": "opaque_exports",
+              "line": 2,
+              "message": "lazy attachment exports could not be resolved from the selected stub",
+              "path": "lib/__init__.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_policy_precision.py::test_evidence_readers_reject_unsafe_files_before_open[docs-oversize]": {
+      "reason": "This pinned control intentionally exceeds the public API evidence size limit. The analysis_limit issue is the expected incomplete-coverage result.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "kind": "analysis_limit",
+              "message": "public API evidence file exceeds 1 MB",
+              "path": "docs/unsafe.rst"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_policy_precision.py::test_evidence_readers_reject_unsafe_files_before_open[stub-oversize]": {
+      "reason": "This pinned control intentionally exceeds the public API evidence size limit. The analysis_limit issue is the expected incomplete-coverage result.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "kind": "analysis_limit",
+              "message": "public API evidence file exceeds 1 MB",
+              "path": "lib/unsafe.pyi"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_policy_precision.py::test_file_limit_applies_to_actual_bytes_despite_small_path_stat[docs]": {
+      "reason": "This pinned control intentionally exceeds the public API evidence size limit. The analysis_limit issue is the expected incomplete-coverage result.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "kind": "analysis_limit",
+              "message": "public API evidence file exceeds 1 MB",
+              "path": "docs/oversize.rst"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_policy_precision.py::test_file_limit_applies_to_actual_bytes_despite_small_path_stat[stub]": {
+      "reason": "This pinned control intentionally exceeds the public API evidence size limit. The analysis_limit issue is the expected incomplete-coverage result.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "kind": "analysis_limit",
+              "message": "public API evidence file exceeds 1 MB",
+              "path": "lib/impl.pyi"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_policy_precision.py::test_literal_all_mutation_cannot_leave_a_stale_public_target[__all__ = [\"candidate\"]\\n__all__[:] = []\\n-False]": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 1,
+              "kind": "opaque_exports",
+              "line": 1,
+              "message": "runtime __all__ may be mutated or escape bounded analysis",
+              "path": "lib/exact.py"
+            },
+            {
+              "column": 1,
+              "kind": "unresolved_attribute_write",
+              "line": 2,
+              "message": "computed mutation requires a fresh dictionary and a bounded key",
+              "path": "lib/exact.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_policy_precision.py::test_literal_all_mutation_cannot_leave_a_stale_public_target[__all__ = [\"candidate\"]\\nalias = __all__\\nalias.clear()\\n-False]": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 1,
+              "kind": "opaque_exports",
+              "line": 1,
+              "message": "runtime __all__ may be mutated or escape bounded analysis",
+              "path": "lib/exact.py"
+            },
+            {
+              "column": 1,
+              "kind": "unresolved_call",
+              "line": 3,
+              "message": "call target is outside the bounded model",
+              "path": "lib/exact.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_policy_precision.py::test_literal_all_mutation_cannot_leave_a_stale_public_target[__all__ = [\"candidate\"]\\ndef helper(value=__all__.clear()):\\n    pass\\n-False]": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 1,
+              "kind": "opaque_exports",
+              "line": 1,
+              "message": "runtime __all__ may be mutated or escape bounded analysis",
+              "path": "lib/exact.py"
+            },
+            {
+              "column": 18,
+              "kind": "unresolved_call",
+              "line": 2,
+              "message": "call target is outside the bounded model",
+              "path": "lib/exact.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_policy_precision.py::test_literal_all_mutation_cannot_leave_a_stale_public_target[__all__ = [\"candidate\"]\\ndel __all__[:]\\n-False]": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 1,
+              "kind": "opaque_exports",
+              "line": 1,
+              "message": "runtime __all__ may be mutated or escape bounded analysis",
+              "path": "lib/exact.py"
+            },
+            {
+              "column": 1,
+              "kind": "unresolved_attribute_write",
+              "line": 2,
+              "message": "computed mutation requires a fresh dictionary and a bounded key",
+              "path": "lib/exact.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_policy_precision.py::test_literal_all_mutation_cannot_leave_a_stale_public_target[__all__ = [\"candidate\"]\\nfor alias in (__all__,):\\n    alias.clear()\\n-False]": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 1,
+              "kind": "opaque_exports",
+              "line": 1,
+              "message": "runtime __all__ may be mutated or escape bounded analysis",
+              "path": "lib/exact.py"
+            },
+            {
+              "column": 5,
+              "kind": "unresolved_call",
+              "line": 3,
+              "message": "call target is outside the bounded model",
+              "path": "lib/exact.py"
+            },
+            {
+              "column": 5,
+              "kind": "unresolved_finalizer",
+              "line": 3,
+              "message": "the discarded method result may have an unmodeled finalizer",
+              "path": "lib/exact.py"
+            },
+            {
+              "column": 1,
+              "kind": "unresolved_finalizer",
+              "line": 2,
+              "message": "the loop may release a receiver with an unmodeled finalizer",
+              "path": "lib/exact.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_policy_precision.py::test_literal_all_mutation_cannot_leave_a_stale_public_target[__all__ = [\"candidate\"]\\ntry:\\n    raise RuntimeError(\"reset\")\\nexcept RuntimeError as __all__:\\n    pass\\n-False]": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 1,
+              "kind": "opaque_exports",
+              "line": 2,
+              "message": "runtime __all__ may be mutated or escape bounded analysis",
+              "path": "lib/exact.py"
+            }
+          ]
+        }
+      ]
+    },
+    "test/test_public_api_policy_precision.py::test_literal_all_mutation_cannot_leave_a_stale_public_target[def factory(value):\\n    value.clear()\\n    return object\\n__all__ = [\"candidate\"]\\nclass Marker(factory(__all__)):\\n    pass\\n-False]": {
+      "reason": "This pinned negative control uses a lookalike, opaque, mutated, or shadowed lazy/export declaration. The expected result is incomplete coverage with no target inferred from the unproven declaration.",
+      "observations": [
+        {
+          "analysis_issues": [
+            {
+              "column": 1,
+              "kind": "opaque_exports",
+              "line": 4,
+              "message": "runtime __all__ may be mutated or escape bounded analysis",
+              "path": "lib/exact.py"
+            },
+            {
+              "column": 5,
+              "kind": "unresolved_call",
+              "line": 2,
+              "message": "call target is outside the bounded model",
+              "path": "lib/exact.py"
+            },
+            {
+              "column": 1,
+              "kind": "unresolved_constructor",
+              "line": 4,
+              "message": "allocation result is outside the bounded class model",
+              "path": "lib/exact.py"
+            },
+            {
+              "column": 1,
+              "kind": "unresolved_export",
+              "line": 4,
+              "message": "public methods of the exported class could not be bounded",
+              "path": "lib/exact.py"
+            },
+            {
+              "column": 14,
+              "kind": "unresolved_subclass_hook",
+              "line": 5,
+              "message": "class creation hook dispatch is outside the bounded class hierarchy",
+              "path": "lib/exact.py"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

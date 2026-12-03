@@ -431,6 +431,72 @@ fn type_stub_sources_supply_dependency_use() {
 }
 
 #[test]
+fn literal_receiver_loop_preserves_the_dependency_loader_binding() {
+    let tree = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = tree.path();
+    put(root, "requirements.txt", "requests\npyserial\n");
+    put(root, "other.py", "pass\n");
+    put(
+        root,
+        "app.py",
+        "import builtins\nloader = builtins\nfor loader in (builtins, loader):\n    loader.print()\nrequests = loader.__import__('requests')\nprint(requests.__name__)\n",
+    );
+    let report = scan(root, &[".", "--quality", "--workers", "1"], 0);
+    assert_eq!(findings(&report), [("pyserial", 2)]);
+    assert_eq!(
+        report["analysis_summary"]["unused_dependency_analysis"]["complete"], true,
+        "{report}"
+    );
+    assert!(
+        report["dependency_usage_evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["distribution"] == "requests" && row["kind"] == "literal_dynamic_import"),
+        "{report}"
+    );
+    for hits in [0, 2] {
+        let mut cached = scan(
+            root,
+            &[
+                ".",
+                "--quality",
+                "--workers",
+                "2",
+                "--cache-dir",
+                cache.path().to_str().unwrap(),
+            ],
+            0,
+        );
+        assert_eq!(cached["cache"]["hits"], hits);
+        cached.as_object_mut().unwrap().remove("cache");
+        assert_eq!(cached, report);
+    }
+
+    put(root, "requirements.txt", "pytest-timeout\npyserial\n");
+    put(
+        root,
+        "app.py",
+        "import pytest\nclass Noop:\n    def timeout(self): pass\nfor marks in (pytest.mark, Noop()):\n    marks.timeout()\n",
+    );
+    let report = scan(root, &[".", "--quality"], 2);
+    assert_eq!(findings(&report), [("pyserial", 2)]);
+    assert_eq!(
+        report["analysis_summary"]["unused_dependency_analysis"]["complete"], true,
+        "{report}"
+    );
+    assert!(
+        report["dependency_usage_evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["distribution"] == "pytest-timeout" && row["kind"] == "pytest_marker"),
+        "{report}"
+    );
+}
+
+#[test]
 fn incomplete_input_and_dynamic_import_abstain_and_keep_known_use() {
     let tree = tempfile::tempdir().unwrap();
     let root = tree.path();

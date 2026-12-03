@@ -30,6 +30,62 @@ fn finds(report: &Value, name: &str) -> bool {
 }
 
 #[test]
+fn python_source_kind_is_preserved_across_cache_replay() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let identical = "_annotation: int\ndef _declared(): ...\n";
+    fs::write(root.join("api.pyi"), identical).unwrap();
+    fs::write(root.join("api.py"), identical).unwrap();
+    fs::write(root.join("window.pyw"), format!("\u{feff}{identical}\n")).unwrap();
+    let scan_json = |path: &Path, options: &Options| {
+        serde_json::from_str::<Value>(&scan(path, options).unwrap().to_json().unwrap()).unwrap()
+    };
+    let options = Options {
+        profile: Profile::SkylosPhase03,
+        confidence: Some(0),
+        grep_verify: Some(false),
+        ..Options::default()
+    };
+    let expected = scan_json(root, &options);
+    assert_eq!(
+        expected["selected_paths"],
+        serde_json::json!(["api.py", "api.pyi", "window.pyw"])
+    );
+    assert_eq!(expected["coverage"]["status"], "complete", "{expected}");
+    for bucket in ["unused_functions", "unused_variables"] {
+        let paths: Vec<_> = expected[bucket]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["file"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, ["api.py", "window.pyw"], "{expected}");
+    }
+    for (workers, hits) in [(1, 0), (4, 3)] {
+        let mut replay = scan_json(
+            root,
+            &Options {
+                cache_dir: Some(cache.path().to_owned()),
+                workers,
+                ..options.clone()
+            },
+        );
+        assert_eq!(
+            replay.as_object_mut().unwrap().remove("cache").unwrap()["hits"],
+            hits
+        );
+        assert_eq!(replay, expected);
+    }
+    let explicit = scan_json(&root.join("window.pyw"), &options);
+    assert_eq!(
+        explicit["selected_paths"],
+        serde_json::json!(["window.pyw"])
+    );
+    assert_eq!(explicit["coverage"]["status"], "complete", "{explicit}");
+}
+
+#[test]
 fn flask_registration_changes_reuse_unchanged_route_facts() {
     let project = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
